@@ -1,0 +1,312 @@
+import math
+from dataclasses import replace
+from types import SimpleNamespace
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from conftest import write_synthetic_dataset
+
+import bcwm.agent.latents as latents_mod
+import bcwm.agent.recalib as recalib
+import bcwm.agent.td3bc as td3bc
+from bcwm.agent.latents import LatentData, encode_episodes, take
+from bcwm.agent.rollout import ImaginedBatch
+from bcwm.agent.td3bc import (ARMS, AgentContext, AgentParams, ArmSpec, act, actor_loss,
+                              critic_loss, init_train_state, q_min, real_batch, target_value,
+                              train_agent, train_step)
+from bcwm.calib.estimator import ConformalCalibrator, HeadParams, predict_error
+from bcwm.config import Config
+from bcwm.data.vd4rl import load_episodes, split_episodes
+from bcwm.stopping import StopSignal, train_dyn_ensemble
+from bcwm.support.knn import KnnSupport, support_key
+from bcwm.types import SeqBatch
+from bcwm.world_model.rssm import feat, observe, wm_init
+
+ACTION_DIM = 2
+KEY = jax.random.PRNGKey
+
+
+@pytest.fixture(scope="module")
+def world(tmp_path_factory):
+    """Tiny random-init WM on the synthetic dataset (6 episodes, 2 held out), plus the Phase-2
+    support index (fit on LatentData, as Task 13 will) and a tiny dynamics ensemble."""
+    cfg = Config.tiny()
+    eps = load_episodes(write_synthetic_dataset(tmp_path_factory.mktemp("data")), cfg.action_repeat,
+                        expected_len=None)
+    train, held = split_episodes(eps, 1 / 3, seed=0)
+    wm = wm_init(cfg, KEY(0), ACTION_DIM)
+    tr, ho = encode_episodes(wm, train, KEY(1)), encode_episodes(wm, held, KEY(2))
+    support = KnnSupport.fit(support_key(tr.feat, tr.action), support_key(ho.feat, ho.action),
+                             cfg.pca_dim, cfg.knn_k, cfg.quantile)
+    ens = train_dyn_ensemble(cfg, wm, train, KEY(3))
+    return SimpleNamespace(cfg=cfg, train=train, held=held, wm=wm, train_lat=tr, held_lat=ho,
+                           support=support, ens=ens, D=tr.feat.shape[-1])
+
+
+@pytest.fixture
+def small_calib(monkeypatch):
+    """Scale the calibration / matching batch sizes down for CPU tests."""
+    monkeypatch.setattr(recalib, "N_SEGMENTS_TRAIN", 128)
+    monkeypatch.setattr(recalib, "N_SEGMENTS_HELDOUT", 128)
+    monkeypatch.setattr(recalib, "MATCH_BATCH", 64)
+
+
+def _state(world, seed=0):
+    return init_train_state(world.cfg, KEY(seed), world.D, ACTION_DIM)
+
+
+def _real(world, n=8, seed=0):
+    idx = np.random.default_rng(seed).integers(0, len(world.train_lat.reward), n)
+    return real_batch(world.train_lat, idx)
+
+
+def _starts(world, n=8, seed=1):
+    idx = np.random.default_rng(seed).integers(0, len(world.train_lat.reward), n)
+    return take(world.train_lat, idx).start
+
+
+# --------------------------------------------------------------------------- presets
+def test_arm_presets_are_exactly_the_brief():
+    assert ARMS == {
+        "base": ArmSpec("base", False, "fixed"),
+        "ours": ArmSpec("ours", True, "calibrated_bellman"),
+        "ensemble": ArmSpec("ensemble", True, "ensemble"),
+        "pixel": ArmSpec("pixel", True, "calibrated_pixel"),
+        "fixed": ArmSpec("fixed", True, "fixed"),
+        "no_support": ArmSpec("no_support", False, "calibrated_bellman"),
+        "no_calib": ArmSpec("no_calib", True, "raw_bellman"),
+    }
+
+
+# --------------------------------------------------------------------------- latents
+def test_encode_episodes_flattens_dreamer_transitions(world):
+    lat, eps = world.train_lat, world.train
+    n_trans = [len(e["action"]) - 1 for e in eps]
+    assert isinstance(lat, LatentData) and lat.feat.shape == (sum(n_trans), world.D)
+    np.testing.assert_allclose(lat.feat, np.asarray(feat(lat.start)), rtol=1e-6)
+    # episode order then time order; next_feat[t] is feat[t + 1] inside an episode
+    off = 0
+    for e, n in zip(eps, n_trans):
+        np.testing.assert_allclose(lat.action[off:off + n], e["action"][1:])
+        np.testing.assert_allclose(lat.reward[off:off + n], e["reward"][1:])
+        np.testing.assert_allclose(lat.discount[off:off + n], e["discount"][1:])
+        np.testing.assert_allclose(lat.next_feat[off:off + n - 1], lat.feat[off + 1:off + n], rtol=1e-6)
+        off += n
+    # the posterior of a full-episode observe pass; deterministic given the key
+    again = encode_episodes(world.wm, eps, KEY(1))
+    for x, y in zip(jax.tree_util.tree_leaves(lat), jax.tree_util.tree_leaves(again)):
+        np.testing.assert_array_equal(x, y)
+
+
+def test_encode_matches_observe_on_the_full_episode(world, monkeypatch):
+    monkeypatch.setattr(latents_mod, "ENCODE_CHUNK", 1)  # one episode per observe call
+    e = world.train[0]
+    lat = encode_episodes(world.wm, [e], KEY(7))
+    seq = jax.tree_util.tree_map(lambda x: x[None], {k: e[k] for k in
+                                                       ("image", "action", "reward", "discount", "is_first", "is_last")})
+    post, _ = observe(world.wm, SeqBatch(**seq), jax.random.fold_in(KEY(7), 0))
+    f = np.asarray(feat(post))[0]
+    np.testing.assert_allclose(lat.feat, f[:-1], rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(lat.next_feat, f[1:], rtol=1e-5, atol=1e-6)
+
+
+# --------------------------------------------------------------------------- nets
+def test_act_bounded_and_q_min_is_min_of_twins(world):
+    p = _state(world).params
+    assert isinstance(p, AgentParams)
+    f = jnp.asarray(world.train_lat.feat[:16])
+    a = act(p, f)
+    assert a.shape == (16, ACTION_DIM) and bool((jnp.abs(a) <= 1).all())
+    q = q_min(p, f, a)
+    assert q.shape == (16,)
+    np.testing.assert_allclose(q, td3bc._twin(p.critic, f, a).min(0))
+    v = target_value(p, f)  # targets start as copies of the online nets
+    np.testing.assert_allclose(v, q, rtol=1e-6)
+
+
+# --------------------------------------------------------------------------- losses
+def test_critic_loss_is_real_mean_plus_weighted_imagined(world):
+    p = _state(world).params
+    real = _real(world, 6)
+    y = jnp.linspace(-1.0, 1.0, 6)
+    f0 = jnp.asarray(world.train_lat.feat[10:13])
+    img = ImaginedBatch(f0, act(p, f0), jnp.array([1.0, 2.0, 3.0]), jnp.array([2, 0, 1]),
+                        jnp.array([1.0, 0.0, 1.0]))
+    loss, _ = critic_loss(p.critic, real, y, img)
+    td_real = ((td3bc._twin(p.critic, real.feat, real.action) - y) ** 2).sum(0)
+    td_img = ((td3bc._twin(p.critic, img.feat0, img.action0) - img.target) ** 2).sum(0)
+    np.testing.assert_allclose(loss, td_real.mean() + (td_img[0] + td_img[2]) / 2.0, rtol=1e-6)
+    dead = img._replace(weight=jnp.zeros(3), length=jnp.zeros(3, jnp.int32))
+    np.testing.assert_allclose(critic_loss(p.critic, real, y, dead)[0], td_real.mean(), rtol=1e-6)
+
+
+def test_actor_objective_is_td3bc_with_stop_gradient_lambda(world):
+    cfg, p = world.cfg, _state(world).params
+    real = _real(world, 8)
+
+    def manual(actor, lam):
+        pi = jnp.tanh(td3bc._actor_net(ACTION_DIM).apply({"params": actor}, real.feat))
+        q = td3bc._twin(p.critic, real.feat, pi)[0]
+        return -(lam * q.mean()) + jnp.sum((pi - real.action) ** 2, -1).mean()
+
+    pi = act(p, real.feat)
+    lam = cfg.bc_alpha / jnp.abs(td3bc._twin(p.critic, real.feat, pi)[0]).mean()
+    np.testing.assert_allclose(actor_loss(p.actor, p.critic, real, cfg, ACTION_DIM), manual(p.actor, lam), rtol=1e-6)
+    g = jax.grad(actor_loss)(p.actor, p.critic, real, cfg, ACTION_DIM)
+    g_const = jax.grad(manual)(p.actor, lam)  # lambda held constant
+    for x, y in zip(jax.tree_util.tree_leaves(g), jax.tree_util.tree_leaves(g_const)):
+        np.testing.assert_allclose(x, y, rtol=1e-5, atol=1e-7)
+
+
+def test_all_truncated_rollouts_give_the_real_only_critic_loss(world):
+    cfg, state = world.cfg, _state(world)
+    real, start = _real(world), _starts(world)
+    real_only, m0 = train_step(state, world.wm, real, None, None, 0.0, None, KEY(5), cfg=cfg, imagine=False)
+    truncated, m1 = train_step(state, world.wm, real, start, StopSignal(kind="fixed"), -jnp.inf,
+                               world.support, KEY(5), cfg=cfg, imagine=True)
+    assert float(m1["mean_len"]) == 0.0 and float(m1["zero_len_frac"]) == 1.0
+    assert float(m1["img_td"]) == 0.0 and np.isfinite(float(m1["critic_loss"]))
+    np.testing.assert_allclose(m1["critic_loss"], m0["critic_loss"], rtol=1e-6)
+    for x, y in zip(jax.tree_util.tree_leaves(truncated.params), jax.tree_util.tree_leaves(real_only.params)):
+        np.testing.assert_allclose(x, y, rtol=1e-6, atol=1e-7)
+
+
+def test_actor_and_targets_update_only_every_policy_delay_steps(world):
+    cfg, state = world.cfg, _state(world)
+    assert cfg.policy_delay == 2
+    real = _real(world)
+    s1, _ = train_step(state, world.wm, real, None, None, 0.0, None, KEY(1), cfg=cfg, imagine=False)
+    same = lambda a, b: all(np.array_equal(x, y) for x, y in zip(jax.tree_util.tree_leaves(a),
+                                                                    jax.tree_util.tree_leaves(b)))
+    assert not same(s1.params.critic, state.params.critic)
+    assert same(s1.params.actor, state.params.actor) and same(s1.params.critic_targ, state.params.critic_targ)
+    s2, _ = train_step(s1, world.wm, real, None, None, 0.0, None, KEY(2), cfg=cfg, imagine=False)
+    assert not same(s2.params.actor, s1.params.actor)
+    assert not same(s2.params.actor_targ, s1.params.actor_targ)
+    assert not same(s2.params.critic_targ, s1.params.critic_targ)
+
+
+# --------------------------------------------------------------------------- recalibration pieces
+def test_rollout_scores_reproduce_imagine_truncated_lengths(world):
+    cfg, p = world.cfg, _state(world).params
+    start, sig, key = _starts(world, 32), StopSignal(kind="ensemble", ens=world.ens), KEY(9)
+    scores = np.asarray(recalib.rollout_scores(world.wm, act, p, sig, start, key, cfg.H_max))
+    assert scores.shape == (32, cfg.H_max)
+    for t in np.quantile(scores, [0.0, 0.3, 0.6, 1.0]):
+        got = np.asarray(recalib.rollout_lengths(world.wm, act, target_value, p, sig, t, None, start, key, cfg))
+        np.testing.assert_array_equal(got, np.cumprod(scores <= t, axis=1).sum(1))
+
+
+def test_matched_threshold_hits_target_and_uses_max_finite_score():
+    rng = np.random.default_rng(0)
+    scores = rng.uniform(0, 2, (2000, 5))
+    scores[0, 0] = np.inf  # ignored when choosing hi
+    len_fn = lambda t: np.cumprod(scores <= t, axis=1).sum(1)
+    thr, warning = recalib.matched_threshold(len_fn, 2.0, scores)
+    assert warning is None and abs(len_fn(thr).mean() - 2.0) <= 0.05
+    assert 0.0 <= thr <= 1.01 * 2.0
+
+
+def test_matched_threshold_falls_back_to_closest_endpoint_with_warning():
+    scores = np.ones((10, 3))
+    thr, warning = recalib.matched_threshold(lambda t: np.full(10, 3.0) * (t > 0.5), 5.0, scores)
+    assert thr == pytest.approx(1.01) and "fell back" in warning  # hi gives 3.0, closest to 5.0
+    thr, warning = recalib.matched_threshold(lambda t: np.full(10, 3.0), -1.0, np.zeros((10, 3)))
+    assert thr == 0.0 and "fell back" in warning  # degenerate all-zero scores: lo = 0 is the answer
+
+
+@pytest.mark.slow  # ~80 s on CPU: default segment counts (4096 / 2048) plus 2048 fresh segments
+def test_refit_head_covers_heldout_errors_at_k1(world):
+    """End to end: the refit at step warmup_steps uses the params of the checkpoint just before it,
+    and the context of the next checkpoint carries that refit. Coverage of the calibrated bound on
+    fresh held-out segments (same value_fn) must reach 1 - alpha - 0.03."""
+    cfg = replace(world.cfg, agent_steps=12, warmup_steps=6, refit_every=1000, ckpt_every=6)
+    seen = []
+    train_agent(cfg, ARMS["ours"], world.wm, world.train, world.held, world.support, None, KEY(4),
+                lambda s, p, c: seen.append((s, p, c)))
+    (s0, p_refit, c0), (s1, _, c1) = seen
+    assert (s0, s1) == (6, 12) and c0.head is None and c0.calib is None
+    assert isinstance(c1.head, HeadParams) and isinstance(c1.calib, ConformalCalibrator)
+    assert np.isfinite(float(c1.calib.q[0]))
+    fresh = recalib.sample_segments(world.held, 2048, cfg.H_max, np.random.default_rng(123))
+    inputs, err = recalib.segment_errors(world.wm, target_value, p_refit, fresh, cfg.H_max, "bellman", KEY(77))
+    upper = c1.calib.upper(predict_error(c1.head, inputs.feat_prev[:, 0], inputs.action[:, 0], 1), 1)
+    coverage = float(np.mean(np.asarray(err[:, 0]) <= np.asarray(upper)))
+    assert coverage >= 1 - cfg.alpha - 0.03
+
+
+@pytest.mark.parametrize("name", ["ensemble", "pixel", "no_calib"])
+def test_matched_arms_reproduce_the_ours_mean_length(world, small_calib, monkeypatch, name):
+    """With a random WM the real err_threshold truncates everything (target 0, trivially matched), so pin
+    err_threshold at the median calibrated-Bellman score: the `ours` target is then strictly between 0
+    and H_max, and each matched arm must reproduce it on the same start batch."""
+    cfg, p = world.cfg, _state(world).params
+    lat = (world.train, world.held, world.train_lat, world.held_lat)
+    ours = td3bc._refit(cfg, ARMS["ours"], world.wm, p, *lat, world.support, world.ens,
+                        np.random.default_rng(0), KEY(3))
+    scores = recalib.rollout_scores(world.wm, act, p, ours.signal, _starts(world, 256), KEY(4), cfg.H_max)
+    monkeypatch.setattr(recalib, "err_threshold", lambda *a: float(np.median(np.asarray(scores))))
+    gate = td3bc._refit(cfg, ARMS[name], world.wm, p, *lat, world.support, world.ens,
+                        np.random.default_rng(0), KEY(3))
+    np.testing.assert_array_equal(gate.calib.q, ours.calib.q)  # same Bellman pair as the ours refit
+    target = gate.info["target_mean_len"]
+    assert 0.0 < target < cfg.H_max and gate.info["warnings"] == []
+    assert abs(gate.info["matched_mean_len"] - target) <= 0.05
+    assert gate.signal.kind == {"ensemble": "ensemble", "pixel": "calibrated_pixel", "no_calib": "raw_bellman"}[name]
+
+
+# --------------------------------------------------------------------------- train_agent
+def test_checkpoints_fire_every_ckpt_every_and_at_the_end(world, small_calib):
+    cfg = replace(world.cfg, agent_steps=25, warmup_steps=12, refit_every=10, ckpt_every=10)
+    seen = []
+    out = train_agent(cfg, ARMS["base"], world.wm, world.train, world.held, world.support, None, KEY(0),
+                      lambda s, p, c: seen.append((s, p, c)))
+    assert [s for s, _, _ in seen] == [10, 20, 25]
+    assert isinstance(out, AgentParams)
+    for x, y in zip(jax.tree_util.tree_leaves(out), jax.tree_util.tree_leaves(seen[-1][1])):
+        np.testing.assert_array_equal(x, y)
+    first, second = seen[0][2], seen[1][2]
+    assert isinstance(first, AgentContext)
+    assert first.head is None and first.calib is None and first.threshold is None
+    assert first.mean_len == 0.0 and first.zero_len_frac == 0.0  # no imagination before warmup
+    # every arm fits the Bellman pair; base gates nothing (fixed signal, threshold +inf, no support)
+    assert isinstance(second.head, HeadParams) and isinstance(second.calib, ConformalCalibrator)
+    assert second.threshold == math.inf and second.mean_len == cfg.H_max and second.zero_len_frac == 0.0
+    assert np.isfinite(second.metrics["critic_loss"]) and second.metrics["err_threshold"] >= 0.0
+
+
+def test_arm_requirements_raise_clear_errors(world):
+    cfg = replace(world.cfg, agent_steps=1)
+    noop = lambda *a: None
+    with pytest.raises(ValueError, match="ens"):
+        train_agent(cfg, ARMS["ensemble"], world.wm, world.train, world.held, world.support, None, KEY(0), noop)
+    with pytest.raises(ValueError, match="support"):
+        train_agent(cfg, ARMS["ours"], world.wm, world.train, world.held, None, None, KEY(0), noop)
+    with pytest.raises(ValueError, match="signal_kind"):
+        train_agent(cfg, ArmSpec("bad", False, "nope"), world.wm, world.train, world.held, None, None, KEY(0), noop)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("name", sorted(ARMS))
+def test_every_arm_trains_300_steps_with_finite_losses(world, small_calib, name):
+    # warmup at 50, refits at 50 and 250, checkpoints at 100, 200, 300
+    cfg = replace(world.cfg, agent_steps=300, warmup_steps=50, refit_every=200, ckpt_every=100)
+    seen = []
+    train_agent(cfg, ARMS[name], world.wm, world.train, world.held, world.support, world.ens, KEY(0),
+                lambda s, p, c: seen.append((s, p, c)))
+    assert [s for s, _, _ in seen] == [100, 200, 300]
+    for _, p, ctx in seen:
+        assert all(bool(jnp.isfinite(x).all()) for x in jax.tree_util.tree_leaves(p))
+        assert np.isfinite(ctx.metrics["critic_loss"]) and np.isfinite(ctx.metrics["actor_loss"])
+        assert isinstance(ctx.head, HeadParams) and isinstance(ctx.calib, ConformalCalibrator)
+        assert 0.0 <= ctx.mean_len <= cfg.H_max and 0.0 <= ctx.zero_len_frac <= 1.0
+        assert ctx.threshold is not None and not math.isnan(ctx.threshold)
+        if name in ("base", "fixed"):
+            assert ctx.threshold == math.inf
+        if name in ("ours", "no_support"):
+            assert ctx.threshold == pytest.approx(ctx.metrics["err_threshold"])
+        if name in ("ensemble", "pixel", "no_calib"):
+            assert math.isfinite(ctx.threshold) and "target_mean_len" in ctx.metrics

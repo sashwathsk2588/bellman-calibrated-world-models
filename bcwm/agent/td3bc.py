@@ -1,0 +1,336 @@
+"""Phase 3: TD3+BC actor-critic on frozen world-model latents, with gated imagined rollouts.
+
+Each step trains on a real batch of 1-step transitions from the frozen `LatentData` and (after warmup)
+an imagined batch from `imagine_truncated`:
+
+    real target (TD3)   y = r + gamma * discount * min_i Q_targ_i(f', clip(pi_targ(f') + eps, -1, 1)),
+                        eps = clip(N(0, policy_noise), +-noise_clip)
+    critic loss         mean_B(TD_real^2) + sum_B(w * TD_img^2) / max(sum_B w, 1)
+                        (TD^2 is summed over the twin critics; w is the imagined batch weight)
+    actor (TD3+BC)      maximise  lambda * Q_1(f, pi(f)) - ||pi(f) - a_data||^2  on the real batch,
+                        lambda = bc_alpha / sg(mean |Q_1|); every `policy_delay` steps, with Polyak
+                        target updates (`agent_tau`) on the same steps.
+
+Imagination uses the deterministic current actor as `policy_fn` and `target_value` (min target twin at
+pi_targ, no smoothing noise) as `q_target_fn`; `target_value` is also the value function the Bellman
+error estimator is calibrated against.
+
+Recalibration (eager, between jitted steps; pieces in `bcwm.agent.recalib`): the first `warmup_steps`
+are real-only. At step `warmup_steps` and every `refit_every` steps after, the Bellman error head is
+refit on train segments and recalibrated on held-out ones (for every arm), `err_threshold` is reset to
+`err_threshold_rel * std(real 1-step held-out targets)`, and each arm's gate is rebuilt:
+
+    ours / no_support          calibrated_bellman at err_threshold (with / without support)
+    fixed / base               fixed signal at +inf (with / without support)
+    ensemble / pixel / no_calib threshold matched to the mean length the `ours` rule gives on the same
+                               MATCH_BATCH dataset start states (pixel fits its own head + calibrator)
+"""
+import logging
+import math
+from dataclasses import dataclass, field
+from functools import partial
+from typing import Any, Callable, NamedTuple, Optional
+
+import flax.linen as nn
+import flax.struct
+import jax
+import jax.numpy as jnp
+import numpy as np
+import optax
+
+from bcwm.agent import recalib
+from bcwm.agent.latents import LatentData, encode_episodes, take
+from bcwm.agent.rollout import ImaginedBatch, imagine_truncated
+from bcwm.calib.estimator import ConformalCalibrator, HeadParams
+from bcwm.config import Config
+from bcwm.nets import MLP
+from bcwm.stopping import EnsParams, StopSignal
+from bcwm.support.knn import KnnSupport
+from bcwm.world_model.rssm import WMParams
+
+log = logging.getLogger(__name__)
+
+AGENT_HIDDEN = 256  # architecture constants (not in Config, like bcwm.teacher.iql)
+AGENT_LAYERS = 2
+LAMBDA_FLOOR = 1e-6  # guards bc_alpha / mean|Q| against an exactly-zero critic
+
+_MATCHED = ("ensemble", "calibrated_pixel", "raw_bellman")
+_KINDS = ("fixed", "calibrated_bellman") + _MATCHED
+
+
+# --------------------------------------------------------------------------- networks
+@flax.struct.dataclass
+class AgentParams:
+    """Actor, twin critics and their Polyak targets; `action_dim` is static."""
+    actor: Any
+    critic: Any
+    actor_targ: Any
+    critic_targ: Any
+    action_dim: int = flax.struct.field(pytree_node=False)
+
+
+def _actor_net(action_dim: int) -> MLP:
+    return MLP(AGENT_HIDDEN, AGENT_LAYERS, action_dim)
+
+
+class _TwinCritic(nn.Module):
+    @nn.compact
+    def __call__(self, f, a):
+        x = jnp.concatenate([f, a.astype(jnp.float32)], axis=-1)
+        return jnp.stack([MLP(AGENT_HIDDEN, AGENT_LAYERS, 1, name=f"q{i}")(x)[..., 0] for i in range(2)])
+
+
+_CRITIC = _TwinCritic()
+
+
+def _pi(actor, action_dim: int, f):
+    return jnp.tanh(_actor_net(action_dim).apply({"params": actor}, f))
+
+
+def _twin(critic, f, a):
+    """Both critics, f32 [2, B]."""
+    return _CRITIC.apply({"params": critic}, f, a)
+
+
+def act(p: AgentParams, f):
+    """Deterministic policy pi(f) in [-1, 1]: f32 [B, A]."""
+    return _pi(p.actor, p.action_dim, f)
+
+
+def q_min(p: AgentParams, f, a):
+    """min over the online twin critics, f32 [B]."""
+    return _twin(p.critic, f, a).min(axis=0)
+
+
+def target_value(p: AgentParams, f):
+    """V(f) = min_i Q_targ_i(f, pi_targ(f)), no smoothing noise: f32 [B]. The imagination
+    `q_target_fn` and the calibration `value_fn`."""
+    return _twin(p.critic_targ, f, _pi(p.actor_targ, p.action_dim, f)).min(axis=0)
+
+
+class TrainState(NamedTuple):
+    params: AgentParams
+    critic_opt: Any
+    actor_opt: Any
+    step: jax.Array  # updates done so far
+
+
+def init_train_state(cfg: Config, key, feat_dim: int, action_dim: int) -> TrainState:
+    k_a, k_c = jax.random.split(key)
+    f0, a0 = jnp.zeros((1, feat_dim)), jnp.zeros((1, action_dim))
+    actor = _actor_net(action_dim).init(k_a, f0)["params"]
+    critic = _CRITIC.init(k_c, f0, a0)["params"]
+    tx = optax.adam(cfg.agent_lr)
+    return TrainState(AgentParams(actor, critic, actor, critic, action_dim),
+                      tx.init(critic), tx.init(actor), jnp.zeros((), jnp.int32))
+
+
+# --------------------------------------------------------------------------- losses and step
+class RealBatch(NamedTuple):
+    feat: jax.Array       # f32 [B, D]
+    action: jax.Array     # f32 [B, A]
+    reward: jax.Array     # f32 [B]
+    discount: jax.Array   # f32 [B]
+    next_feat: jax.Array  # f32 [B, D]
+
+
+def real_batch(lat: LatentData, idx) -> RealBatch:
+    t = take(lat, idx)
+    return RealBatch(*(jnp.asarray(x) for x in (t.feat, t.action, t.reward, t.discount, t.next_feat)))
+
+
+def real_td_target(p: AgentParams, real: RealBatch, key, cfg: Config):
+    noise = jnp.clip(cfg.policy_noise * jax.random.normal(key, real.action.shape), -cfg.noise_clip, cfg.noise_clip)
+    a_next = jnp.clip(_pi(p.actor_targ, p.action_dim, real.next_feat) + noise, -1.0, 1.0)
+    q_next = _twin(p.critic_targ, real.next_feat, a_next).min(axis=0)
+    return jax.lax.stop_gradient(real.reward + cfg.gamma * real.discount * q_next)
+
+
+def critic_loss(critic, real: RealBatch, y, img: Optional[ImaginedBatch]):
+    """(loss, (real TD^2 mean, weighted imagined TD^2 term)); img=None is the real-only loss."""
+    td_real = ((_twin(critic, real.feat, real.action) - y) ** 2).sum(axis=0).mean()
+    if img is None:
+        return td_real, (td_real, jnp.zeros(()))
+    td_img = ((_twin(critic, img.feat0, img.action0) - img.target) ** 2).sum(axis=0)
+    img_term = jnp.sum(img.weight * td_img) / jnp.maximum(jnp.sum(img.weight), 1.0)
+    return td_real + img_term, (td_real, img_term)
+
+
+def actor_loss(actor, critic, real: RealBatch, cfg: Config, action_dim: int):
+    """Negated TD3+BC objective on the real batch (lambda's denominator is stop-gradient)."""
+    pi = _pi(actor, action_dim, real.feat)
+    q = _twin(critic, real.feat, pi)[0]
+    lam = cfg.bc_alpha / jax.lax.stop_gradient(jnp.maximum(jnp.abs(q).mean(), LAMBDA_FLOOR))
+    return -(lam * q.mean()) + jnp.sum((pi - real.action) ** 2, axis=-1).mean()
+
+
+@partial(jax.jit, static_argnames=("cfg", "imagine"))
+def train_step(state: TrainState, wm: WMParams, real: RealBatch, start, signal, threshold, support, key,
+               *, cfg: Config, imagine: bool):
+    """One update. With imagine=False (warmup) `start` / `signal` / `support` are ignored (pass None)."""
+    p = state.params
+    k_noise, k_img = jax.random.split(key)
+    y = real_td_target(p, real, k_noise, cfg)
+    img = None
+    if imagine:
+        img = imagine_truncated(wm, partial(act, p), partial(target_value, p), signal, threshold, support,
+                                start, cfg.H_max, cfg.gamma, k_img)
+    tx = optax.adam(cfg.agent_lr)
+    (c_loss, (real_td, img_td)), g = jax.value_and_grad(critic_loss, has_aux=True)(p.critic, real, y, img)
+    updates, critic_opt = tx.update(g, state.critic_opt, p.critic)
+    critic = optax.apply_updates(p.critic, updates)
+
+    a_loss, g = jax.value_and_grad(actor_loss)(p.actor, critic, real, cfg, p.action_dim)
+    updates, actor_opt = tx.update(g, state.actor_opt, p.actor)
+    actor = optax.apply_updates(p.actor, updates)
+    delayed = AgentParams(actor, critic, optax.incremental_update(actor, p.actor_targ, cfg.agent_tau),
+                          optax.incremental_update(critic, p.critic_targ, cfg.agent_tau), p.action_dim)
+    held = AgentParams(p.actor, critic, p.actor_targ, p.critic_targ, p.action_dim)
+    do_actor = (state.step + 1) % cfg.policy_delay == 0
+    pick = lambda new, old: jax.tree_util.tree_map(lambda n, o: jnp.where(do_actor, n, o), new, old)
+    new_state = TrainState(pick(delayed, held), critic_opt, pick(actor_opt, state.actor_opt), state.step + 1)
+
+    metrics = {"critic_loss": c_loss, "actor_loss": a_loss, "real_td": real_td, "img_td": img_td,
+               "td_target_mean": y.mean(), "mean_len": jnp.zeros(()), "zero_len_frac": jnp.zeros(())}
+    if imagine:  # real-only steps report 0 for both, so they add nothing to the imagined-step sums
+        metrics["mean_len"] = img.length.astype(jnp.float32).mean()
+        metrics["zero_len_frac"] = (img.length == 0).astype(jnp.float32).mean()
+    return new_state, metrics
+
+
+# --------------------------------------------------------------------------- arms and context
+@dataclass(frozen=True)
+class ArmSpec:
+    name: str
+    use_support: bool
+    signal_kind: str
+
+
+ARMS = {
+    "base": ArmSpec("base", False, "fixed"),
+    "ours": ArmSpec("ours", True, "calibrated_bellman"),
+    "ensemble": ArmSpec("ensemble", True, "ensemble"),
+    "pixel": ArmSpec("pixel", True, "calibrated_pixel"),
+    "fixed": ArmSpec("fixed", True, "fixed"),
+    "no_support": ArmSpec("no_support", False, "calibrated_bellman"),
+    "no_calib": ArmSpec("no_calib", True, "raw_bellman"),
+}
+
+
+@dataclass(frozen=True)
+class AgentContext:
+    """Estimator state handed to checkpoints. head / calib are always the Bellman pair (None before the
+    first refit); threshold is the arm's gate threshold (None before the first refit). mean_len and
+    zero_len_frac average the imagined batches since the previous checkpoint (0.0 if none). metrics
+    holds the mean losses since the previous checkpoint, the current err_threshold, the matching target
+    (matched arms) and `warnings` from the latest refit."""
+    head: Optional[HeadParams]
+    calib: Optional[ConformalCalibrator]
+    threshold: Optional[float]
+    mean_len: float
+    zero_len_frac: float
+    metrics: dict = field(default_factory=dict)
+
+
+class _Gate(NamedTuple):
+    signal: StopSignal
+    threshold: float
+    head: HeadParams
+    calib: ConformalCalibrator
+    info: dict
+
+
+def _refit(cfg: Config, arm: ArmSpec, wm, p: AgentParams, train_eps, heldout_eps, train_lat: LatentData,
+           held_lat: LatentData, support, ens, rng: np.random.Generator, key) -> _Gate:
+    k_bell, k_pix, k_roll = jax.random.split(key, 3)
+    train_segs = recalib.sample_segments(train_eps, recalib.N_SEGMENTS_TRAIN, cfg.H_max, rng)
+    held_segs = recalib.sample_segments(heldout_eps, recalib.N_SEGMENTS_HELDOUT, cfg.H_max, rng)
+    head, calib = recalib.fit_estimator(cfg, wm, target_value, p, train_segs, held_segs, "bellman", k_bell)
+    err_thr = recalib.err_threshold(cfg, target_value, p, held_lat)
+    info = {"err_threshold": err_thr, "warnings": []}
+    ours = StopSignal(kind="calibrated_bellman", head=head, calib=calib)
+    kind = arm.signal_kind
+    if kind == "fixed":
+        return _Gate(StopSignal(kind="fixed"), math.inf, head, calib, info)
+    if kind == "calibrated_bellman":
+        return _Gate(ours, err_thr, head, calib, info)
+    if kind == "ensemble":
+        signal = StopSignal(kind="ensemble", ens=ens)
+    elif kind == "raw_bellman":
+        signal = StopSignal(kind="raw_bellman", head=head)
+    else:
+        p_head, p_calib = recalib.fit_estimator(cfg, wm, target_value, p, train_segs, held_segs, "pixel", k_pix)
+        signal = StopSignal(kind="calibrated_pixel", head=p_head, calib=p_calib)
+    start = take(train_lat, rng.integers(0, len(train_lat.reward), recalib.MATCH_BATCH)).start
+    arm_support = support if arm.use_support else None
+
+    def lengths(sig, thr, sup):
+        return np.asarray(recalib.rollout_lengths(wm, act, target_value, p, sig, jnp.float32(thr), sup,
+                                                  start, k_roll, cfg))
+
+    target = float(lengths(ours, err_thr, support).mean())
+    scores = recalib.rollout_scores(wm, act, p, signal, start, k_roll, cfg.H_max)
+    thr, warning = recalib.matched_threshold(lambda t: lengths(signal, t, arm_support), target, scores)
+    info["target_mean_len"] = target
+    info["matched_mean_len"] = float(lengths(signal, thr, arm_support).mean())
+    if warning:
+        log.warning("arm %s: %s", arm.name, warning)
+        info["warnings"].append(warning)
+    return _Gate(signal, thr, head, calib, info)
+
+
+def _validate(arm: ArmSpec, support, ens):
+    if arm.signal_kind not in _KINDS:
+        raise ValueError(f"arm {arm.name!r}: unknown signal_kind {arm.signal_kind!r}; known: {_KINDS}")
+    if arm.signal_kind == "ensemble" and ens is None:
+        raise ValueError(f"arm {arm.name!r} uses the ensemble signal: pass ens (EnsParams)")
+    if (arm.use_support or arm.signal_kind in _MATCHED) and support is None:
+        raise ValueError(f"arm {arm.name!r} needs support (KnnSupport): it gates on support "
+                         f"or matches the `ours` rule, which does")
+
+
+# --------------------------------------------------------------------------- training loop
+def train_agent(cfg: Config, arm: ArmSpec, wm: WMParams, train_eps: list[dict], heldout_eps: list[dict],
+                support: Optional[KnnSupport], ens: Optional[EnsParams], key,
+                on_checkpoint: Callable[[int, AgentParams, AgentContext], None]) -> AgentParams:
+    """Run `cfg.agent_steps` updates for `arm`; `on_checkpoint(steps_done, params, ctx)` fires every
+    `cfg.ckpt_every` steps and after the last step. Returns the final params."""
+    _validate(arm, support, ens)
+    k_tr, k_ho, k_init, k_loop, k_refit, k_seed = jax.random.split(key, 6)
+    train_lat = encode_episodes(wm, train_eps, k_tr)
+    held_lat = encode_episodes(wm, heldout_eps, k_ho)
+    rng = np.random.default_rng(int(jax.random.randint(k_seed, (), 0, 2 ** 31 - 1)))
+    n = len(train_lat.reward)
+    state = init_train_state(cfg, k_init, train_lat.feat.shape[-1], train_lat.action.shape[-1])
+    gate_support = support if arm.use_support else None
+    gate: Optional[_Gate] = None
+    sums, n_steps, n_img = {}, 0, 0
+    for i in range(cfg.agent_steps):
+        imagine = i >= cfg.warmup_steps
+        if imagine and (i - cfg.warmup_steps) % cfg.refit_every == 0:
+            gate = _refit(cfg, arm, wm, state.params, train_eps, heldout_eps, train_lat, held_lat,
+                          support, ens, rng, jax.random.fold_in(k_refit, i))
+        real = real_batch(train_lat, rng.integers(0, n, cfg.batch_real))
+        if imagine:
+            start = jax.tree_util.tree_map(jnp.asarray, take(train_lat, rng.integers(0, n, cfg.batch_img)).start)
+            state, m = train_step(state, wm, real, start, gate.signal, jnp.float32(gate.threshold), gate_support,
+                                  jax.random.fold_in(k_loop, i), cfg=cfg, imagine=True)
+        else:
+            state, m = train_step(state, wm, real, None, None, jnp.float32(0.0), None,
+                                  jax.random.fold_in(k_loop, i), cfg=cfg, imagine=False)
+        sums = {k: sums.get(k, 0.0) + v for k, v in m.items()}  # device-side adds: no per-step sync
+        n_steps, n_img = n_steps + 1, n_img + int(imagine)
+        done = i + 1
+        if done % cfg.ckpt_every == 0 or done == cfg.agent_steps:
+            metrics = {k: float(sums[k]) / n_steps for k in ("critic_loss", "actor_loss", "real_td", "img_td", "td_target_mean")}
+            if not all(np.isfinite(v) for v in metrics.values()):
+                raise FloatingPointError(f"agent training diverged at step {done}: {metrics}")
+            img_mean = lambda k: float(sums[k]) / n_img if n_img else 0.0
+            if gate is not None:
+                metrics.update({**gate.info, "warnings": list(gate.info["warnings"])})
+            ctx = AgentContext(gate.head if gate else None, gate.calib if gate else None,
+                               gate.threshold if gate else None, img_mean("mean_len"), img_mean("zero_len_frac"),
+                               metrics)
+            on_checkpoint(done, state.params, ctx)
+            sums, n_steps, n_img = {}, 0, 0
+    return state.params

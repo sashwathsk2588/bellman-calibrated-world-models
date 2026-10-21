@@ -1,0 +1,190 @@
+"""`run_arm`: Phases 0-3 for one (arm, task, dataset, seed), with every phase artifact cached.
+
+    Phase 0  IQL teacher                     cache group `teacher`     (only when the world model is ranked)
+    Phase 1  world model (+ ranking loss)    cache group `world_model`
+    Phase 2  kNN support on frozen latents   cache group `support`
+             dynamics ensemble (`ensemble`)  cache group `ensemble`
+    Phase 3  TD3+BC agent, logging one metrics row per checkpoint
+
+Cache keys are `{task}-{dataset}-s{seed}-{cfg.hash(group)}`; the support and ensemble keys also carry
+the world-model hash, since they are built on its latents. The train / held-out split depends on the
+run seed only, so the seed in the key pins the split. `base` trains its world model with
+`replace(cfg, w_rank=0.0)`, which hashes differently from the ranked one and therefore gets its own
+entry; the no-ranking ablation is `run_arm(replace(cfg, w_rank=0.0), "ours", ...)`, which reuses it.
+Latents are re-encoded on every run (never cached). All arms of one seed share the same RNG keys, so
+they see the same real-batch stream.
+"""
+import json
+import logging
+import time
+import zlib
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+from typing import Callable
+
+import jax
+import numpy as np
+
+from bcwm.agent.latents import encode_episodes
+from bcwm.agent.td3bc import ARMS, AgentContext, train_agent
+from bcwm.config import Config
+from bcwm.data.vd4rl import _AUTO, load_episodes, resolve_dir, split_episodes
+from bcwm.envs.dmc import make_env
+from bcwm.eval.diagnostic import checkpoint_metrics
+from bcwm.eval.evaluate import evaluate
+from bcwm.pipeline.artifacts import ArtifactCache
+from bcwm.pipeline.costlog import CostLedger
+from bcwm.stopping import train_dyn_ensemble
+from bcwm.support.knn import KnnSupport, support_key
+from bcwm.teacher.iql import train_teacher
+from bcwm.world_model.ranking import fit_teacher_support, make_rank_fn
+from bcwm.world_model.train import train_world_model
+
+log = logging.getLogger(__name__)
+
+PHASES = ("phase0_teacher", "phase1_world_model", "phase2_support", "phase3_agent")
+METRICS_FILE = "metrics.jsonl"
+
+
+@dataclass(frozen=True)
+class RunSummary:
+    out_dir: Path
+    final_score: float
+    final_gap: float
+    n_checkpoints: int
+    gpu_hours_by_phase: dict[str, float]
+
+
+class _PhaseClock:
+    """Wall-clock seconds per phase. A phase entered inside another one (the teacher, built lazily
+    inside the world-model build) takes its time away from the outer phase."""
+
+    def __init__(self):
+        self.seconds: dict[str, float] = {}
+        self._stack: list[list] = []  # [name, time of last (re)start]
+
+    @contextmanager
+    def phase(self, name: str):
+        now = time.perf_counter()
+        if self._stack:
+            outer, started = self._stack[-1]
+            self.seconds[outer] += now - started
+        self._stack.append([name, now])
+        self.seconds.setdefault(name, 0.0)
+        try:
+            yield
+        finally:
+            now = time.perf_counter()
+            name, started = self._stack.pop()
+            self.seconds[name] += now - started
+            if self._stack:
+                self._stack[-1][1] = now
+
+
+def _key(seed: int, name: str):
+    """Deterministic PRNG key for (seed, purpose); the same for every arm."""
+    return jax.random.fold_in(jax.random.PRNGKey(seed), zlib.crc32(name.encode()))
+
+
+def _jsonable_row(row: dict) -> dict:
+    """Strict-JSON copy of `row`: NumPy scalars become Python ones, NaN / +-inf / None become null, and
+    the keys whose value was NaN or +-inf are listed under `nonfinite`."""
+    out, nonfinite = {}, []
+    for k, v in row.items():
+        if isinstance(v, np.generic):
+            v = v.item()
+        if isinstance(v, float) and not np.isfinite(v):
+            nonfinite.append(k)
+            v = None
+        out[k] = v
+    out["nonfinite"] = nonfinite
+    return out
+
+
+def run_arm(cfg: Config, arm: str, task: str, dataset: str, seed: int, data_root, cache_root, out_dir,
+            env_factory: Callable = make_env, expected_len=_AUTO,
+            ledger: CostLedger | None = None) -> RunSummary:
+    """Run Phases 0-3 for `arm` and write one JSON line per agent checkpoint to `out_dir/metrics.jsonl`
+    (truncated at the start of the run). Each phase's wall-clock time is returned as GPU-hours and, with a
+    `ledger`, recorded there (even if the run fails part-way). `expected_len` goes to `load_episodes`."""
+    if arm not in ARMS:
+        raise ValueError(f"unknown arm {arm!r}; known: {sorted(ARMS)}")
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    metrics_path = out_dir / METRICS_FILE
+    metrics_path.write_text("")
+
+    eps = load_episodes(resolve_dir(Path(data_root), task, dataset), cfg.action_repeat, expected_len=expected_len)
+    train_eps, held_eps = split_episodes(eps, cfg.heldout_frac, seed)
+
+    cache = ArtifactCache(Path(cache_root))
+    wm_cfg = replace(cfg, w_rank=0.0) if arm == "base" else cfg  # `base`: an unranked world model
+    base = f"{task}-{dataset}-s{seed}"
+    wm_hash = wm_cfg.hash("world_model")
+    clock = _PhaseClock()
+    run_id = f"{base}-{arm}-{cfg.hash('agent')}"
+    rows: list[dict] = []
+    try:
+        def build_world_model():
+            rank_fn = None
+            if wm_cfg.w_rank > 0:
+                with clock.phase("phase0_teacher"):
+                    teacher = cache.get_or_build("teacher", f"{base}-{wm_cfg.hash('teacher')}",
+                                                 lambda: train_teacher(wm_cfg, train_eps, _key(seed, "teacher")))
+                    teacher_support = fit_teacher_support(teacher, train_eps, held_eps, wm_cfg)
+                rank_fn = make_rank_fn(teacher, teacher_support, wm_cfg)
+            return train_world_model(wm_cfg, train_eps, _key(seed, "world_model"), rank_fn)
+
+        with clock.phase("phase1_world_model"):
+            wm = cache.get_or_build("world_model", f"{base}-{wm_hash}", build_world_model)
+
+        with clock.phase("phase2_support"):
+            k_lat_tr, k_lat_ho = jax.random.split(_key(seed, "latents"))
+            latents = (encode_episodes(wm, train_eps, k_lat_tr), encode_episodes(wm, held_eps, k_lat_ho))
+            train_lat, held_lat = latents
+            support = cache.get_or_build(
+                "support", f"{base}-{wm_hash}-{cfg.hash('support')}",
+                lambda: KnnSupport.fit(support_key(train_lat.feat, train_lat.action),
+                                       support_key(held_lat.feat, held_lat.action),
+                                       cfg.pca_dim, cfg.knn_k, cfg.quantile))
+            ens = None
+            if arm == "ensemble":
+                ens = cache.get_or_build("ensemble", f"{base}-{wm_hash}-{cfg.hash('ensemble')}",
+                                         lambda: train_dyn_ensemble(cfg, wm, train_eps, _key(seed, "ensemble")))
+
+        def on_checkpoint(step: int, agent, ctx: AgentContext) -> None:
+            result = evaluate(cfg, task, wm, agent, seed * 1000 + step // cfg.ckpt_every, cfg.eval_episodes,
+                              env_factory)
+            diag = checkpoint_metrics(cfg, wm, agent, ctx, ens, result, held_eps,
+                                      jax.random.fold_in(_key(seed, "checkpoint"), step))
+            row = {"arm": arm, "task": task, "dataset": dataset, "seed": seed, "step": step,
+                   "score": result.score, "gap": result.gap, "mean_len": ctx.mean_len,
+                   "zero_len_frac": ctx.zero_len_frac,
+                   "threshold": None if ctx.threshold is None else float(ctx.threshold), **diag,
+                   "warnings": list(ctx.metrics.get("warnings", []))}
+            row = _jsonable_row(row)
+            rows.append(row)
+            with open(metrics_path, "a") as f:
+                f.write(json.dumps(row, allow_nan=False) + "\n")
+
+        with clock.phase("phase3_agent"):
+            train_agent(cfg, ARMS[arm], wm, train_eps, held_eps, support, ens, _key(seed, "agent"),
+                        on_checkpoint, latents=latents)
+    finally:
+        hours = {p: clock.seconds.get(p, 0.0) / 3600.0 for p in PHASES}
+        if ledger is not None:
+            for phase, h in hours.items():
+                ledger.record(run_id, phase, h, cfg.gpu_usd_per_hour)
+
+    if not rows:
+        raise ValueError(f"no checkpoint was logged (agent_steps={cfg.agent_steps}); nothing to summarise")
+    log.info("%s: score %.2f, gap %.2f after %d checkpoints", run_id, rows[-1]["score"], rows[-1]["gap"], len(rows))
+    return RunSummary(out_dir, rows[-1]["score"], rows[-1]["gap"], len(rows), hours)
+
+
+def summary_dict(summary: RunSummary) -> dict:
+    """JSON-ready form of a RunSummary."""
+    d = asdict(summary)
+    d["out_dir"] = str(summary.out_dir)
+    return d

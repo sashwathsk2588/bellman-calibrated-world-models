@@ -258,6 +258,9 @@ def test_matched_arms_reproduce_the_ours_mean_length(world, small_calib, monkeyp
     """With a random WM the real err_threshold truncates everything (target 0, trivially matched), so pin
     err_threshold at the median calibrated-Bellman score: the `ours` target is then strictly between 0
     and H_max, and each matched arm must reproduce it on the same start batch."""
+    # mean length moves in steps of 1/MATCH_BATCH (more where scores tie); with the 64 of `small_calib` a
+    # single step can exceed the 0.05 matching tolerance for some start batches, so use a larger batch
+    monkeypatch.setattr(recalib, "MATCH_BATCH", 256)
     cfg, p = world.cfg, _state(world).params
     lat = (world.train, world.held, world.train_lat, world.held_lat)
     ours = td3bc._refit(cfg, ARMS["ours"], world.wm, p, *lat, world.support, world.ens,
@@ -325,3 +328,54 @@ def test_every_arm_trains_300_steps_with_finite_losses(world, small_calib, name)
             assert ctx.threshold == pytest.approx(ctx.metrics["err_threshold"])
         if name in ("ensemble", "pixel", "no_calib"):
             assert math.isfinite(ctx.threshold) and "target_mean_len" in ctx.metrics
+
+
+# --------------------------------------------------------------------------- pipeline hooks (Task 13)
+def test_train_agent_uses_given_latents_and_does_not_re_encode(world, monkeypatch):
+    """With `latents=` the frozen encodings are used as is: encode_episodes is never called."""
+    calls = []
+    monkeypatch.setattr(td3bc, "encode_episodes", lambda *a, **k: calls.append(1) or pytest.fail("re-encoded"))
+    cfg = replace(world.cfg, agent_steps=3, warmup_steps=100, ckpt_every=3)
+    seen = []
+    train_agent(cfg, ARMS["base"], world.wm, world.train, world.held, world.support, None, KEY(0),
+                lambda s, p, c: seen.append(s), latents=(world.train_lat, world.held_lat))
+    assert not calls and seen == [3]
+
+
+def test_train_agent_encodes_when_latents_are_not_given(world, monkeypatch):
+    calls = []
+    real = td3bc.encode_episodes
+    monkeypatch.setattr(td3bc, "encode_episodes", lambda *a, **k: calls.append(1) or real(*a, **k))
+    cfg = replace(world.cfg, agent_steps=1, warmup_steps=100, ckpt_every=1)
+    train_agent(cfg, ARMS["base"], world.wm, world.train, world.held, world.support, None, KEY(0),
+                lambda *a: None)
+    assert len(calls) == 2  # train + held-out
+
+
+def test_recalib_burn_in_is_a_required_argument(world):
+    rng = np.random.default_rng(0)
+    with pytest.raises(TypeError):
+        recalib.sample_segments(world.train, 4, 2, rng)
+    segs = recalib.sample_segments(world.train, 4, 2, rng, 3)
+    with pytest.raises(TypeError):
+        recalib.segment_errors(world.wm, target_value, _state(world).params, segs, 2, "bellman", KEY(0))
+
+
+@pytest.mark.slow
+def test_same_seed_arms_draw_identical_real_batches(world, small_calib, monkeypatch):
+    """The matched `ensemble` arm draws extra start states at every refit; those must not shift the
+    real-batch stream, so `ours` and `ensemble` see the same real batches over 300 steps."""
+    cfg = replace(world.cfg, agent_steps=300, warmup_steps=50, refit_every=100, ckpt_every=100)
+    streams = {}
+    real = td3bc.real_batch
+    for name in ("ours", "ensemble"):
+        idx_seen = []
+        with monkeypatch.context() as m:  # a plain undo() would also revert the small_calib patches
+            m.setattr(td3bc, "real_batch",
+                      lambda lat, idx, _s=idx_seen: (_s.append(np.array(idx)), real(lat, idx))[1])
+            train_agent(cfg, ARMS[name], world.wm, world.train, world.held, world.support, world.ens, KEY(0),
+                        lambda *a: None, latents=(world.train_lat, world.held_lat))
+        streams[name] = idx_seen
+    assert len(streams["ours"]) == len(streams["ensemble"]) == 300
+    for a, b in zip(streams["ours"], streams["ensemble"]):
+        np.testing.assert_array_equal(a, b)

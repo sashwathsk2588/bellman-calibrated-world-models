@@ -34,7 +34,7 @@ HI_MARGIN = 1.01           # match_threshold searches [0, HI_MARGIN * max finite
 AgentFn = Callable[[Any, jax.Array], jax.Array]
 
 
-def sample_segments(eps: list[dict], n: int, K: int, rng: np.random.Generator, burn_in: int = 0) -> SeqBatch:
+def sample_segments(eps: list[dict], n: int, K: int, rng: np.random.Generator, burn_in: int) -> SeqBatch:
     """`n` windows of length burn_in + K + 1 inside single episodes, drawn with replacement."""
     return sample_sequences(eps, n, burn_in + K + 1, rng)
 
@@ -45,7 +45,7 @@ def _errors(wm, value_fn, vparams, segs, key, K, kind, burn_in):
 
 
 def segment_errors(wm: WMParams, value_fn: AgentFn, vparams, segs: SeqBatch, K: int, kind: str, key,
-                   burn_in: int = 0):
+                   burn_in: int):
     """`open_loop_errors` (with `burn_in` warm-up frames) in chunks of SEG_CHUNK segments:
     (ErrInputs [M, K, ...], err [M, K]) as NumPy."""
     m = segs.action.shape[0]

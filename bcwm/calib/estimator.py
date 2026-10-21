@@ -110,7 +110,7 @@ class ConformalCalibrator:
         pred = np.maximum(np.asarray(pred, np.float64), PRED_FLOOR)
         scores = np.sort(np.asarray(err, np.float64) / pred, axis=0)
         M = scores.shape[0]
-        rank = int(np.ceil(round((M + 1) * (1.0 - alpha), 9)))  # round: avoid float off-by-one
+        rank = max(1, int(np.ceil(round((M + 1) * (1.0 - alpha), 9))))  # round: avoid float off-by-one
         q = np.full(scores.shape[1], np.inf) if rank > M else scores[rank - 1]
         return cls(jnp.asarray(q, jnp.float32))
 

@@ -50,15 +50,20 @@ def test_conformal_is_calibrated_per_k_with_different_scales():
     assert (cov >= 0.88).all() and (cov <= 0.93).all()
 
 
-def test_conformal_rejects_bad_alpha_and_rank_has_no_float_off_by_one():
+def test_conformal_rejects_alpha_outside_unit_interval():
     one = np.ones((9, 1))
     for bad in (0.0, 1.0, -0.1, 1.5):
         with pytest.raises(ValueError):
             ConformalCalibrator.fit(one, one, bad)
-    # (M+1)(1-alpha) = 10 * 0.9 = 9.000000000000002 in floats; rank must be 9, not 10 (-> inf)
-    err = np.arange(1., 10.)[:, None]
-    cal = ConformalCalibrator.fit(np.ones_like(err), err, alpha=0.1)
-    np.testing.assert_allclose(cal.q, [9.0])
+
+
+@pytest.mark.parametrize("M, alpha, expected", [(9, 0.7, 3.0), (19, 0.95, 1.0)])
+def test_conformal_rank_is_robust_to_float_rounding(M, alpha, expected):
+    # In floats (M+1)*(1-alpha) is 3.0000000000000004 / 1.0000000000000009, so a bare ceil would
+    # pick rank 4 / 2 instead of the exact 3 / 1. Scores are 1..M, so q equals the rank.
+    err = np.arange(1., M + 1)[:, None]
+    cal = ConformalCalibrator.fit(np.ones_like(err), err, alpha=alpha)
+    np.testing.assert_allclose(cal.q, [expected])
 
 
 def test_conformal_quantile_rank_by_hand():

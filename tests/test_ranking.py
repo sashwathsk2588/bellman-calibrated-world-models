@@ -177,13 +177,13 @@ def test_alignment_logged_action_for_state_t_is_action_t_plus_1(cfg, wm, teacher
     assert not np.array_equal(batch.action[:, 1:], batch.action[:, :-1])  # shift matters
     seen = {}
 
-    def spy_q(p, image, action):
-        seen["q_image"], seen["q_action"] = np.asarray(image), np.asarray(action)
-        return jnp.zeros(image.shape[0])
+    def spy_q(p, f, action):
+        seen["q_feat"], seen["q_action"] = np.asarray(f), np.asarray(action)
+        return jnp.zeros(f.shape[0])
 
-    def spy_feat(p, image):
+    def spy_feat(p, image):  # three identifying pixels per image, so the Q input can be traced back
         seen["feat_image"] = np.asarray(image)
-        return jnp.zeros((image.shape[0], 3))
+        return jnp.asarray(image.reshape(image.shape[0], -1)[:, :3], jnp.float32)
 
     class SpySupport:
         def in_support(self, x):
@@ -194,7 +194,7 @@ def test_alignment_logged_action_for_state_t_is_action_t_plus_1(cfg, wm, teacher
         seen["wm_feat"], seen["wm_action"] = np.asarray(f), np.asarray(a)
         return jnp.zeros(f.shape[:-1])
 
-    monkeypatch.setattr(ranking, "teacher_q", spy_q)
+    monkeypatch.setattr(ranking, "teacher_q_from_feat", spy_q)
     monkeypatch.setattr(ranking, "teacher_feat", spy_feat)
     monkeypatch.setattr(ranking, "q_head", spy_qhead)
     post, _ = observe(wm, batch, jax.random.PRNGKey(1))
@@ -209,8 +209,11 @@ def test_alignment_logged_action_for_state_t_is_action_t_plus_1(cfg, wm, teacher
     # the state side: image[t], t = 0..T-2, and posterior feat at t (last step dropped)
     imgs = batch.image[:, :-1]
     np.testing.assert_array_equal(seen["feat_image"].reshape(B, T - 1, 64, 64, 3), imgs)
-    np.testing.assert_array_equal(
-        seen["q_image"].reshape(B, T - 1, N, 64, 64, 3)[:, :, 3], imgs)
+    # the teacher Q reuses the state features (no re-encoding per candidate): candidate k of state t
+    # gets the features of image[t]
+    img_feat = imgs.reshape(B, T - 1, -1)[..., :3].astype(np.float32)
+    for k in range(N):
+        np.testing.assert_array_equal(seen["q_feat"].reshape(B, T - 1, N, 3)[:, :, k], img_feat)
     np.testing.assert_allclose(seen["wm_feat"].reshape(B, T - 1, N, -1)[:, :, 5], np.asarray(f[:, :-1]))
 
 

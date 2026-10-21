@@ -23,6 +23,10 @@ class ArtifactCache:
     def path(self, group: str, key: str) -> Path:
         return self.root / group / f"{key}.pkl"
 
+    def log_path(self, group: str, key: str) -> Path:
+        """Where the training log of the artifact at `path(group, key)` goes (JSONL, same directory)."""
+        return self.root / group / f"{key}.log.jsonl"
+
     def get_or_build(self, group: str, key: str, build: Callable[[], T]) -> T:
         """The cached artifact if present, else `build()` stored and returned. A build that raises
         stores nothing."""

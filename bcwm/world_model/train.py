@@ -4,6 +4,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 
+from bcwm import train_log
 from bcwm.config import Config
 from bcwm.data.vd4rl import sample_sequences
 from bcwm.world_model.rssm import RankFn, WMParams, wm_init, wm_loss
@@ -20,8 +21,11 @@ def _make_update(tx, rank_fn: RankFn | None):
     return update
 
 
-def train_world_model(cfg: Config, train_eps: list[dict], key, rank_fn: RankFn | None = None) -> WMParams:
-    """Run `cfg.wm_steps` Adam updates of `wm_loss` on sequences sampled from `train_eps`."""
+def train_world_model(cfg: Config, train_eps: list[dict], key, rank_fn: RankFn | None = None,
+                      log_path=None) -> WMParams:
+    """Run `cfg.wm_steps` Adam updates of `wm_loss` on sequences sampled from `train_eps`. Metrics are
+    logged (to `log_path`, if given) and checked for finiteness every `train_log.LOG_EVERY` steps and at
+    the last step; a non-finite value raises FloatingPointError."""
     k_init, k_loop, k_seed = jax.random.split(key, 3)
     rng = np.random.default_rng(int(jax.random.randint(k_seed, (), 0, 2 ** 31 - 1)))
     action_dim = train_eps[0]["action"].shape[-1]
@@ -29,10 +33,9 @@ def train_world_model(cfg: Config, train_eps: list[dict], key, rank_fn: RankFn |
     tx = optax.chain(optax.clip_by_global_norm(GRAD_CLIP), optax.adam(cfg.wm_lr, eps=1e-5))
     opt_state = tx.init(p)
     update = _make_update(tx, rank_fn)
-    metrics = {}
     for i in range(cfg.wm_steps):
         batch = jax.tree_util.tree_map(jnp.asarray, sample_sequences(train_eps, cfg.wm_batch, cfg.seq_len, rng))
         p, opt_state, metrics = update(p, opt_state, batch, jax.random.fold_in(k_loop, i))
-    if cfg.wm_steps > 0 and not all(np.isfinite(float(v)) for v in metrics.values()):
-        raise FloatingPointError(f"world-model training diverged: final metrics {jax.tree_util.tree_map(float, metrics)}")
+        if train_log.should_log(i + 1, cfg.wm_steps):
+            train_log.log_metrics(log_path, "world_model", i + 1, metrics)
     return p

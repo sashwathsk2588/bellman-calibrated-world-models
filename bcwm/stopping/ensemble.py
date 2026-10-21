@@ -18,6 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 
+from bcwm import train_log
 from bcwm.config import Config
 from bcwm.data.vd4rl import sample_sequences
 from bcwm.nets import MLP
@@ -72,12 +73,14 @@ def _pairs(wm, batch: SeqBatch, key):
     return _inputs(f[:, :-1], a[:, 1:]), f[:, 1:]
 
 
-def train_dyn_ensemble(cfg: Config, wm, train_eps: list[dict], key) -> EnsParams:
+def train_dyn_ensemble(cfg: Config, wm, train_eps: list[dict], key, log_path=None) -> EnsParams:
     """Train `cfg.n_heads` dynamics heads for `cfg.ens_steps` Adam steps on frozen latents.
 
     Each step samples `cfg.wm_batch` windows of `cfg.seq_len` from `train_eps`, filters them with the
     frozen `wm`, and takes one MSE step on every head (the loss is the sum of per-head means, so each
     head sees exactly its own gradient). All heads see the same batches; they differ by init only.
+    The loss is logged (to `log_path`, if given) and checked for finiteness every `train_log.LOG_EVERY`
+    steps and at the last step; a non-finite value raises FloatingPointError.
     """
     if cfg.n_heads < 2:
         raise ValueError(f"disagreement needs cfg.n_heads >= 2, got {cfg.n_heads}")
@@ -102,13 +105,15 @@ def train_dyn_ensemble(cfg: Config, wm, train_eps: list[dict], key) -> EnsParams
             pred = jax.vmap(lambda p: net.apply({"params": p}, x))(ps)       # [H, B, T-1, D]
             return jnp.sum(jnp.mean((pred - y) ** 2, axis=(1, 2, 3)))
 
-        grads = jax.grad(loss_fn)(params)
+        loss, grads = jax.value_and_grad(loss_fn)(params)
         updates, opt = tx.update(grads, opt, params)
-        return optax.apply_updates(params, updates), opt
+        return optax.apply_updates(params, updates), opt, loss
 
     params, opt = ens.net, tx.init(ens.net)
     batch = first
-    for k in jax.random.split(k_run, cfg.ens_steps):
-        params, opt = step(params, opt, wm, batch, k)
+    for i, k in enumerate(jax.random.split(k_run, cfg.ens_steps)):
+        params, opt, loss = step(params, opt, wm, batch, k)
+        if train_log.should_log(i + 1, cfg.ens_steps):
+            train_log.log_metrics(log_path, "ensemble", i + 1, {"loss": loss})
         batch = sample()
     return EnsParams(params, cfg, feat_dim)

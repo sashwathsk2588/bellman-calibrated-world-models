@@ -20,6 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 
+from bcwm import train_log
 from bcwm.config import Config
 from bcwm.data.vd4rl import sample_transitions
 from bcwm.nets import MLP, ConvEncoder, random_shift
@@ -131,8 +132,10 @@ def teacher_update(state: TeacherState, batch, key, *, cfg: Config):
     return TeacherState(TeacherParams(online, target), opt_state, state.step + 1), metrics
 
 
-def train_teacher(cfg: Config, train_eps: list[dict], key) -> TeacherParams:
-    """Run `cfg.teacher_steps` IQL updates on transitions sampled from `train_eps`."""
+def train_teacher(cfg: Config, train_eps: list[dict], key, log_path=None) -> TeacherParams:
+    """Run `cfg.teacher_steps` IQL updates on transitions sampled from `train_eps`. Metrics are logged
+    (to `log_path`, if given) and checked for finiteness every `train_log.LOG_EVERY` steps and at the
+    last step; a non-finite value raises FloatingPointError."""
     k_init, k_loop, k_seed = jax.random.split(key, 3)
     rng = np.random.default_rng(int(jax.random.randint(k_seed, (), 0, 2 ** 31 - 1)))
     action_dim = train_eps[0]["action"].shape[-1]
@@ -140,8 +143,8 @@ def train_teacher(cfg: Config, train_eps: list[dict], key) -> TeacherParams:
     for i in range(cfg.teacher_steps):
         batch = jax.tree_util.tree_map(jnp.asarray, sample_transitions(train_eps, cfg.teacher_batch, rng))
         state, metrics = teacher_update(state, batch, jax.random.fold_in(k_loop, i), cfg=cfg)
-    if cfg.teacher_steps > 0 and not all(np.isfinite(float(v)) for v in metrics.values()):
-        raise FloatingPointError(f"teacher training diverged: final metrics {jax.tree_util.tree_map(float, metrics)}")
+        if train_log.should_log(i + 1, cfg.teacher_steps):
+            train_log.log_metrics(log_path, "teacher", i + 1, metrics)
     return state.params
 
 

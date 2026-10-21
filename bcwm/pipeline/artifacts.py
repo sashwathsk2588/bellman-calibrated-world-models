@@ -3,8 +3,9 @@
 An artifact lives at `root/{group}/{key}.pkl`. Pytrees are converted to host NumPy (`jax.device_get`)
 before pickling, so a cache written on a GPU machine loads on a CPU one. Writes go to a temp file in the
 same directory and are published with `os.replace`, so a crash never leaves a partial file at the final
-path. Flax structs with static fields (WMParams, KnnSupport, EnsParams) pickle as ordinary dataclasses.
+path. A file that fails to unpickle (truncated copy, incompatible class) is logged, deleted and rebuilt. Flax structs with static fields (WMParams, KnnSupport, EnsParams) pickle as ordinary dataclasses.
 """
+import logging
 import os
 import pickle
 import tempfile
@@ -14,6 +15,7 @@ from typing import Callable, TypeVar
 import jax
 
 T = TypeVar("T")
+log = logging.getLogger(__name__)
 
 
 class ArtifactCache:
@@ -28,12 +30,18 @@ class ArtifactCache:
         return self.root / group / f"{key}.log.jsonl"
 
     def get_or_build(self, group: str, key: str, build: Callable[[], T]) -> T:
-        """The cached artifact if present, else `build()` stored and returned. A build that raises
-        stores nothing."""
+        """The cached artifact if present and readable, else `build()` stored and returned. A build that
+        raises stores nothing; a cached file that cannot be unpickled is deleted (with a warning) and
+        rebuilt."""
         path = self.path(group, key)
         if path.is_file():
-            with open(path, "rb") as f:
-                return pickle.load(f)
+            try:
+                with open(path, "rb") as f:
+                    return pickle.load(f)
+            except Exception as e:  # noqa: BLE001 - any unreadable artifact is rebuilt, never trusted
+                log.warning("cache %s/%s: cannot unpickle %s (%s: %s); deleting it and rebuilding",
+                            group, key, path, type(e).__name__, e)
+                path.unlink(missing_ok=True)
         value = build()
         self._write(path, jax.device_get(value))
         return value

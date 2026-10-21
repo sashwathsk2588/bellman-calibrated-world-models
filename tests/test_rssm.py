@@ -7,9 +7,9 @@ import pytest
 
 from bcwm.config import Config
 from bcwm.data.vd4rl import load_episodes, sample_sequences
-from bcwm.types import SeqBatch
-from bcwm.world_model.rssm import (decode, feat, img_step, observe, q_head, reward_head, wm_init,
-                                   wm_loss)
+from bcwm.types import RSSMState, SeqBatch
+from bcwm.world_model.rssm import (decode, feat, img_step, obs_step, observe, q_head, reward_head,
+                                   wm_init, wm_loss)
 from bcwm.world_model.train import train_world_model
 
 ACTION_DIM = 2
@@ -267,3 +267,26 @@ def test_training_halves_reward_mse(synthetic_dataset):
     # beyond fitting the mean: the model must use the action to predict reward
     var = float(np.var(probe.reward))
     assert after < var, (after, var)
+
+
+def test_obs_step_iterated_reproduces_observe(cfg, params):
+    """Iterating `obs_step` with the per-step keys `observe` derives gives the same posterior and prior."""
+    batch = _batch(cfg)
+    B, T = cfg.wm_batch, cfg.seq_len
+    key = jax.random.PRNGKey(5)
+    post_ref, prior_ref = jax.jit(observe)(params, batch, key)
+    step = jax.jit(obs_step)
+    state = RSSMState(jnp.zeros((B, cfg.deter)), jnp.zeros((B, cfg.stoch, cfg.classes)),
+                      jnp.zeros((B, cfg.stoch, cfg.classes)))
+    prev_action = jnp.zeros((B, ACTION_DIM))
+    posts, priors = [], []
+    for t, k in enumerate(jax.random.split(key, T)):  # observe's scan uses split(key, T)
+        if t > 0:  # is_first only at t = 0: the zero state / zero action stand in for the reset
+            state, prev_action = posts[-1], jnp.asarray(batch.action[:, t])
+        post, prior = step(params, state, prev_action, batch.image[:, t], k)
+        posts.append(post)
+        priors.append(prior)
+    for ref, got in ((post_ref, posts), (prior_ref, priors)):
+        for name in RSSMState._fields:
+            x = np.stack([np.asarray(getattr(s, name)) for s in got], axis=1)
+            np.testing.assert_allclose(x, np.asarray(getattr(ref, name)), atol=1e-4, err_msg=name)

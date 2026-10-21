@@ -7,7 +7,8 @@ an imagined batch from `imagine_truncated`:
                         eps = clip(N(0, policy_noise), +-noise_clip)
     critic loss         mean_B(TD_real^2) + sum_B(w * TD_img^2) / max(sum_B w, 1)
                         (TD^2 is summed over the twin critics; w is the imagined batch weight)
-    actor (TD3+BC)      maximise  lambda * Q_1(f, pi(f)) - ||pi(f) - a_data||^2  on the real batch,
+    actor (TD3+BC)      maximise  lambda * Q_1(f, pi(f)) - mean_{B,A}((pi(f) - a_data)^2)  on the real batch
+                        (element mean, as F.mse_loss in the reference, which bc_alpha = 2.5 is tuned for),
                         lambda = bc_alpha / sg(mean |Q_1|); every `policy_delay` steps, with Polyak
                         target updates (`agent_tau`) on the same steps.
 
@@ -161,7 +162,7 @@ def actor_loss(actor, critic, real: RealBatch, cfg: Config, action_dim: int):
     pi = _pi(actor, action_dim, real.feat)
     q = _twin(critic, real.feat, pi)[0]
     lam = cfg.bc_alpha / jax.lax.stop_gradient(jnp.maximum(jnp.abs(q).mean(), LAMBDA_FLOOR))
-    return -(lam * q.mean()) + jnp.sum((pi - real.action) ** 2, axis=-1).mean()
+    return -(lam * q.mean()) + jnp.mean((pi - real.action) ** 2)  # BC: mean over batch AND action dims
 
 
 @partial(jax.jit, static_argnames=("cfg", "imagine"))

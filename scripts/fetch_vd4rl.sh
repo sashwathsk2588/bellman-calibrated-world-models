@@ -69,6 +69,14 @@ command -v gdown >/dev/null || { echo "gdown not found (pip install gdown)" >&2;
 
 STAGE="$ROOT/_gdown_stage"
 mkdir -p "$STAGE"
+
+# The whole Drive folder is downloaded (its size is unknown): warn when the free space looks small.
+MIN_FREE_GB="${VD4RL_MIN_FREE_GB:-50}"
+FREE_GB=$(( $(df -Pk "$ROOT" | awk 'NR == 2 { print $4 }') / 1048576 ))
+echo "free space on $ROOT: ${FREE_GB} GB"
+if [[ "$FREE_GB" -lt "$MIN_FREE_GB" ]]; then
+  echo "WARNING: under ${MIN_FREE_GB} GB free; the full Drive folder may not fit (continuing; set VD4RL_MIN_FREE_GB to change the threshold)." >&2
+fi
 # shellcheck disable=SC2206  # GDOWN_ARGS is deliberately word-split
 EXTRA=(${GDOWN_ARGS:-})
 echo "downloading Google Drive folder $FOLDER_ID into $STAGE ..."

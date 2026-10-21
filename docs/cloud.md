@@ -12,11 +12,11 @@ Files:
 
 | File | Purpose |
 |---|---|
-| `docker/Dockerfile` | CUDA 12.4.1 + cuDNN runtime, Ubuntu 22.04, Python 3.11, `jax[cuda12]`, the package, `gdown`, `MUJOCO_GL=egl` |
+| `docker/Dockerfile` | CUDA 12.4.1 + cuDNN runtime, Ubuntu 22.04, Python 3.11, `jax[cuda12]`, the package, `gdown`, `MUJOCO_GL=egl`; dependency layers precede the source copy |
 | `.dockerignore` | keeps `.venv`, `.git`, caches and data out of the build context |
 | `scripts/fetch_vd4rl.sh` | `TASK DATASET [--all]`: downloads and lays out `main/TASK/DATASET/64px` |
 | `scripts/check_camera.py` | eval camera vs dataset `is_first` frames (PASS / FAIL at 10/255) |
-| `scripts/bench_timing.py` | runs 1% of each phase, projects GPU-hours, PASS / FAIL against `max_gpu_hours_per_run` |
+| `scripts/bench_timing.py` | runs 1% of each phase for the `ours` and `ensemble` arms, projects GPU-hours, PASS / FAIL / INVALID against `max_gpu_hours_per_run` |
 
 ## 0. Pre-flight on the GPU box
 
@@ -104,7 +104,7 @@ data was recorded: stop and report), and about 100,000 transitions in total.
      unzip -q 64px.zip            # split parts: zip -s 0 64px.zip --out joined.zip && unzip -q joined.zip
      ls 64px | head; ls 64px/*.npz | wc -l
      ```
-- **Disk.** `gdown --folder` cannot pick a sub-folder, so the script downloads the *whole* Drive folder into
+- **Disk.** The script prints the free space before downloading and warns when it is under 50 GB (override the threshold with `VD4RL_MIN_FREE_GB`). `gdown --folder` cannot pick a sub-folder, so the script downloads the *whole* Drive folder into
   `/data/vd4rl/_gdown_stage`, moves the wanted directory out, and deletes the stage. The full folder
   covers every task, dataset and resolution; I do not know its size. Check `df -h /data` first. A failed run
   leaves the stage behind (so a retry can reuse it); delete it with `rm -rf /data/vd4rl/_gdown_stage` when done.
@@ -127,17 +127,24 @@ any further, since every evaluation score depends on it. Repeat for `walker_walk
 ## 4. Time the pipeline
 
 ```bash
+set -o pipefail      # so the pipeline's exit status is the benchmark's, not tee's
 bcwm python scripts/bench_timing.py --task cheetah_run --dataset medium --data-root /data/vd4rl \
     --ledger /app/runs/ledger.csv --usd-per-hour <price from the provider, e.g. 0.55> 2>&1 | tee runs/bench.txt
+echo "exit code: $?"
 ```
 
+Exit codes: 0 = PASS, 1 = FAIL, 2 = INVALID. In any case the **last line of the output** is the verdict; read
+it even if you do not look at the exit code.
+
 The table goes to stdout and progress to stderr (hence `2>&1` for the tee). The benchmark runs 1% of the
-steps of each phase of arm `ours`; every step-driven phase is run three times (throwaway, short, timed), so
-expect it to take on the order of tens of minutes (my estimate, not measured).
+steps of each phase for **both** arms the pilot runs on a seed, `ours` and `ensemble`; every step-driven phase
+is run three times (throwaway, short, timed), so expect it to take on the order of tens of minutes (my
+estimate, not measured).
 
 Output format (numbers below are placeholders to show the shape, not predictions):
 
 ```
+arm: ours
 phase                 measured s   projected h
 ----------------------------------------------
 phase0_teacher             ...          ...
@@ -147,15 +154,22 @@ phase3_agent               ...          ...
 ----------------------------------------------
 total (Phases 0-3)         ...          ...
 
-phase2_ensemble            ...          ...  (not in total)
+arm: ensemble
+phase0_teacher             ...          ...
+phase1_world_model         ...          ...
+phase2_support             ...          ...
+phase2_ensemble            ...          ...
+phase3_agent               ...          ...
+----------------------------------------------
+total (Phases 0-3)         ...          ...
 
 phase0: ... ms/step, teacher support ... s
 ...
-PASS: projected X.XX GPU-hours <= 8.00 (max_gpu_hours_per_run)
+PASS: projected X.XX GPU-hours <= 8.00 (max_gpu_hours_per_run) [worst arm: ensemble]
 ```
 
-**Expected:** the last line is `PASS` (exit code 0): projected Phases 0-3 total is at most
-`max_gpu_hours_per_run` = 8.0. The command exits 1 on `FAIL`.
+**Expected:** the last line is `PASS` (exit code 0): the **larger** of the two arm totals is at most
+`max_gpu_hours_per_run` = 8.0. The command exits 1 on `FAIL` (either arm over the cap) and 2 on `INVALID`.
 
 How to read it:
 
@@ -163,21 +177,25 @@ How to read it:
   fixed-cost items). *projected h* is that per-step cost times the full step count from `Config.default()`.
   JIT compile is removed by differencing a short and a longer run (see the script's docstring); the
   `ms/step` notes show the underlying numbers, so look at them if a row looks off.
-- Phase 3 is projected from four unit costs (real-only step, imagined step, one gate refit, one
-  checkpoint = evaluation episodes + diagnostic) times the event counts that the full config implies, so
-  the periodic costs are not scaled by 1%. This includes checkpoint evaluation because `run_arm` charges it to
-  `phase3_agent` in the ledger. Evaluation needs the simulator, so this step needs working EGL.
-- `phase2_ensemble` is the extra cost of the `ensemble` arm and is excluded from the PASS / FAIL total
-  (it is cached per world model and not part of the 8 h figure in the plan). Add it by hand if you want the
-  worst case.
+- The cap is Phases 0-3 combined for one (setting, seed), and the pilot runs the `ensemble` arm on the same
+  seed, so both arms are costed standalone (cold cache) and the verdict uses the larger total. The
+  `ensemble` arm adds `phase2_ensemble` (`train_dyn_ensemble`) and its Phase 3 uses the ensemble stop signal
+  with threshold matching, which makes each gate refit more expensive; those are measured separately.
+- Phase 3 is projected from four unit costs per arm (real-only step, imagined step, one gate refit, one
+  checkpoint = `eval_episodes` evaluation episodes + diagnostic) times the event counts that the full config
+  implies, so the periodic costs are not scaled by 1%. This includes checkpoint evaluation because `run_arm`
+  charges it to `phase3_agent` in the ledger. Evaluation needs the simulator, so this step needs working EGL.
 - Not included: per-run JIT compile (about a minute per phase, paid on every launch) and data loading.
   Leave some margin: a projection right at the cap has no room for the compile and loading overhead.
-- A `non-positive slope ... clamped to 0` warning on stderr means timing noise exceeded the per-step cost
-  of that phase at this slice size; rerun with a larger `--frac` (e.g. `--frac 0.03`).
+- **INVALID** (exit code 2): at least one measured slope was non-positive, i.e. timing noise exceeded that
+  phase's per-step cost at this slice size, so the projection is not trustworthy (a clamped slope makes the
+  projection too low, which would otherwise read as PASS). The last line names the offending phases. Rerun
+  with a larger `--frac` (e.g. `--frac 0.03`). The ledger row is still written: the run cost real money.
 
-**If it FAILs** (projected total above 8.0 h): shrink `deter`, `hidden`, or the step counts **globally** in
-`Config.default()` (`bcwm/config.py`; never per dataset), record the change in the log below, and rerun this
-step. Remember that changing any field changes the cache hash, so nothing cached under the old config is reused.
+**If it FAILs** (either arm's projected total above 8.0 h): shrink `deter`, `hidden`, or the step counts
+**globally** in `Config.default()` (`bcwm/config.py`; never per dataset), record the change in the log below,
+and rerun this step. Remember that changing any field changes the cache hash, so nothing cached under the old
+config is reused.
 
 ### Config changes made after benchmarking
 
@@ -214,7 +232,7 @@ image and fetched data) if you want the ledger to match the invoice.
 | Step 2: episodes, transitions | |
 | Step 3: camera check (max channel diff, PASS/FAIL) | |
 | Step 4: projected h per phase (0 / 1 / 2 / 3) | |
-| Step 4: projected total (limit 8.0) | |
+| Step 4: projected total, `ours` arm / `ensemble` arm (limit 8.0 for the larger) | |
 | Step 4: `phase2_ensemble` projected h | |
 | Benchmark wall time and spend (ledger row) | |
 | Drive layout notes (anything the fetch script had to work around) | |

@@ -45,13 +45,15 @@ def test_scaled_steps_rejects_a_bad_fraction():
 # --------------------------------------------------------------------------- extrapolation
 def test_slope_and_fixed_recovers_per_step_cost_and_cancels_the_fixed_part():
     # t = 40 s of compile / setup + 0.25 s per step
-    per_step, fixed = bt.slope_and_fixed(40 + 2 * 0.25, 2, 40 + 1000 * 0.25, 1000)
-    assert per_step == pytest.approx(0.25) and fixed == pytest.approx(40.0)
+    slope = bt.slope_and_fixed(40 + 2 * 0.25, 2, 40 + 1000 * 0.25, 1000)
+    assert slope.per_step == pytest.approx(0.25) and slope.fixed == pytest.approx(40.0)
+    assert slope.clamped is False
 
 
-def test_slope_and_fixed_clamps_a_noisy_negative_slope_to_zero():
-    per_step, fixed = bt.slope_and_fixed(5.0, 2, 4.0, 100)  # the longer run was faster: pure noise
-    assert per_step == 0.0 and fixed == pytest.approx(5.0)
+def test_slope_and_fixed_clamps_a_noisy_negative_slope_to_zero_and_says_so():
+    slope = bt.slope_and_fixed(5.0, 2, 4.0, 100)  # the longer run was faster: pure noise
+    assert slope.per_step == 0.0 and slope.fixed == pytest.approx(5.0) and slope.clamped is True
+    assert bt.slope_and_fixed(5.0, 2, 5.0, 100).clamped is True  # a zero slope is not a measurement either
 
 
 def test_slope_and_fixed_needs_the_longer_run_to_have_more_steps():
@@ -81,9 +83,13 @@ def _brute_force_events(cfg):
     return bt.AgentEvents(n_real, n_img, n_refits, n_ckpts)
 
 
-def test_default_config_phase3_has_five_refits_and_ten_checkpoints():
-    ev = bt.agent_events(Config.default())
-    assert ev == bt.AgentEvents(n_real=10_000, n_img=240_000, n_refits=5, n_ckpts=10)
+def test_default_config_phase3_event_counts_follow_from_the_config():
+    cfg = Config.default()
+    assert cfg.warmup_steps < cfg.agent_steps  # otherwise the Phase-3 projection has no imagined steps at all
+    n_img = cfg.agent_steps - cfg.warmup_steps
+    assert bt.agent_events(cfg) == bt.AgentEvents(
+        n_real=cfg.warmup_steps, n_img=n_img,
+        n_refits=math.ceil(n_img / cfg.refit_every), n_ckpts=math.ceil(cfg.agent_steps / cfg.ckpt_every))
 
 
 @pytest.mark.parametrize("changes", [
@@ -116,14 +122,34 @@ def test_verdict_passes_at_or_under_the_cap_and_fails_above():
     assert line.startswith("PASS") and "3.50" in line and "8.00" in line
 
 
-def test_report_lists_phases_total_and_verdict():
-    rows = [bt.PhaseRow("phase0_teacher", 12.0, 1.25), bt.PhaseRow("phase1_world_model", 30.0, 3.5)]
-    text = bt.format_report(rows, 4.75, 8.0, extras=[bt.PhaseRow("phase2_ensemble", 1.0, 0.25)])
-    assert "phase0_teacher" in text and "phase1_world_model" in text and "phase2_ensemble" in text
-    assert "1.25" in text and "3.50" in text
-    assert "total" in text.lower() and "4.75" in text
-    assert text.rstrip().splitlines()[-1].startswith("PASS")
-    assert bt.format_report(rows, 9.0, 8.0).rstrip().splitlines()[-1].startswith("FAIL")
+def _arms(ours_h=4.75, ens_h=5.25):
+    return {"ours": [bt.PhaseRow("phase0_teacher", 12.0, 1.25), bt.PhaseRow("phase3_agent", 30.0, ours_h - 1.25)],
+            "ensemble": [bt.PhaseRow("phase0_teacher", 12.0, 1.25), bt.PhaseRow("phase2_ensemble", 1.0, 0.5),
+                         bt.PhaseRow("phase3_agent", 31.0, ens_h - 1.75)]}
+
+
+def test_report_prints_each_arm_with_its_own_total_and_ends_with_the_verdict():
+    text = bt.format_report(_arms(), 8.0, notes=["a note"])
+    assert "arm: ours" in text and "arm: ensemble" in text and "phase2_ensemble" in text
+    assert "4.75" in text and "5.25" in text and "a note" in text
+    last = text.rstrip().splitlines()[-1]
+    assert last.startswith("PASS") and "5.25" in last and "worst arm: ensemble" in last
+
+
+def test_judge_fails_when_either_arm_exceeds_the_cap():
+    assert bt.judge({"ours": 4.0, "ensemble": 7.9}, 8.0)[0] == 0
+    code, line = bt.judge({"ours": 4.0, "ensemble": 8.1}, 8.0)  # only the ensemble arm is over
+    assert code == 1 and line.startswith("FAIL") and "ensemble" in line
+    code, line = bt.judge({"ours": 8.1, "ensemble": 4.0}, 8.0)
+    assert code == 1 and "ours" in line
+    assert bt.format_report(_arms(ens_h=9.0), 8.0).rstrip().splitlines()[-1].startswith("FAIL")
+
+
+def test_a_clamped_slope_makes_the_result_invalid_instead_of_passing():
+    code, line = bt.judge({"ours": 0.1, "ensemble": 0.1}, 8.0, invalid=["phase3 ours imagined step"])
+    assert code == 2 and line.startswith("INVALID") and "phase3 ours imagined step" in line
+    text = bt.format_report(_arms(), 8.0, invalid=["phase1 world model"])
+    assert text.rstrip().splitlines()[-1].startswith("INVALID")
 
 
 def test_total_hours_sums_projected_hours():
@@ -145,17 +171,36 @@ def test_main_path_runs_end_to_end_on_the_tiny_config(tmp_path, monkeypatch, cap
                     "--tiny", "--ledger", str(ledger)])
 
     out = capsys.readouterr().out
-    assert code == 0, out  # tiny steps project to a negligible number of hours: PASS
-    for phase in ("phase0_teacher", "phase1_world_model", "phase2_support", "phase3_agent", "phase2_ensemble"):
+    # Tiny CPU steps take well under a millisecond, so noise may legitimately clamp a slope (INVALID, 2);
+    # otherwise the tiny projection is a negligible number of hours (PASS, 0). Never FAIL.
+    assert code in (0, 2), out
+    assert out.rstrip().splitlines()[-1].startswith("PASS" if code == 0 else "INVALID")
+    assert "arm: ours" in out and "arm: ensemble" in out
+    for phase in ("phase0_teacher", "phase1_world_model", "phase2_support", "phase2_ensemble", "phase3_agent"):
         assert phase in out
-    assert out.rstrip().splitlines()[-1].startswith("PASS")
+    assert out.count("phase3_agent") == 2  # one per arm
+    assert "phase3 ensemble:" in out and "phase3 ours:" in out
     rows = ledger.read_text().splitlines()
     assert len(rows) == 2 and rows[1].split(",")[2] == "bench_timing"  # header + one spend row
 
 
-def test_main_exits_nonzero_when_the_projection_exceeds_the_cap(monkeypatch, capsys, tmp_path):
-    rows = [bt.PhaseRow("phase3_agent", 1.0, 9.0)]
-    monkeypatch.setattr(bt, "run_benchmark", lambda *a, **k: bt.BenchResult(rows, [], 1.0))
-    code = bt.main(["--task", TASK, "--dataset", DATASET, "--data-root", str(tmp_path)])
-    assert code == 1 and capsys.readouterr().out.rstrip().splitlines()[-1].startswith("FAIL")
-    assert math.isclose(bt.total_hours(rows), 9.0)
+def _fake_result(tmp_path, monkeypatch, arms, invalid=()):
+    monkeypatch.setattr(bt, "run_benchmark", lambda *a, **k: bt.BenchResult(arms, 1.0, (), tuple(invalid)))
+    return ["--task", TASK, "--dataset", DATASET, "--data-root", str(tmp_path)]
+
+
+def test_main_exits_1_when_either_arm_projects_over_the_cap(monkeypatch, capsys, tmp_path):
+    argv = _fake_result(tmp_path, monkeypatch, _arms(ours_h=4.0, ens_h=9.0))
+    assert bt.main(argv) == 1
+    assert capsys.readouterr().out.rstrip().splitlines()[-1].startswith("FAIL")
+
+
+def test_main_exits_0_when_both_arms_fit(monkeypatch, capsys, tmp_path):
+    assert bt.main(_fake_result(tmp_path, monkeypatch, _arms(4.0, 7.0))) == 0
+    assert capsys.readouterr().out.rstrip().splitlines()[-1].startswith("PASS")
+
+
+def test_main_exits_2_and_prints_invalid_when_a_slope_was_clamped(monkeypatch, capsys, tmp_path):
+    argv = _fake_result(tmp_path, monkeypatch, _arms(1.0, 1.0), invalid=["phase1 world model"])
+    assert bt.main(argv) == 2  # a low projection built on a clamped slope must not read as PASS
+    assert capsys.readouterr().out.rstrip().splitlines()[-1].startswith("INVALID")

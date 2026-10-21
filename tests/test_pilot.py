@@ -111,14 +111,14 @@ def write_fake_runs(out_root: Path, steps=(10, 20), nulls=True, **over_by_arm):
             (d / "metrics.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
 
 
-def make_report(tmp_path, ledger_usd=12.5, **kw):
+def make_report(tmp_path, ledger_usd=12.5, agent_steps=20, **kw):
     out_root = tmp_path / "runs"
     write_fake_runs(out_root, **kw)
     ledger = CostLedger(tmp_path / "ledger.csv")
     if ledger_usd:
         ledger.record("r", "phase1", ledger_usd / 0.55, 0.55)
     out = tmp_path / "results" / "pilot.md"
-    text = pilot.write_report(out_root, ledger, out)
+    text = pilot.write_report(out_root, ledger, out, agent_steps)
     assert out.read_text() == text
     return text
 
@@ -195,7 +195,38 @@ def test_report_refuses_when_a_run_is_missing(tmp_path):
     write_fake_runs(out_root)
     (out_root / "base" / "s2" / "metrics.jsonl").unlink()
     with pytest.raises(FileNotFoundError, match="base/s2"):
-        pilot.write_report(out_root, CostLedger(tmp_path / "l.csv"), tmp_path / "pilot.md")
+        pilot.write_report(out_root, CostLedger(tmp_path / "l.csv"), tmp_path / "pilot.md", 20)
+
+
+def test_report_refuses_incomplete_runs(tmp_path):
+    out_root = tmp_path / "runs"
+    write_fake_runs(out_root)                       # checkpoints at steps 10 and 20
+    p = out_root / "ensemble" / "s1" / "metrics.jsonl"
+    p.write_text(p.read_text().splitlines()[0] + "\n")   # keep only the step-10 checkpoint
+    out = tmp_path / "pilot.md"
+    with pytest.raises(ValueError, match=r"ensemble/s1 \(last step 10, expected 20\)"):
+        pilot.write_report(out_root, CostLedger(tmp_path / "l.csv"), out, 20)
+    assert not out.exists()
+    # the same data is complete for a pilot that stops at step 10 only if every run does: it does not
+    with pytest.raises(ValueError, match="incomplete"):
+        pilot.write_report(out_root, CostLedger(tmp_path / "l.csv"), out, 10)
+
+
+def test_report_names_a_torn_metrics_line(tmp_path):
+    out_root = tmp_path / "runs"
+    write_fake_runs(out_root)
+    p = out_root / "base" / "s0" / "metrics.jsonl"
+    p.write_text(p.read_text() + '{"step": 3')
+    with pytest.raises(ValueError, match="base/s0.*unparseable"):
+        pilot.write_report(out_root, CostLedger(tmp_path / "l.csv"), tmp_path / "pilot.md", 20)
+
+
+def test_report_constant_latent_error_makes_the_decision_statistic_unavailable(tmp_path):
+    text = make_report(tmp_path, nulls=False, ours={"oracle_latent_err": 1.0},
+                       ensemble={"oracle_latent_err": 1.0}, base={"oracle_latent_err": 1.0})
+    assert "decision statistic unavailable" in text and "not finite" in text
+    assert "diag_win = False" in text
+    assert "**Verdict: MIXED**" in text
 
 
 def test_report_refuses_a_run_with_a_null_final_score(tmp_path):
@@ -206,7 +237,7 @@ def test_report_refuses_a_run_with_a_null_final_score(tmp_path):
     rows[-1]["score"] = None
     p.write_text("".join(json.dumps(r) + "\n" for r in rows))
     with pytest.raises(ValueError, match="ours/s1"):
-        pilot.write_report(out_root, CostLedger(tmp_path / "l.csv"), tmp_path / "pilot.md")
+        pilot.write_report(out_root, CostLedger(tmp_path / "l.csv"), tmp_path / "pilot.md", 20)
 
 
 # --------------------------------------------------------------------------- launcher
@@ -335,11 +366,11 @@ def test_cli_parses_both_subcommands():
     ap = script.build_parser()
     a = ap.parse_args(["launch", "--data-root", "d", "--cache-root", "c", "--tiny", "--allow-reserve"])
     assert a.cmd == "launch" and a.tiny and a.allow_reserve
-    assert a.out_root == Path("runs/pilot") and a.data_root == Path("d") and a.cache_root == Path("c")
-    b = ap.parse_args(["report", "--data-root", "d", "--cache-root", "c", "--ledger", "l.csv"])
-    assert b.cmd == "report" and b.ledger == Path("l.csv")
+    assert a.out_root is None and a.ledger is None and a.data_root == Path("d") and a.cache_root == Path("c")
+    b = ap.parse_args(["report", "--data-root", "d", "--cache-root", "c", "--ledger", "l.csv", "--tiny"])
+    assert b.cmd == "report" and b.ledger == Path("l.csv") and b.tiny
     with pytest.raises(SystemExit):
-        ap.parse_args(["report", "--data-root", "d", "--cache-root", "c", "--tiny"])
+        ap.parse_args(["report", "--data-root", "d", "--cache-root", "c", "--allow-reserve"])
 
 
 def test_cli_report_end_to_end(tmp_path, capsys):
@@ -348,7 +379,7 @@ def test_cli_report_end_to_end(tmp_path, capsys):
     write_fake_runs(out_root)
     results = tmp_path / "results" / "pilot.md"
     code = script.main(["report", "--data-root", "d", "--cache-root", "c", "--out-root", str(out_root),
-                        "--ledger", str(tmp_path / "ledger.csv"), "--results", str(results)])
+                        "--ledger", str(tmp_path / "ledger.csv"), "--results", str(results), "--tiny"])
     assert code == 0 and "**Verdict: CONTINUE**" in results.read_text()
     assert "Verdict: CONTINUE" in capsys.readouterr().out
 
@@ -360,3 +391,27 @@ def test_cli_launch_returns_nonzero_when_budget_stops_it(tmp_path, fake_run_arm,
     code = script.main(["launch", "--data-root", "d", "--cache-root", "c", "--tiny",
                         "--out-root", str(tmp_path / "o"), "--ledger", str(tmp_path / "l.csv")])
     assert code != 0 and fake_run_arm == []
+
+
+def test_cli_launch_tiny_refuses_default_paths(tmp_path, fake_run_arm, capsys):
+    script = _load_script()
+    base = ["launch", "--data-root", "d", "--cache-root", "c", "--tiny"]
+    for extra in ([], ["--out-root", str(tmp_path / "o")], ["--ledger", str(tmp_path / "l.csv")]):
+        with pytest.raises(SystemExit) as e:
+            script.main(base + extra)
+        assert e.value.code != 0
+        assert "explicit --out-root and --ledger" in capsys.readouterr().err
+    assert fake_run_arm == []
+
+
+def test_cli_report_prints_a_clean_error_and_exits_1(tmp_path, capsys):
+    script = _load_script()
+    out_root = tmp_path / "runs"
+    write_fake_runs(out_root)
+    (out_root / "base" / "s2" / "metrics.jsonl").unlink()
+    results = tmp_path / "pilot.md"
+    code = script.main(["report", "--data-root", "d", "--cache-root", "c", "--out-root", str(out_root),
+                        "--ledger", str(tmp_path / "l.csv"), "--results", str(results), "--tiny"])
+    err = capsys.readouterr().err
+    assert code == 1 and err.startswith("error:") and "base/s2" in err and err.count("\n") == 1
+    assert not results.exists()

@@ -19,6 +19,9 @@ from bcwm.pipeline.costlog import CostLedger
 from bcwm.pipeline import pilot
 
 
+DEFAULT_OUT_ROOT, DEFAULT_LEDGER = Path("runs/pilot"), Path("runs/ledger.csv")
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -26,10 +29,12 @@ def build_parser() -> argparse.ArgumentParser:
         p = sub.add_parser(name, help=f"{name} the pilot")
         p.add_argument("--data-root", required=True, type=Path)
         p.add_argument("--cache-root", required=True, type=Path)
-        p.add_argument("--out-root", type=Path, default=Path("runs/pilot"))
-        p.add_argument("--ledger", type=Path, default=Path("runs/ledger.csv"))
+        p.add_argument("--out-root", type=Path, default=None, help=f"default {DEFAULT_OUT_ROOT}")
+        p.add_argument("--ledger", type=Path, default=None, help=f"default {DEFAULT_LEDGER}")
+        p.add_argument("--tiny", action="store_true",
+                       help="Config.tiny() (launch: also no episode-length check); needs explicit --out-root/--ledger"
+                       if name == "launch" else "expect Config.tiny()'s agent_steps in the metrics files")
         if name == "launch":
-            p.add_argument("--tiny", action="store_true", help="Config.tiny() and no episode-length check")
             p.add_argument("--allow-reserve", action="store_true", help="let the launch spend the held-back reserve")
         else:
             p.add_argument("--results", type=Path, default=Path("results/pilot.md"), help="report output path")
@@ -37,13 +42,22 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
-    args = build_parser().parse_args(argv)
-    ledger = CostLedger(args.ledger)
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    if args.cmd == "launch" and args.tiny and (args.out_root is None or args.ledger is None):
+        ap.error("launch --tiny would write smoke-test runs and ledger rows into the real pilot paths; "
+                 "pass explicit --out-root and --ledger (e.g. a scratch directory)")
+    out_root = args.out_root or DEFAULT_OUT_ROOT
+    ledger = CostLedger(args.ledger or DEFAULT_LEDGER)
+    cfg = Config.tiny() if args.tiny else Config.default()
     if args.cmd == "launch":
-        cfg = Config.tiny() if args.tiny else Config.default()
-        return pilot.launch(cfg, args.data_root, args.cache_root, args.out_root, ledger,
+        return pilot.launch(cfg, args.data_root, args.cache_root, out_root, ledger,
                             tiny=args.tiny, allow_reserve=args.allow_reserve).exit_code
-    text = pilot.write_report(args.out_root, ledger, args.results)
+    try:
+        text = pilot.write_report(out_root, ledger, args.results, cfg.agent_steps)
+    except (OSError, ValueError) as e:  # missing / torn / incomplete runs, null final scores
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     print(next(l for l in text.splitlines() if l.startswith("**Verdict:")).strip("*"))
     print(f"wrote {args.results}")
     return 0

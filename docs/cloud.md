@@ -316,8 +316,10 @@ mkdir -p results && cp runs/pilot.md results/pilot.md
 cat results/pilot.md
 ```
 
-The last lines printed by `report` are `Verdict: CONTINUE|MIXED|PIVOT` and `wrote runs/pilot.md`. It exits
-nonzero, naming the run, if any of the nine metrics files is missing or empty or a run's final score is null.
+The last lines printed by `report` are `Verdict: CONTINUE|MIXED|PIVOT` and `wrote runs/pilot.md`. It prints a one-line
+`error: ...` and exits 1, naming the run, if any of the nine metrics files is missing, empty, torn, **incomplete**
+(last `step` != `agent_steps`, i.e. a run still going or crashed) or has a null final score; no verdict is issued
+from partial runs.
 (Launched without `bcwm`, on the laptop: `.venv/bin/python scripts/pilot.py report ...` with the host paths and
 no `--results` override writes `results/pilot.md` directly.)
 

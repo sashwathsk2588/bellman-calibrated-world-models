@@ -144,7 +144,10 @@ def load_runs(out_root) -> dict[tuple[str, int], list[dict]]:
             if not path.is_file():
                 missing.append(_name(arm, seed))
                 continue
-            rows = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
+            try:
+                rows = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
+            except json.JSONDecodeError as e:
+                raise ValueError(f"{_name(arm, seed)}: {path} has an unparseable line (torn write?): {e}") from e
             if not rows:
                 missing.append(_name(arm, seed) + " (empty)")
                 continue
@@ -152,6 +155,14 @@ def load_runs(out_root) -> dict[tuple[str, int], list[dict]]:
     if missing:
         raise FileNotFoundError(f"no {METRICS_FILE} for: " + ", ".join(missing) + f" under {out_root}")
     return runs
+
+
+def check_complete(runs, agent_steps: int) -> None:
+    """Raise ValueError naming every run whose last row is not the final checkpoint (`step == agent_steps`)."""
+    bad = [f"{_name(arm, seed)} (last step {runs[(arm, seed)][-1].get('step')!r}, expected {agent_steps})"
+           for arm in ARMS for seed in SEEDS if runs[(arm, seed)][-1].get("step") != agent_steps]
+    if bad:
+        raise ValueError("incomplete runs, refusing to issue a verdict: " + "; ".join(bad))
 
 
 def _ok(v) -> bool:
@@ -195,7 +206,7 @@ def _score_table(runs) -> list[str]:
         s = np.asarray(final_scores(runs, arm))
         lines.append(f"| {arm} | {s.mean():.2f} ± {s.std(ddof=1):.2f} | seeds: {', '.join(f'{v:.1f}' for v in s)} |")
     for name, v in PUBLISHED[(TASK, DATASET)].items():
-        note = "published, mean of 6 seeds" if name != "best" else "published, best of the columns above"
+        note = "published" if name != "best" else "published, best of the columns above"
         lines.append(f"| {name} | {v:.1f} | {note} |")
     return lines
 
@@ -221,17 +232,28 @@ def _diag_table(pooled) -> list[str]:
     return lines
 
 
-def build_report(runs, total_usd: float) -> str:
-    """The markdown text of `results/pilot.md` for `runs` (see `load_runs`) and the ledger total."""
+def build_report(runs, total_usd: float, agent_steps: int) -> str:
+    """The markdown text of `results/pilot.md` for `runs` (see `load_runs`) and the ledger total. Raises
+    ValueError if any run has not reached its final checkpoint (`agent_steps`)."""
+    check_complete(runs, agent_steps)
     ours, ens = final_scores(runs, "ours"), final_scores(runs, "ensemble")
     pooled = [r for arm in ARMS for seed in SEEDS for r in runs[(arm, seed)]]
 
     # the decision statistic: rho(bellman) - rho(latent) against gap, on rows where all three are present
     dkeys = ("oracle_bellman_err", "oracle_latent_err", "gap")
     kept, dropped = _complete_rows(pooled, dkeys)
-    diff = None
+    diff, why = None, f"insufficient data: {len(kept)} rows left, {dropped} dropped"
     if len(kept) >= MIN_ROWS:
-        diff = rho_diff_ci([r[dkeys[0]] for r in kept], [r[dkeys[1]] for r in kept], [r["gap"] for r in kept])
+        try:
+            diff = tuple(rho_diff_ci([r[dkeys[0]] for r in kept], [r[dkeys[1]] for r in kept],
+                                     [r["gap"] for r in kept]))
+        except ValueError as e:
+            why = f"rho_diff_ci raised: {e}"
+        else:
+            if not all(math.isfinite(v) for v in diff):
+                why = (f"rho_diff_ci is not finite {tuple(_f(v, 3) for v in diff)}, e.g. a constant "
+                       "metric or gap has no rank correlation")
+                diff = None
     d_win = diag_win(diff) if diff is not None else False
     verdict = decide_pilot(ours, ens, diff if diff is not None else (float("nan"),) * 3)
 
@@ -248,8 +270,7 @@ def build_report(runs, total_usd: float) -> str:
          "### Decision statistic", ""]
     if diff is None:
         L += [f"ρ(oracle_bellman_err, gap) − ρ(oracle_latent_err, gap): decision statistic unavailable "
-              f"(insufficient data: {len(kept)} rows left, {dropped} dropped). The verdict below is computed "
-              "with diag_win = False."]
+              f"({why}). The verdict below is computed with diag_win = False."]
     else:
         L += [f"ρ(oracle_bellman_err, gap) − ρ(oracle_latent_err, gap) = {_f(diff[0], 3)}, "
               f"{int(round(100 * CI_LEVEL))}% CI {_ci(diff[1], diff[2])} ({len(kept)} rows used, {dropped} dropped)."]
@@ -264,22 +285,18 @@ def build_report(runs, total_usd: float) -> str:
           "## Watch", ""]
     flagged = [(a, _arm_mean(runs, a, "zero_len_frac")) for a in ARMS]
     flagged = [(a, z) for a, z in flagged if math.isfinite(z) and z > GATE_SHUT]
-    steps = {a: {runs[(a, s)][-1].get("step") for s in SEEDS} for a in ARMS}
-    all_steps = set().union(*steps.values())
     if flagged:
         L += [f"- arm `{a}`: mean zero_len_frac {z:.3f} > {GATE_SHUT}: the gate is shut (rollouts are almost "
               "always truncated at step 1), so the agent is effectively real-data only." for a, z in flagged]
     else:
         L += [f"- No arm has mean zero_len_frac > {GATE_SHUT}."]
-    if len(all_steps) > 1:
-        L += [f"- Final checkpoint steps differ between runs ({sorted(map(str, all_steps))}); "
-              "some run is incomplete: " + "; ".join(f"{a}: {sorted(map(str, v))}" for a, v in steps.items())]
     return "\n".join(L) + "\n"
 
 
-def write_report(out_root, ledger: CostLedger, out_path) -> str:
-    """Load the nine runs, write the report to `out_path`, and return its text."""
-    text = build_report(load_runs(out_root), ledger.total_usd())
+def write_report(out_root, ledger: CostLedger, out_path, agent_steps: int) -> str:
+    """Load the nine runs, write the report to `out_path`, and return its text. Nothing is written if a
+    run is missing, torn, or incomplete (`step != agent_steps` on its last row)."""
+    text = build_report(load_runs(out_root), ledger.total_usd(), agent_steps)
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(text)

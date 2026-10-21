@@ -243,7 +243,7 @@ class _Gate(NamedTuple):
 
 def _refit(cfg: Config, arm: ArmSpec, wm, p: AgentParams, train_eps, heldout_eps, train_lat: LatentData,
            held_lat: LatentData, support, ens, rng: np.random.Generator, key) -> _Gate:
-    k_bell, k_pix, k_roll = jax.random.split(key, 3)
+    k_bell, k_pix, k_roll, k_match = jax.random.split(key, 4)
     train_segs = recalib.sample_segments(train_eps, recalib.N_SEGMENTS_TRAIN, cfg.H_max, rng, cfg.burn_in)
     held_segs = recalib.sample_segments(heldout_eps, recalib.N_SEGMENTS_HELDOUT, cfg.H_max, rng, cfg.burn_in)
     head, calib = recalib.fit_estimator(cfg, wm, target_value, p, train_segs, held_segs, "bellman", k_bell)
@@ -262,7 +262,11 @@ def _refit(cfg: Config, arm: ArmSpec, wm, p: AgentParams, train_eps, heldout_eps
     else:
         p_head, p_calib = recalib.fit_estimator(cfg, wm, target_value, p, train_segs, held_segs, "pixel", k_pix)
         signal = StopSignal(kind="calibrated_pixel", head=p_head, calib=p_calib)
-    start = take(train_lat, rng.integers(0, len(train_lat.reward), recalib.MATCH_BATCH)).start
+    # Matching start states come from their own generator (derived from this refit's key), not the
+    # shared `rng`: only the matched arms draw them, so drawing from `rng` would desynchronise the
+    # real-batch stream of arms that share a seed.
+    match_rng = np.random.default_rng(int(jax.random.randint(k_match, (), 0, 2 ** 31 - 1)))
+    start = take(train_lat, match_rng.integers(0, len(train_lat.reward), recalib.MATCH_BATCH)).start
     arm_support = support if arm.use_support else None
 
     def lengths(sig, thr, sup):
@@ -293,13 +297,20 @@ def _validate(arm: ArmSpec, support, ens):
 # --------------------------------------------------------------------------- training loop
 def train_agent(cfg: Config, arm: ArmSpec, wm: WMParams, train_eps: list[dict], heldout_eps: list[dict],
                 support: Optional[KnnSupport], ens: Optional[EnsParams], key,
-                on_checkpoint: Callable[[int, AgentParams, AgentContext], None]) -> AgentParams:
+                on_checkpoint: Callable[[int, AgentParams, AgentContext], None],
+                latents: Optional[tuple[LatentData, LatentData]] = None) -> AgentParams:
     """Run `cfg.agent_steps` updates for `arm`; `on_checkpoint(steps_done, params, ctx)` fires every
-    `cfg.ckpt_every` steps and after the last step. Returns the final params."""
+    `cfg.ckpt_every` steps and after the last step. Returns the final params.
+
+    `latents=(train_lat, held_lat)` are the frozen-WM encodings of `train_eps` / `heldout_eps`; when
+    given they are used as is (so a caller that already encoded them, e.g. to fit the support index,
+    shares exactly the same latents), otherwise they are encoded here."""
     _validate(arm, support, ens)
     k_tr, k_ho, k_init, k_loop, k_refit, k_seed = jax.random.split(key, 6)
-    train_lat = encode_episodes(wm, train_eps, k_tr)
-    held_lat = encode_episodes(wm, heldout_eps, k_ho)
+    if latents is None:
+        train_lat, held_lat = encode_episodes(wm, train_eps, k_tr), encode_episodes(wm, heldout_eps, k_ho)
+    else:
+        train_lat, held_lat = latents
     rng = np.random.default_rng(int(jax.random.randint(k_seed, (), 0, 2 ** 31 - 1)))
     n = len(train_lat.reward)
     state = init_train_state(cfg, k_init, train_lat.feat.shape[-1], train_lat.action.shape[-1])

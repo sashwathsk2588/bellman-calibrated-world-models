@@ -150,7 +150,7 @@ def test_actor_objective_is_td3bc_with_stop_gradient_lambda(world):
     def manual(actor, lam):
         pi = jnp.tanh(td3bc._actor_net(ACTION_DIM).apply({"params": actor}, real.feat))
         q = td3bc._twin(p.critic, real.feat, pi)[0]
-        return -(lam * q.mean()) + jnp.sum((pi - real.action) ** 2, -1).mean()
+        return -(lam * q.mean()) + jnp.mean((pi - real.action) ** 2)
 
     pi = act(p, real.feat)
     lam = cfg.bc_alpha / jnp.abs(td3bc._twin(p.critic, real.feat, pi)[0]).mean()
@@ -159,6 +159,20 @@ def test_actor_objective_is_td3bc_with_stop_gradient_lambda(world):
     g_const = jax.grad(manual)(p.actor, lam)  # lambda held constant
     for x, y in zip(jax.tree_util.tree_leaves(g), jax.tree_util.tree_leaves(g_const)):
         np.testing.assert_allclose(x, y, rtol=1e-5, atol=1e-7)
+
+
+def test_actor_bc_term_is_the_element_mean_over_batch_and_action_dims(world):
+    """Pin the BC normalization: with bc_alpha = 0 the actor loss is the BC term alone, which must be
+    mean over batch AND action dims of (pi - a)^2 (the reference F.mse_loss), not a per-sample sum."""
+    p = _state(world).params
+    last = f"Dense_{td3bc.AGENT_LAYERS}"  # MLP's output layer: zero kernel, bias = arctanh(c) => pi(f) = c
+    c = np.array([0.5, -0.25], np.float32)
+    actor = {**p.actor, last: {"kernel": jnp.zeros_like(p.actor[last]["kernel"]), "bias": jnp.arctanh(c)}}
+    real = _real(world, 3)._replace(action=jnp.array([[1.0, 0.0], [0.0, 1.0], [-1.0, -1.0]]))
+    np.testing.assert_allclose(td3bc._pi(actor, ACTION_DIM, real.feat), np.broadcast_to(c, (3, 2)), rtol=1e-6)
+    expected = np.mean((c - np.asarray(real.action)) ** 2)  # 6 elements; a per-sample sum would be 2x this
+    got = actor_loss(actor, p.critic, real, replace(world.cfg, bc_alpha=0.0), ACTION_DIM)
+    np.testing.assert_allclose(got, expected, rtol=1e-6)
 
 
 def test_all_truncated_rollouts_give_the_real_only_critic_loss(world):

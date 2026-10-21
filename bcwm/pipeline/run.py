@@ -6,8 +6,8 @@
              dynamics ensemble (`ensemble`)  cache group `ensemble`
     Phase 3  TD3+BC agent, logging one metrics row per checkpoint
 
-Cache keys are `{task}-{dataset}-s{seed}-{cfg.hash(group)}`; the support and ensemble keys also carry
-the world-model hash, since they are built on its latents. The train / held-out split depends on the
+Cache keys are `{task}-{dataset}-s{seed}-{cfg.hash(group)}` (see `cache_keys`); the support and
+ensemble keys also carry the world-model hash, since they are built on its latents. The train / held-out split depends on the
 run seed only, so the seed in the key pins the split. `base` trains its world model with
 `replace(cfg, w_rank=0.0)`, which hashes differently from the ranked one and therefore gets its own
 entry; the no-ranking ablation is `run_arm(replace(cfg, w_rank=0.0), "ours", ...)`, which reuses it.
@@ -87,6 +87,22 @@ def _key(seed: int, name: str):
     return jax.random.fold_in(jax.random.PRNGKey(seed), zlib.crc32(name.encode()))
 
 
+def cache_keys(cfg: Config, arm: str, task: str, dataset: str, seed: int) -> dict[str, str]:
+    """Cache key of each artifact group for this run (see the module docstring).
+
+    The world-model key also carries the `support` hash when the model is ranked, because the ranking
+    mask comes from a teacher-feature kNN support fit with pca_dim / knn_k / quantile; an unranked model
+    ignores them, so `base` and the no-ranking ablation keep sharing one entry. The support and ensemble
+    keys carry that same world-model id, and the ensemble key also carries the `calibration` hash
+    because its MLPs are sized by `head_hidden`."""
+    wm_cfg = replace(cfg, w_rank=0.0) if arm == "base" else cfg
+    base = f"{task}-{dataset}-s{seed}"
+    wm_id = wm_cfg.hash("world_model") + (f"-{wm_cfg.hash('support')}" if wm_cfg.w_rank > 0 else "")
+    return {"teacher": f"{base}-{wm_cfg.hash('teacher')}", "world_model": f"{base}-{wm_id}",
+            "support": f"{base}-{wm_id}-{cfg.hash('support')}",
+            "ensemble": f"{base}-{wm_id}-{cfg.hash('ensemble')}-{cfg.hash('calibration')}"}
+
+
 def _jsonable_row(row: dict) -> dict:
     """Strict-JSON copy of `row`: NumPy scalars become Python ones, NaN / +-inf / None become null, and
     the keys whose value was NaN or +-inf are listed under `nonfinite`."""
@@ -121,7 +137,7 @@ def run_arm(cfg: Config, arm: str, task: str, dataset: str, seed: int, data_root
     cache = ArtifactCache(Path(cache_root))
     wm_cfg = replace(cfg, w_rank=0.0) if arm == "base" else cfg  # `base`: an unranked world model
     base = f"{task}-{dataset}-s{seed}"
-    wm_hash = wm_cfg.hash("world_model")
+    keys = cache_keys(cfg, arm, task, dataset, seed)
     clock = _PhaseClock()
     run_id = f"{base}-{arm}-{cfg.hash('agent')}"
     rows: list[dict] = []
@@ -130,27 +146,27 @@ def run_arm(cfg: Config, arm: str, task: str, dataset: str, seed: int, data_root
             rank_fn = None
             if wm_cfg.w_rank > 0:
                 with clock.phase("phase0_teacher"):
-                    teacher = cache.get_or_build("teacher", f"{base}-{wm_cfg.hash('teacher')}",
+                    teacher = cache.get_or_build("teacher", keys["teacher"],
                                                  lambda: train_teacher(wm_cfg, train_eps, _key(seed, "teacher")))
                     teacher_support = fit_teacher_support(teacher, train_eps, held_eps, wm_cfg)
                 rank_fn = make_rank_fn(teacher, teacher_support, wm_cfg)
             return train_world_model(wm_cfg, train_eps, _key(seed, "world_model"), rank_fn)
 
         with clock.phase("phase1_world_model"):
-            wm = cache.get_or_build("world_model", f"{base}-{wm_hash}", build_world_model)
+            wm = cache.get_or_build("world_model", keys["world_model"], build_world_model)
 
         with clock.phase("phase2_support"):
             k_lat_tr, k_lat_ho = jax.random.split(_key(seed, "latents"))
             latents = (encode_episodes(wm, train_eps, k_lat_tr), encode_episodes(wm, held_eps, k_lat_ho))
             train_lat, held_lat = latents
             support = cache.get_or_build(
-                "support", f"{base}-{wm_hash}-{cfg.hash('support')}",
+                "support", keys["support"],
                 lambda: KnnSupport.fit(support_key(train_lat.feat, train_lat.action),
                                        support_key(held_lat.feat, held_lat.action),
                                        cfg.pca_dim, cfg.knn_k, cfg.quantile))
             ens = None
             if arm == "ensemble":
-                ens = cache.get_or_build("ensemble", f"{base}-{wm_hash}-{cfg.hash('ensemble')}",
+                ens = cache.get_or_build("ensemble", keys["ensemble"],
                                          lambda: train_dyn_ensemble(cfg, wm, train_eps, _key(seed, "ensemble")))
 
         def on_checkpoint(step: int, agent, ctx: AgentContext) -> None:

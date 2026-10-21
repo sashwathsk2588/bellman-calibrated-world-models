@@ -33,8 +33,9 @@ def test_ten_sigma_shift_never_passes(fitted):
 
 
 def test_k1_train_point_distance_to_itself_is_zero():
+    # all dims kept (residual 0); with dropped dims a train point keeps its residual norm
     train, held = _gauss(0, 300), _gauss(1, 300)
-    sup = KnnSupport.fit(train, held, pca_dim=8, k=1, quantile=0.95)
+    sup = KnnSupport.fit(train, held, pca_dim=D, k=1, quantile=0.95)
     np.testing.assert_allclose(np.asarray(sup.distance(train[:50])), 0.0, atol=1e-6)
 
 
@@ -58,6 +59,28 @@ def test_distance_is_mean_of_k_nearest_in_standardized_space():
     d = np.linalg.norm(zq[:, None] - zt[None], axis=-1)
     ref = np.sort(d, axis=1)[:, :4].mean(1)
     np.testing.assert_allclose(sup.distance(q), ref, rtol=1e-4, atol=1e-5)
+
+
+def test_shift_along_dropped_direction_leaves_support():
+    """Data varies only in its first 3 dims; pca_dim=3 drops the rest. A query moved only
+    along a dropped direction is invisible to the PCA-space kNN but caught by the residual."""
+    rng = np.random.default_rng(8)
+
+    def make(n):
+        x = np.zeros((n, 10), np.float32)
+        x[:, :3] = rng.standard_normal((n, 3))
+        x[:, 3:] = 0.05 * rng.standard_normal((n, 7))  # small noise in dropped dims
+        return x
+
+    train, held, fresh = make(2000), make(2000), make(500)
+    sup = KnnSupport.fit(train, held, pca_dim=3, k=5, quantile=0.95)
+    assert sup.proj.shape == (10, 3)
+    assert abs(float(np.mean(np.asarray(sup.in_support(fresh)))) - 0.95) <= 0.03
+    q = held[np.asarray(sup.in_support(held))][:20]
+    assert np.asarray(sup.in_support(q)).all()
+    shifted = q.copy()
+    shifted[:, 9] += 5.0  # far outside the data's range along a dropped direction
+    assert not np.asarray(sup.in_support(shifted)).any()
 
 
 def test_in_support_is_distance_le_threshold(fitted):

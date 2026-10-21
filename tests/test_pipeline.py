@@ -298,6 +298,11 @@ def test_ours_runs_all_phases_fast_and_logs_checkpoints(runs):
         assert not any(k.startswith("agent_warnings") for k in row)
     assert "agent_err_threshold" not in rows[0] and isinstance(rows[1]["agent_err_threshold"], float)
     assert rows[0]["threshold"] is None and rows[1]["threshold"] is not None  # first refit at step 15
+    ckpts = sorted(p.name for p in summary.out_dir.glob("ckpt_*.pkl"))
+    assert ckpts == ["ckpt_0000010.pkl", "ckpt_0000020.pkl"]  # I3: one pickle per checkpoint
+    with open(summary.out_dir / ckpts[-1], "rb") as f:
+        ck = pickle.load(f)
+    assert ck["head"] is not None and ck["threshold"] == rows[1]["threshold"]
     assert summary.final_score == rows[-1]["score"] and summary.final_gap == rows[-1]["gap"]
     assert set(summary.gpu_hours_by_phase) == {"phase0_teacher", "phase1_world_model", "phase2_support",
                                                "phase3_agent"}
@@ -393,6 +398,23 @@ def test_phase2_support_weights_the_latent_action_columns():
     np.testing.assert_allclose(np.asarray(sup.scale), [1.0] * 12 + [2.0] * 3, rtol=1e-6)  # sqrt(12 / 3)
     sup = run_mod.fit_latent_support(replace(cfg, support_action_weight=0.5), lat(60), lat(30))
     np.testing.assert_allclose(np.asarray(sup.scale), [1.0] * 12 + [0.5] * 3)
+
+
+def test_checkpoint_pickle_holds_host_agent_params_and_the_estimator_context(tmp_path):
+    from bcwm.agent.td3bc import AgentContext, AgentParams, init_train_state
+    agent = init_train_state(Config.tiny(), KEY(0), 5, 2).params
+    ctx = AgentContext(head={"w": jax.numpy.ones(2)}, calib=None, threshold=0.25, mean_len=1.0,
+                       zero_len_frac=0.0, metrics={"critic_loss": 1.0})
+    path = run_mod._save_checkpoint(tmp_path, 1234, agent, ctx)
+    assert path == tmp_path / "ckpt_0001234.pkl"
+    with open(path, "rb") as f:
+        ck = pickle.load(f)
+    assert ck["step"] == 1234 and ck["threshold"] == 0.25 and ck["calib"] is None
+    assert isinstance(ck["agent"], AgentParams) and ck["agent"].action_dim == 2
+    assert all(type(x) is np.ndarray for x in jax.tree_util.tree_leaves((ck["agent"], ck["head"])))
+    for x, y in zip(jax.tree_util.tree_leaves(agent), jax.tree_util.tree_leaves(ck["agent"])):
+        np.testing.assert_array_equal(x, y)
+    assert [p.name for p in tmp_path.iterdir()] == ["ckpt_0001234.pkl"]  # no temp file left behind
 
 
 def test_cache_log_path_is_next_to_the_artifact(tmp_path):

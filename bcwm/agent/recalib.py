@@ -25,7 +25,7 @@ from bcwm.stopping import match_threshold
 from bcwm.types import RSSMState, SeqBatch
 from bcwm.world_model.rssm import WMParams, feat, img_step
 
-N_SEGMENTS_TRAIN = 4096    # error-head fit segments (windows of H_max + 1), from train episodes
+N_SEGMENTS_TRAIN = 4096    # error-head fit segments (windows of burn_in + H_max + 1), from train episodes
 N_SEGMENTS_HELDOUT = 2048  # conformal calibration segments, from held-out episodes
 MATCH_BATCH = 1024         # dataset start states on which arm thresholds are matched
 SEG_CHUNK = 512            # segments per jitted open_loop_errors call (bounds device memory)
@@ -34,23 +34,25 @@ HI_MARGIN = 1.01           # match_threshold searches [0, HI_MARGIN * max finite
 AgentFn = Callable[[Any, jax.Array], jax.Array]
 
 
-def sample_segments(eps: list[dict], n: int, H_max: int, rng: np.random.Generator) -> SeqBatch:
-    """`n` windows of length H_max + 1 inside single episodes, drawn with replacement."""
-    return sample_sequences(eps, n, H_max + 1, rng)
+def sample_segments(eps: list[dict], n: int, K: int, rng: np.random.Generator, burn_in: int = 0) -> SeqBatch:
+    """`n` windows of length burn_in + K + 1 inside single episodes, drawn with replacement."""
+    return sample_sequences(eps, n, burn_in + K + 1, rng)
 
 
-@partial(jax.jit, static_argnames=("value_fn", "K", "kind"))
-def _errors(wm, value_fn, vparams, segs, key, K, kind):
-    return open_loop_errors(wm, lambda f: value_fn(vparams, f), segs, K, kind, key)
+@partial(jax.jit, static_argnames=("value_fn", "K", "kind", "burn_in"))
+def _errors(wm, value_fn, vparams, segs, key, K, kind, burn_in):
+    return open_loop_errors(wm, lambda f: value_fn(vparams, f), segs, K, kind, key, burn_in)
 
 
-def segment_errors(wm: WMParams, value_fn: AgentFn, vparams, segs: SeqBatch, K: int, kind: str, key):
-    """`open_loop_errors` in chunks of SEG_CHUNK segments: (ErrInputs [M, K, ...], err [M, K]) as NumPy."""
+def segment_errors(wm: WMParams, value_fn: AgentFn, vparams, segs: SeqBatch, K: int, kind: str, key,
+                   burn_in: int = 0):
+    """`open_loop_errors` (with `burn_in` warm-up frames) in chunks of SEG_CHUNK segments:
+    (ErrInputs [M, K, ...], err [M, K]) as NumPy."""
     m = segs.action.shape[0]
     parts = []
     for c, s in enumerate(range(0, m, SEG_CHUNK)):
         chunk = SeqBatch(*(x[s:s + SEG_CHUNK] for x in segs))
-        parts.append(jax.device_get(_errors(wm, value_fn, vparams, chunk, jax.random.fold_in(key, c), K, kind)))
+        parts.append(jax.device_get(_errors(wm, value_fn, vparams, chunk, jax.random.fold_in(key, c), K, kind, burn_in)))
     (inputs, err) = jax.tree_util.tree_map(lambda *xs: np.concatenate(xs), *parts)
     return ErrInputs(*inputs), err
 
@@ -60,9 +62,9 @@ def fit_estimator(cfg: Config, wm: WMParams, value_fn: AgentFn, vparams, train_s
     """Fit the error head on `train_segs` and its split-conformal calibrator on `heldout_segs`, with
     `kind` errors ('bellman' or 'pixel') measured under the current `value_fn`."""
     k_tr, k_ho, k_fit = jax.random.split(key, 3)
-    inputs, err = segment_errors(wm, value_fn, vparams, train_segs, cfg.H_max, kind, k_tr)
+    inputs, err = segment_errors(wm, value_fn, vparams, train_segs, cfg.H_max, kind, k_tr, cfg.burn_in)
     head = fit_error_head(inputs, err, cfg, k_fit)
-    h_inputs, h_err = segment_errors(wm, value_fn, vparams, heldout_segs, cfg.H_max, kind, k_ho)
+    h_inputs, h_err = segment_errors(wm, value_fn, vparams, heldout_segs, cfg.H_max, kind, k_ho, cfg.burn_in)
     pred = predict_error(head, h_inputs.feat_prev, h_inputs.action, jnp.arange(1, cfg.H_max + 1))
     return head, ConformalCalibrator.fit(np.asarray(pred), h_err, cfg.alpha)
 

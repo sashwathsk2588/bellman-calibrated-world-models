@@ -245,8 +245,9 @@ def test_refit_head_covers_heldout_errors_at_k1(world):
     assert (s0, s1) == (6, 12) and c0.head is None and c0.calib is None
     assert isinstance(c1.head, HeadParams) and isinstance(c1.calib, ConformalCalibrator)
     assert np.isfinite(float(c1.calib.q[0]))
-    fresh = recalib.sample_segments(world.held, 2048, cfg.H_max, np.random.default_rng(123))
-    inputs, err = recalib.segment_errors(world.wm, target_value, p_refit, fresh, cfg.H_max, "bellman", KEY(77))
+    fresh = recalib.sample_segments(world.held, 2048, cfg.H_max, np.random.default_rng(123), cfg.burn_in)
+    inputs, err = recalib.segment_errors(world.wm, target_value, p_refit, fresh, cfg.H_max, "bellman", KEY(77),
+                                          cfg.burn_in)
     upper = c1.calib.upper(predict_error(c1.head, inputs.feat_prev[:, 0], inputs.action[:, 0], 1), 1)
     coverage = float(np.mean(np.asarray(err[:, 0]) <= np.asarray(upper)))
     assert coverage >= 1 - cfg.alpha - 0.03

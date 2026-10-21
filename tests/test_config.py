@@ -25,3 +25,11 @@ def test_hash_canonical_over_numeric_types():
     assert replace(d, gamma=np.float32(0.5)).hash("common") == replace(d, gamma=0.5).hash("common")
     assert replace(d, wm_steps=np.int64(100_000)).hash("world_model") == d.hash("world_model")
     assert replace(d, wm_steps=100_000.0).hash("world_model") == d.hash("world_model")
+
+def test_burn_in_is_in_the_calibration_hash_group():
+    d = Config.default()
+    assert d.burn_in == 10
+    assert d.hash("calibration") != replace(d, burn_in=4).hash("calibration")
+    assert d.hash("agent") != replace(d, burn_in=4).hash("agent")        # agent depends on calibration
+    assert d.hash("world_model") == replace(d, burn_in=4).hash("world_model")
+    assert Config.tiny().burn_in + Config.tiny().H_max + 1 <= 21         # fits the synthetic episodes

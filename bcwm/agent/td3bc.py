@@ -244,8 +244,8 @@ class _Gate(NamedTuple):
 def _refit(cfg: Config, arm: ArmSpec, wm, p: AgentParams, train_eps, heldout_eps, train_lat: LatentData,
            held_lat: LatentData, support, ens, rng: np.random.Generator, key) -> _Gate:
     k_bell, k_pix, k_roll = jax.random.split(key, 3)
-    train_segs = recalib.sample_segments(train_eps, recalib.N_SEGMENTS_TRAIN, cfg.H_max, rng)
-    held_segs = recalib.sample_segments(heldout_eps, recalib.N_SEGMENTS_HELDOUT, cfg.H_max, rng)
+    train_segs = recalib.sample_segments(train_eps, recalib.N_SEGMENTS_TRAIN, cfg.H_max, rng, cfg.burn_in)
+    held_segs = recalib.sample_segments(heldout_eps, recalib.N_SEGMENTS_HELDOUT, cfg.H_max, rng, cfg.burn_in)
     head, calib = recalib.fit_estimator(cfg, wm, target_value, p, train_segs, held_segs, "bellman", k_bell)
     err_thr = recalib.err_threshold(cfg, target_value, p, held_lat)
     info = {"err_threshold": err_thr, "warnings": []}

@@ -5,15 +5,18 @@ pixel or latent next-state error. `checkpoint_metrics` is the raw data for that:
 returns the three error kinds on two populations plus the estimator's own prediction and the ensemble
 disagreement, and `spearman_ci` / `rho_diff_ci` do the correlation analysis across checkpoints.
 
-Populations (all 1-step errors come from K = 1 windows of length 2, evaluated with `open_loop_errors`):
+Populations (all 1-step errors come from K = 1 windows of length `cfg.burn_in + 2`, evaluated with
+`open_loop_errors(burn_in=cfg.burn_in)`, so the start state is a posterior filtered over `burn_in`
+warm-up frames, like the rollout start states):
   oracle  windows sampled from the policy's own evaluation episodes (real next frames of the states the
           policy visits), at the policy's real actions;
   deploy  windows sampled from held-out dataset episodes at the logged actions.
-As in Phase 3 calibration (`bcwm.agent.recalib`), the posterior at a window's first frame is filtered
-from that frame alone. `latent_err` is the L2 distance between feat(img_step(post_0, a)) and feat(post_1)
-on the same windows. `deploy_pred_err` and `ens_disagreement` are measured at start states filtered
+`latent_err` is the L2 distance between feat(img_step(post_b, a)) and feat(post_{b+1}) (b = burn_in) on
+the same windows. `deploy_pred_err` and `ens_disagreement` are measured at start states filtered
 over whole held-out episodes (as Phase 3 imagination starts), under the policy's actions.
 """
+from functools import partial
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -39,31 +42,32 @@ KEYS = ("oracle_pixel_err", "oracle_latent_err", "oracle_bellman_err", "oracle_p
         "ens_disagreement")
 
 
-@jax.jit
-def _latent_errors(wm, segs: SeqBatch, key):
+@partial(jax.jit, static_argnames=("burn_in",))
+def _latent_errors(wm, segs: SeqBatch, key, burn_in):
     """L2 distance between the prior feat after the logged action and the posterior feat, f32 [B]."""
     k_obs, k_img = jax.random.split(key)
     post, _ = observe(wm, segs, k_obs)
-    z0 = jax.tree_util.tree_map(lambda x: x[:, 0], post)
-    prior1 = img_step(wm, z0, jnp.asarray(segs.action[:, 1], jnp.float32), k_img)
-    return jnp.linalg.norm(feat(prior1) - feat(jax.tree_util.tree_map(lambda x: x[:, 1], post)), axis=-1)
+    z0 = jax.tree_util.tree_map(lambda x: x[:, burn_in], post)
+    prior1 = img_step(wm, z0, jnp.asarray(segs.action[:, burn_in + 1], jnp.float32), k_img)
+    z1 = jax.tree_util.tree_map(lambda x: x[:, burn_in + 1], post)
+    return jnp.linalg.norm(feat(prior1) - feat(z1), axis=-1)
 
 
-def _latent_err(wm, segs: SeqBatch, key) -> float:
+def _latent_err(wm, segs: SeqBatch, key, burn_in: int) -> float:
     m = segs.action.shape[0]
     errs = [np.asarray(_latent_errors(wm, SeqBatch(*(x[s:s + recalib.SEG_CHUNK] for x in segs)),
-                                      jax.random.fold_in(key, c)))
+                                      jax.random.fold_in(key, c), burn_in))
             for c, s in enumerate(range(0, m, recalib.SEG_CHUNK))]
     return float(np.concatenate(errs).mean())
 
 
 def _one_step_metrics(cfg: Config, wm, agent, ctx, eps: list[dict], rng, key) -> dict:
     """pixel / latent / Bellman 1-step errors, and the calibrated predicted error, on sampled windows."""
-    segs = recalib.sample_segments(eps, N_SEGMENTS, 1, rng)
+    segs = recalib.sample_segments(eps, N_SEGMENTS, 1, rng, cfg.burn_in)
     k_pix, k_bell, k_lat = jax.random.split(key, 3)
-    inputs, pixel = recalib.segment_errors(wm, target_value, agent, segs, 1, "pixel", k_pix)
-    _, bellman = recalib.segment_errors(wm, target_value, agent, segs, 1, "bellman", k_bell)
-    out = {"pixel_err": float(pixel.mean()), "latent_err": _latent_err(wm, segs, k_lat),
+    inputs, pixel = recalib.segment_errors(wm, target_value, agent, segs, 1, "pixel", k_pix, cfg.burn_in)
+    _, bellman = recalib.segment_errors(wm, target_value, agent, segs, 1, "bellman", k_bell, cfg.burn_in)
+    out = {"pixel_err": float(pixel.mean()), "latent_err": _latent_err(wm, segs, k_lat, cfg.burn_in),
            "bellman_err": float(bellman.mean()), "pred_err": float("nan")}
     if ctx.head is not None:
         pred = predict_error(ctx.head, inputs.feat_prev[:, 0], inputs.action[:, 0], 1)

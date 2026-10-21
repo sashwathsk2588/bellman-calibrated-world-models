@@ -1,0 +1,286 @@
+"""The pilot (spec 5.5, the project's kill point): launcher, report, and the CONTINUE / MIXED / PIVOT rule.
+
+The pilot is `cheetah_run / medium`, arms `ours`, `ensemble`, `base`, seeds 0-2: nine runs, six world-model
+trainings (the `ensemble` arm reuses the cached Phases 0-1 of `ours`, which is why `ours` runs first).
+Run `r` writes `out_root/<arm>/s<seed>/metrics.jsonl` (see `bcwm.pipeline.run`).
+
+Decision rule (`decide_pilot`):
+    returns_win = mean(ours) - mean(ens) > pooled_std(ours, ens)
+    diag_win    = rho_diff_ci(oracle_bellman_err, oracle_latent_err, gap) = (diff, lo, hi) has diff > 0.2 and lo > 0
+    both -> CONTINUE, exactly one -> MIXED, neither -> PIVOT
+`pooled_std` is the sample standard deviation (ddof=1) over the union of the two arms' final scores. The
+"final score" of a run is the `score` on the last line of its metrics file.
+
+The report pools the checkpoint rows of all nine runs. Before every statistic, rows where any involved value
+is null are dropped, and the count is reported; fewer than 3 rows left means "insufficient data".
+"""
+import json
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from bcwm.config import Config
+from bcwm.data.vd4rl import _AUTO
+from bcwm.eval.diagnostic import CI_LEVEL, KEYS, rho_diff_ci, spearman_ci
+from bcwm.pipeline.costlog import BudgetExceeded, CostLedger
+from bcwm.pipeline.run import METRICS_FILE, run_arm
+from bcwm.published import PUBLISHED
+
+TASK, DATASET = "cheetah_run", "medium"
+ARMS = ("ours", "ensemble", "base")   # order matters: `ensemble` reuses the artifacts `ours` cached
+SEEDS = (0, 1, 2)
+MIN_ROWS = 3                          # spearman_ci / rho_diff_ci need at least this many samples
+GATE_SHUT = 0.9                       # an arm whose mean zero_len_frac exceeds this is flagged
+DIAG_DIFF_MIN = 0.2                   # diag_win: point estimate must exceed this ...
+                                      # ... and the CI's lower end must exceed 0
+
+
+# --------------------------------------------------------------------------- decision rule
+def _finite_scores(name: str, values) -> np.ndarray:
+    a = np.asarray(values, np.float64).reshape(-1)
+    if a.size == 0 or not np.all(np.isfinite(a)):
+        raise ValueError(f"{name} must be a non-empty list of finite scores, got {list(values)}")
+    return a
+
+
+def pooled_std(ours, ens) -> float:
+    """Sample std (ddof=1) over the union of the two arms' values."""
+    a, b = _finite_scores("ours", ours), _finite_scores("ens", ens)
+    if a.size + b.size < 2:
+        raise ValueError("need at least 2 scores in total to compute a standard deviation")
+    return float(np.std(np.concatenate([a, b]), ddof=1))
+
+
+def returns_win(ours, ens) -> bool:
+    return bool(np.mean(_finite_scores("ours", ours)) - np.mean(_finite_scores("ens", ens)) > pooled_std(ours, ens))
+
+
+def diag_win(diag_diff: tuple[float, float, float]) -> bool:
+    """`diag_diff` is `(diff, lo, hi)` from `rho_diff_ci(oracle_bellman_err, oracle_latent_err, gap)`."""
+    return bool(diag_diff[0] > DIAG_DIFF_MIN and diag_diff[1] > 0)
+
+
+def decide_pilot(ours: list[float], ens: list[float], diag_diff: tuple[float, float, float]) -> str:
+    """"CONTINUE" if both wins hold, "MIXED" if exactly one, "PIVOT" if neither (see the module docstring)."""
+    n = int(returns_win(ours, ens)) + int(diag_win(diag_diff))
+    return ("PIVOT", "MIXED", "CONTINUE")[n]
+
+
+# --------------------------------------------------------------------------- launcher
+def run_dir(out_root: Path, arm: str, seed: int) -> Path:
+    return Path(out_root) / arm / f"s{seed}"
+
+
+def is_complete(out_dir: Path, agent_steps: int) -> bool:
+    """True if `out_dir/metrics.jsonl` ends with the final checkpoint line (`step == agent_steps`).
+    A missing, empty, or torn (unparseable) last line is incomplete."""
+    path = Path(out_dir) / METRICS_FILE
+    if not path.is_file():
+        return False
+    lines = [l for l in path.read_text().splitlines() if l.strip()]
+    if not lines:
+        return False
+    try:
+        return json.loads(lines[-1]).get("step") == agent_steps
+    except (json.JSONDecodeError, AttributeError):
+        return False
+
+
+@dataclass
+class LaunchResult:
+    ran: list = field(default_factory=list)           # [(arm, seed)] runs started and finished
+    already_done: list = field(default_factory=list)  # [(arm, seed)] runs skipped because they were complete
+    skipped: list = field(default_factory=list)       # [(arm, seed)] runs not launched because the budget stopped us
+    exit_code: int = 0
+
+
+def _name(arm: str, seed: int) -> str:
+    return f"{arm}/s{seed}"
+
+
+def launch(cfg: Config, data_root, cache_root, out_root, ledger: CostLedger, tiny: bool = False,
+           allow_reserve: bool = False) -> LaunchResult:
+    """Run the nine pilot runs in order (all seeds of `ours`, then `ensemble`, then `base`).
+
+    A run whose metrics file already ends with its final checkpoint is skipped (resume; note that an
+    interrupted run restarts from scratch, but its cached phase artifacts are reused). Before each run that
+    will actually start, `ledger.check_can_launch` is called with the per-run cap `max_gpu_hours_per_run`
+    (conservative: most runs use less). On `BudgetExceeded` nothing more is launched, the unlaunched runs are
+    listed, and `exit_code` is 1. Any other exception from a run propagates (its cost is already in the ledger).
+    """
+    plan = [(arm, seed) for arm in ARMS for seed in SEEDS]
+    result = LaunchResult()
+    for i, (arm, seed) in enumerate(plan):
+        out_dir = run_dir(out_root, arm, seed)
+        if is_complete(out_dir, cfg.agent_steps):
+            print(f"[pilot] {_name(arm, seed)}: already complete, skipping")
+            result.already_done.append((arm, seed))
+            continue
+        try:
+            ledger.check_can_launch(est_hours=cfg.max_gpu_hours_per_run, cfg=cfg, allow_reserve=allow_reserve)
+        except BudgetExceeded as e:
+            result.skipped = [r for r in plan[i:] if not is_complete(run_dir(out_root, *r), cfg.agent_steps)]
+            result.exit_code = 1
+            print(f"[pilot] STOPPED by the budget guard: {e}")
+            print(f"[pilot] skipped runs ({len(result.skipped)}): "
+                  + ", ".join(_name(*r) for r in result.skipped))
+            return result
+        print(f"[pilot] launching {_name(arm, seed)} ({i + 1}/{len(plan)})")
+        run_arm(cfg, arm, TASK, DATASET, seed, data_root, cache_root, out_dir,
+                expected_len=None if tiny else _AUTO, ledger=ledger)
+        result.ran.append((arm, seed))
+    return result
+
+
+# --------------------------------------------------------------------------- report: loading
+def load_runs(out_root) -> dict[tuple[str, int], list[dict]]:
+    """{(arm, seed): checkpoint rows} for all nine runs. Raises if a run's file is missing or empty."""
+    runs, missing = {}, []
+    for arm in ARMS:
+        for seed in SEEDS:
+            path = run_dir(out_root, arm, seed) / METRICS_FILE
+            if not path.is_file():
+                missing.append(_name(arm, seed))
+                continue
+            rows = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
+            if not rows:
+                missing.append(_name(arm, seed) + " (empty)")
+                continue
+            runs[(arm, seed)] = rows
+    if missing:
+        raise FileNotFoundError(f"no {METRICS_FILE} for: " + ", ".join(missing) + f" under {out_root}")
+    return runs
+
+
+def _ok(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def final_scores(runs, arm: str) -> list[float]:
+    """The `score` on each seed's last checkpoint line, in seed order."""
+    out = []
+    for seed in SEEDS:
+        score = runs[(arm, seed)][-1].get("score")
+        if not _ok(score):
+            raise ValueError(f"{_name(arm, seed)}: final checkpoint has no finite score ({score!r})")
+        out.append(float(score))
+    return out
+
+
+def _arm_mean(runs, arm: str, key: str) -> float:
+    vals = [r[key] for seed in SEEDS for r in runs[(arm, seed)] if _ok(r.get(key))]
+    return float(np.mean(vals)) if vals else float("nan")
+
+
+def _complete_rows(rows: list[dict], keys) -> tuple[list[dict], int]:
+    """(rows with every `keys` value present and finite, number of rows dropped)."""
+    kept = [r for r in rows if all(_ok(r.get(k)) for k in keys)]
+    return kept, len(rows) - len(kept)
+
+
+# --------------------------------------------------------------------------- report: rendering
+def _f(x: float, nd: int = 2) -> str:
+    return "n/a" if x is None or not math.isfinite(x) else f"{x:.{nd}f}"
+
+
+def _ci(lo: float, hi: float) -> str:
+    return f"[{_f(lo, 3)}, {_f(hi, 3)}]"
+
+
+def _score_table(runs) -> list[str]:
+    lines = ["| method | final score (mean ± std) | note |", "|---|---|---|"]
+    for arm in ARMS:
+        s = np.asarray(final_scores(runs, arm))
+        lines.append(f"| {arm} | {s.mean():.2f} ± {s.std(ddof=1):.2f} | seeds: {', '.join(f'{v:.1f}' for v in s)} |")
+    for name, v in PUBLISHED[(TASK, DATASET)].items():
+        note = "published, mean of 6 seeds" if name != "best" else "published, best of the columns above"
+        lines.append(f"| {name} | {v:.1f} | {note} |")
+    return lines
+
+
+def _length_table(runs) -> list[str]:
+    lines = ["| arm | mean imagined length | mean zero_len_frac |", "|---|---|---|"]
+    for arm in ARMS:
+        lines.append(f"| {arm} | {_f(_arm_mean(runs, arm, 'mean_len'), 2)} | "
+                     f"{_f(_arm_mean(runs, arm, 'zero_len_frac'), 3)} |")
+    return lines
+
+
+def _diag_table(pooled) -> list[str]:
+    pct = int(round(100 * CI_LEVEL))
+    lines = [f"| metric | ρ vs gap | {pct}% CI | rows used | rows dropped |", "|---|---|---|---|---|"]
+    for k in KEYS:
+        kept, dropped = _complete_rows(pooled, (k, "gap"))
+        if len(kept) < MIN_ROWS:
+            lines.append(f"| {k} | insufficient data | | {len(kept)} | {dropped} |")
+            continue
+        rho, lo, hi = spearman_ci([r[k] for r in kept], [r["gap"] for r in kept])
+        lines.append(f"| {k} | {_f(rho, 3)} | {_ci(lo, hi)} | {len(kept)} | {dropped} |")
+    return lines
+
+
+def build_report(runs, total_usd: float) -> str:
+    """The markdown text of `results/pilot.md` for `runs` (see `load_runs`) and the ledger total."""
+    ours, ens = final_scores(runs, "ours"), final_scores(runs, "ensemble")
+    pooled = [r for arm in ARMS for seed in SEEDS for r in runs[(arm, seed)]]
+
+    # the decision statistic: rho(bellman) - rho(latent) against gap, on rows where all three are present
+    dkeys = ("oracle_bellman_err", "oracle_latent_err", "gap")
+    kept, dropped = _complete_rows(pooled, dkeys)
+    diff = None
+    if len(kept) >= MIN_ROWS:
+        diff = rho_diff_ci([r[dkeys[0]] for r in kept], [r[dkeys[1]] for r in kept], [r["gap"] for r in kept])
+    d_win = diag_win(diff) if diff is not None else False
+    verdict = decide_pilot(ours, ens, diff if diff is not None else (float("nan"),) * 3)
+
+    gap_, std_ = float(np.mean(ours) - np.mean(ens)), pooled_std(ours, ens)
+    L = ["# Pilot report: cheetah_run / medium", "",
+         "## Final scores", ""] + _score_table(runs) + [
+         "", "Scores are normalized returns on the last checkpoint of each run; std is the sample std (ddof=1)"
+         " over the 3 seeds.", "",
+         "## Imagined rollouts", ""] + _length_table(runs) + [
+         "", "Means over every checkpoint row of the arm's 3 seeds, nulls excluded.", "",
+         "## Diagnostic", "",
+         f"Pooled {len(pooled)} checkpoint rows from {len(runs)} runs. Rows with a null in any involved value"
+         " are dropped per statistic.", ""] + _diag_table(pooled) + ["",
+         "### Decision statistic", ""]
+    if diff is None:
+        L += [f"ρ(oracle_bellman_err, gap) − ρ(oracle_latent_err, gap): decision statistic unavailable "
+              f"(insufficient data: {len(kept)} rows left, {dropped} dropped). The verdict below is computed "
+              "with diag_win = False."]
+    else:
+        L += [f"ρ(oracle_bellman_err, gap) − ρ(oracle_latent_err, gap) = {_f(diff[0], 3)}, "
+              f"{int(round(100 * CI_LEVEL))}% CI {_ci(diff[1], diff[2])} ({len(kept)} rows used, {dropped} dropped)."]
+    L += ["", "## Verdict", "",
+          f"- returns_win: mean(ours) − mean(ensemble) = {gap_:.2f} vs pooled std {std_:.2f} "
+          f"(sample std of the 6 final scores) → {returns_win(ours, ens)}",
+          f"- diag_win: needs diff > {DIAG_DIFF_MIN} and CI lower end > 0 → {d_win}"
+          + ("" if diff is not None else " (decision statistic unavailable; diag_win = False)"),
+          "", f"**Verdict: {verdict}**", "",
+          "## Spend", "",
+          f"Total spend in the ledger: ${total_usd:.2f}.", "",
+          "## Watch", ""]
+    flagged = [(a, _arm_mean(runs, a, "zero_len_frac")) for a in ARMS]
+    flagged = [(a, z) for a, z in flagged if math.isfinite(z) and z > GATE_SHUT]
+    steps = {a: {runs[(a, s)][-1].get("step") for s in SEEDS} for a in ARMS}
+    all_steps = set().union(*steps.values())
+    if flagged:
+        L += [f"- arm `{a}`: mean zero_len_frac {z:.3f} > {GATE_SHUT}: the gate is shut (rollouts are almost "
+              "always truncated at step 1), so the agent is effectively real-data only." for a, z in flagged]
+    else:
+        L += [f"- No arm has mean zero_len_frac > {GATE_SHUT}."]
+    if len(all_steps) > 1:
+        L += [f"- Final checkpoint steps differ between runs ({sorted(map(str, all_steps))}); "
+              "some run is incomplete: " + "; ".join(f"{a}: {sorted(map(str, v))}" for a, v in steps.items())]
+    return "\n".join(L) + "\n"
+
+
+def write_report(out_root, ledger: CostLedger, out_path) -> str:
+    """Load the nine runs, write the report to `out_path`, and return its text."""
+    text = build_report(load_runs(out_root), ledger.total_usd())
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(text)
+    return text

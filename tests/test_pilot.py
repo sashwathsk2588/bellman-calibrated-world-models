@@ -1,0 +1,362 @@
+import importlib.util
+import json
+import re
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import bcwm.pipeline.pilot as pilot
+from bcwm.config import Config
+from bcwm.data.vd4rl import _AUTO
+from bcwm.eval.diagnostic import KEYS
+from bcwm.pipeline.costlog import BudgetExceeded, CostLedger
+from bcwm.pipeline.pilot import decide_pilot, pooled_std
+
+CFG = replace(Config.tiny(), agent_steps=20, ckpt_every=10)
+
+
+# --------------------------------------------------------------------------- decision rule
+def test_continue():
+    assert decide_pilot([60, 62, 61], [40, 42, 41], (0.4, 0.2, 0.6)) == "CONTINUE"
+
+
+def test_mixed_returns_only():
+    assert decide_pilot([60, 62, 61], [40, 42, 41], (0.05, -0.1, 0.2)) == "MIXED"
+
+
+def test_mixed_diag_only():
+    assert decide_pilot([41, 42, 40], [40, 42, 41], (0.4, 0.2, 0.6)) == "MIXED"
+
+
+def test_pivot():
+    assert decide_pilot([41, 42, 40], [40, 42, 41], (0.1, -0.1, 0.3)) == "PIVOT"
+
+
+def test_diag_win_needs_both_conditions():
+    # point estimate above 0.2 but CI low end not above 0: no diag win
+    assert decide_pilot([41, 42, 40], [40, 42, 41], (0.4, 0.0, 0.6)) == "PIVOT"
+    # CI low end above 0 but point estimate not above 0.2
+    assert decide_pilot([41, 42, 40], [40, 42, 41], (0.2, 0.1, 0.6)) == "PIVOT"
+
+
+def test_pooled_std_is_sample_std_over_the_union():
+    ours, ens = [60.0, 62.0, 61.0], [40.0, 42.0, 41.0]
+    assert pooled_std(ours, ens) == pytest.approx(np.std(ours + ens, ddof=1))
+
+
+def test_returns_win_is_measured_against_the_union_not_the_within_arm_std():
+    # each arm has std 1.0; the union has std ~1.05 because the means differ; the gap sits in between
+    ours, ens = [42.02, 41.02, 43.02], [41.0, 40.0, 42.0]
+    gap = np.mean(ours) - np.mean(ens)
+    assert np.std(ours, ddof=1) < gap < pooled_std(ours, ens)
+    assert decide_pilot(ours, ens, (0.0, -1.0, 1.0)) == "PIVOT"
+
+
+def test_pooled_std_zero_spread_edge_cases():
+    # identical values everywhere: std 0, gap 0, and 0 > 0 is False
+    assert pooled_std([5.0, 5.0], [5.0, 5.0]) == 0.0
+    assert decide_pilot([5.0, 5.0], [5.0, 5.0], (0, -1, 1)) == "PIVOT"
+    # arms that differ have a positive union std (0.577 here) and a gap of 1 beats it
+    assert decide_pilot([6.0, 6.0], [5.0, 5.0], (0, -1, 1)) == "MIXED"
+    # a single seed per arm still has a sample std over the union of two values
+    assert pooled_std([3.0], [1.0]) == pytest.approx(np.std([3.0, 1.0], ddof=1))
+
+
+@pytest.mark.parametrize("ours,ens", [([], []), ([1.0], []), ([float("nan"), 1.0], [1.0, 2.0])])
+def test_decide_rejects_unusable_scores(ours, ens):
+    with pytest.raises(ValueError):
+        decide_pilot(ours, ens, (0.4, 0.2, 0.6))
+
+
+# --------------------------------------------------------------------------- fake metrics + report
+ARMS = ("ours", "ensemble", "base")
+FINAL = {"ours": 60.0, "ensemble": 40.0, "base": 20.0}
+
+
+def _row(arm, seed, step, rng, final_score, **over):
+    gap = float(rng.normal())
+    row = {"arm": arm, "task": "cheetah_run", "dataset": "medium", "seed": seed, "step": step,
+           "score": final_score + seed, "gap": gap, "mean_len": 3.0, "zero_len_frac": 0.1,
+           "threshold": 0.5}
+    # the Bellman error tracks the gap, the latent error does not
+    row.update({k: float(rng.normal()) for k in KEYS})
+    row["oracle_bellman_err"] = gap + 0.1 * float(rng.normal())
+    row["nonfinite"] = []
+    row.update(over)
+    return row
+
+
+def write_fake_runs(out_root: Path, steps=(10, 20), nulls=True, **over_by_arm):
+    rng = np.random.default_rng(0)
+    for arm in ARMS:
+        for seed in range(3):
+            d = out_root / arm / f"s{seed}"
+            d.mkdir(parents=True)
+            rows = []
+            for step in steps:
+                over = dict(over_by_arm.get(arm, {}))
+                rows.append(_row(arm, seed, step, rng, FINAL[arm], **over))
+            if nulls:  # NaN diagnostics are written as null, and listed under `nonfinite`
+                if arm != "ensemble":
+                    for r in rows:
+                        r["ens_disagreement"] = None
+                        r["nonfinite"] = ["ens_disagreement"]
+                if arm == "base":
+                    for r in rows:
+                        r["oracle_pred_err"] = r["deploy_pred_err"] = r["threshold"] = None
+                rows[0]["deploy_pixel_err"] = None
+            (d / "metrics.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def make_report(tmp_path, ledger_usd=12.5, **kw):
+    out_root = tmp_path / "runs"
+    write_fake_runs(out_root, **kw)
+    ledger = CostLedger(tmp_path / "ledger.csv")
+    if ledger_usd:
+        ledger.record("r", "phase1", ledger_usd / 0.55, 0.55)
+    out = tmp_path / "results" / "pilot.md"
+    text = pilot.write_report(out_root, ledger, out)
+    assert out.read_text() == text
+    return text
+
+
+def test_report_renders_from_fake_metrics(tmp_path):
+    text = make_report(tmp_path)
+    assert re.search(r"^\*\*Verdict: (CONTINUE|MIXED|PIVOT)\*\*$", text, re.M)
+    # ours - ensemble = 20 vs pooled std of {60,61,62,40,41,42} ~ 11 -> returns win; the Bellman error
+    # tracks the gap and the latent error is noise -> diag win -> CONTINUE
+    assert "**Verdict: CONTINUE**" in text
+    # per-arm final score, mean +- sample std over seeds (scores 60, 61, 62)
+    assert "61.00 ± 1.00" in text
+    # every published baseline for cheetah_run / medium and the best column
+    for name, v in [("BC", "51.6"), ("DrQ+BC", "53.0"), ("CQL", "40.9"), ("LOMPO", "16.4"),
+                    ("Offline DV2", "17.2"), ("best", "53.0")]:
+        assert re.search(rf"\|\s*{re.escape(name)}[^|]*\|\s*{re.escape(v)}", text), name
+    # imagined length / zero_len_frac per arm
+    assert "3.00" in text and "0.100" in text
+    # every diagnostic metric has a row, with the dropped counts
+    for k in KEYS:
+        assert k in text
+    # the first checkpoint of each of the 9 runs has a null deploy_pixel_err: 9 dropped, 9 used
+    assert re.search(r"\| deploy_pixel_err \|[^\n]*\| 9 \| 9 \|\n", text)
+    # spend
+    assert "$12.50" in text
+
+
+def test_report_nulls_are_dropped_per_statistic(tmp_path):
+    text = make_report(tmp_path)
+    row = next(l for l in text.splitlines() if l.startswith("| ens_disagreement"))
+    # 18 pooled rows; only the ensemble arm's 6 have a value, so 12 are dropped
+    cells = [c.strip() for c in row.strip("|").split("|")]
+    assert cells[-2:] == ["6", "12"]               # rows used, rows dropped
+    assert "insufficient data" not in row
+
+
+def test_report_insufficient_data_instead_of_crash(tmp_path):
+    text = make_report(tmp_path, nulls=False, ensemble={"ens_disagreement": None},
+                       ours={"ens_disagreement": None}, base={"ens_disagreement": None})
+    row = next(l for l in text.splitlines() if l.startswith("| ens_disagreement"))
+    assert "insufficient data" in row
+    assert re.search(r"^\*\*Verdict: ", text, re.M)
+
+
+def test_report_unavailable_decision_statistic_falls_back_to_no_diag_win(tmp_path):
+    text = make_report(tmp_path, nulls=False, ours={"oracle_bellman_err": None},
+                       ensemble={"oracle_bellman_err": None}, base={"oracle_bellman_err": None})
+    assert "decision statistic unavailable" in text
+    assert "diag_win = False" in text
+    # returns win only -> MIXED
+    assert "**Verdict: MIXED**" in text
+
+
+def test_report_watch_flags_a_shut_gate(tmp_path):
+    text = make_report(tmp_path, nulls=False, ours={"zero_len_frac": 0.95})
+    watch = text.split("## Watch")[1]
+    assert "`ours`" in watch and "0.950" in watch
+    assert "ensemble" not in watch and "base" not in watch
+
+
+def test_report_watch_is_quiet_when_gates_are_open(tmp_path):
+    text = make_report(tmp_path)
+    watch = text.split("## Watch")[1]
+    assert "no arm" in watch.lower()
+
+
+def test_report_pools_over_all_checkpoints_not_only_the_last(tmp_path):
+    text = make_report(tmp_path, steps=(10, 20))
+    assert "18 checkpoint rows" in text
+
+
+def test_report_refuses_when_a_run_is_missing(tmp_path):
+    out_root = tmp_path / "runs"
+    write_fake_runs(out_root)
+    (out_root / "base" / "s2" / "metrics.jsonl").unlink()
+    with pytest.raises(FileNotFoundError, match="base/s2"):
+        pilot.write_report(out_root, CostLedger(tmp_path / "l.csv"), tmp_path / "pilot.md")
+
+
+def test_report_refuses_a_run_with_a_null_final_score(tmp_path):
+    out_root = tmp_path / "runs"
+    write_fake_runs(out_root)
+    p = out_root / "ours" / "s1" / "metrics.jsonl"
+    rows = [json.loads(l) for l in p.read_text().splitlines()]
+    rows[-1]["score"] = None
+    p.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    with pytest.raises(ValueError, match="ours/s1"):
+        pilot.write_report(out_root, CostLedger(tmp_path / "l.csv"), tmp_path / "pilot.md")
+
+
+# --------------------------------------------------------------------------- launcher
+class FakeLedger:
+    def __init__(self, fail_on_call=None):
+        self.calls, self.fail_on_call = [], fail_on_call
+
+    def check_can_launch(self, est_hours, cfg, allow_reserve=False):
+        self.calls.append((est_hours, cfg, allow_reserve))
+        if self.fail_on_call == len(self.calls):
+            raise BudgetExceeded("over budget")
+
+
+@pytest.fixture
+def fake_run_arm(monkeypatch):
+    calls = []
+
+    def fake(cfg, arm, task, dataset, seed, data_root, cache_root, out_dir, env_factory=None,
+             expected_len=_AUTO, ledger=None):
+        calls.append(dict(cfg=cfg, arm=arm, task=task, dataset=dataset, seed=seed, data_root=data_root,
+                          cache_root=cache_root, out_dir=Path(out_dir), expected_len=expected_len,
+                          ledger=ledger))
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
+        (Path(out_dir) / "metrics.jsonl").write_text(
+            json.dumps({"step": cfg.agent_steps // 2}) + "\n" + json.dumps({"step": cfg.agent_steps}) + "\n")
+
+    monkeypatch.setattr(pilot, "run_arm", fake)
+    return calls
+
+
+def launch(tmp_path, ledger, cfg=CFG, tiny=False, allow_reserve=False):
+    return pilot.launch(cfg, tmp_path / "data", tmp_path / "cache", tmp_path / "out", ledger,
+                        tiny=tiny, allow_reserve=allow_reserve)
+
+
+def test_launch_order_paths_and_budget_check_per_run(tmp_path, fake_run_arm):
+    ledger = FakeLedger()
+    result = launch(tmp_path, ledger)
+    order = [(c["arm"], c["seed"]) for c in fake_run_arm]
+    assert order == [(a, s) for a in ("ours", "ensemble", "base") for s in range(3)]
+    assert all(c["task"] == "cheetah_run" and c["dataset"] == "medium" for c in fake_run_arm)
+    assert [c["out_dir"] for c in fake_run_arm] == [tmp_path / "out" / a / f"s{s}"
+                                                    for a, s in order]
+    assert all(c["ledger"] is ledger and c["expected_len"] is _AUTO and c["cfg"] is CFG
+               for c in fake_run_arm)
+    assert all(c["data_root"] == tmp_path / "data" and c["cache_root"] == tmp_path / "cache"
+               for c in fake_run_arm)
+    # one conservative check per run, with the per-run cap as the estimate
+    assert len(ledger.calls) == 9
+    assert all(h == CFG.max_gpu_hours_per_run and c is CFG and not r for h, c, r in ledger.calls)
+    assert result.exit_code == 0 and result.skipped == [] and len(result.ran) == 9
+
+
+def test_launch_tiny_and_allow_reserve_flags(tmp_path, fake_run_arm):
+    ledger = FakeLedger()
+    launch(tmp_path, ledger, tiny=True, allow_reserve=True)
+    assert all(c["expected_len"] is None for c in fake_run_arm)
+    assert all(r for _, _, r in ledger.calls)
+
+
+def test_launch_stops_on_budget_exceeded_and_names_skipped_runs(tmp_path, fake_run_arm, capsys):
+    ledger = FakeLedger(fail_on_call=5)   # the 5th run is ensemble/s1
+    result = launch(tmp_path, ledger)
+    assert [(c["arm"], c["seed"]) for c in fake_run_arm] == [("ours", 0), ("ours", 1), ("ours", 2),
+                                                             ("ensemble", 0)]
+    assert result.exit_code != 0
+    assert result.skipped == [("ensemble", 1), ("ensemble", 2), ("base", 0), ("base", 1), ("base", 2)]
+    out = capsys.readouterr().out
+    assert "over budget" in out
+    for name in ("ensemble/s1", "ensemble/s2", "base/s0", "base/s1", "base/s2"):
+        assert name in out
+    assert "ensemble/s0" not in out.split("skipped")[-1]
+
+
+def test_launch_resumes_by_skipping_runs_with_a_final_checkpoint(tmp_path, fake_run_arm):
+    done = tmp_path / "out" / "ours" / "s0"
+    done.mkdir(parents=True)
+    (done / "metrics.jsonl").write_text(json.dumps({"step": 10}) + "\n" + json.dumps({"step": 20}) + "\n")
+    partial = tmp_path / "out" / "ours" / "s1"
+    partial.mkdir(parents=True)
+    (partial / "metrics.jsonl").write_text(json.dumps({"step": 10}) + "\n")
+    torn = tmp_path / "out" / "ours" / "s2"
+    torn.mkdir(parents=True)
+    (torn / "metrics.jsonl").write_text(json.dumps({"step": 10}) + "\n" + '{"step": 2')
+    empty = tmp_path / "out" / "ensemble" / "s0"
+    empty.mkdir(parents=True)
+    (empty / "metrics.jsonl").write_text("")
+
+    ledger = FakeLedger()
+    result = launch(tmp_path, ledger)
+    ran = [(c["arm"], c["seed"]) for c in fake_run_arm]
+    assert ("ours", 0) not in ran
+    assert ran[:3] == [("ours", 1), ("ours", 2), ("ensemble", 0)]   # partial, torn, empty are redone
+    assert len(ran) == 8 and len(ledger.calls) == 8                 # no budget check for a skipped run
+    assert result.exit_code == 0 and result.already_done == [("ours", 0)]
+
+
+def test_launch_resume_does_not_treat_a_checkpoint_from_another_config_as_final(tmp_path, fake_run_arm):
+    d = tmp_path / "out" / "ours" / "s0"
+    d.mkdir(parents=True)
+    (d / "metrics.jsonl").write_text(json.dumps({"step": 10_000}) + "\n")   # step != agent_steps
+    launch(tmp_path, FakeLedger())
+    assert ("ours", 0) in [(c["arm"], c["seed"]) for c in fake_run_arm]
+
+
+def test_launch_with_real_ledger_stops_when_budget_is_spent(tmp_path, fake_run_arm):
+    cfg = replace(CFG, budget_usd=100.0, reserve_usd=0.0, gpu_usd_per_hour=1.0, max_gpu_hours_per_run=8.0)
+    ledger = CostLedger(tmp_path / "ledger.csv")
+    ledger.record("earlier", "phase1", 95.0, 1.0)      # 95 + 8 > 100
+    result = launch(tmp_path, ledger, cfg=cfg)
+    assert fake_run_arm == [] and result.exit_code != 0 and len(result.skipped) == 9
+
+
+# --------------------------------------------------------------------------- CLI
+def _load_script():
+    path = Path(__file__).resolve().parents[1] / "scripts" / "pilot.py"
+    spec = importlib.util.spec_from_file_location("pilot_script", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_cli_parses_both_subcommands():
+    script = _load_script()
+    ap = script.build_parser()
+    a = ap.parse_args(["launch", "--data-root", "d", "--cache-root", "c", "--tiny", "--allow-reserve"])
+    assert a.cmd == "launch" and a.tiny and a.allow_reserve
+    assert a.out_root == Path("runs/pilot") and a.data_root == Path("d") and a.cache_root == Path("c")
+    b = ap.parse_args(["report", "--data-root", "d", "--cache-root", "c", "--ledger", "l.csv"])
+    assert b.cmd == "report" and b.ledger == Path("l.csv")
+    with pytest.raises(SystemExit):
+        ap.parse_args(["report", "--data-root", "d", "--cache-root", "c", "--tiny"])
+
+
+def test_cli_report_end_to_end(tmp_path, capsys):
+    script = _load_script()
+    out_root = tmp_path / "runs"
+    write_fake_runs(out_root)
+    results = tmp_path / "results" / "pilot.md"
+    code = script.main(["report", "--data-root", "d", "--cache-root", "c", "--out-root", str(out_root),
+                        "--ledger", str(tmp_path / "ledger.csv"), "--results", str(results)])
+    assert code == 0 and "**Verdict: CONTINUE**" in results.read_text()
+    assert "Verdict: CONTINUE" in capsys.readouterr().out
+
+
+def test_cli_launch_returns_nonzero_when_budget_stops_it(tmp_path, fake_run_arm, monkeypatch):
+    script = _load_script()
+    monkeypatch.setattr(pilot.CostLedger, "check_can_launch",
+                        lambda self, *a, **k: (_ for _ in ()).throw(BudgetExceeded("no money")))
+    code = script.main(["launch", "--data-root", "d", "--cache-root", "c", "--tiny",
+                        "--out-root", str(tmp_path / "o"), "--ledger", str(tmp_path / "l.csv")])
+    assert code != 0 and fake_run_arm == []

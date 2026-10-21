@@ -259,3 +259,93 @@ bcwm python scripts/run_arm.py --arm ours --task cheetah_run --dataset medium --
 
 `run_arm.py` records per-phase GPU-hours to the same ledger, which `CostLedger.check_can_launch` uses to
 guard the budget.
+
+## Running the pilot
+
+**Not yet executed.** The code (`bcwm/pipeline/pilot.py`, `scripts/pilot.py`) is tested on the laptop with mocked
+runs and fake metrics only. This section is Steps 6-7 of Task 15 and is the project's kill point: the verdict
+decides whether Plan 2 is written. It costs real money. Do it only after Steps 1-5 above are done (image built,
+tests pass, camera check PASS, benchmark PASS, ledger holds the benchmark row).
+
+The pilot is `cheetah_run / medium`, arms `ours`, `ensemble`, `base`, seeds 0-2: **9 runs, but only 6
+world-model trainings** (`ensemble` reuses the cached Phases 0-1 of `ours`, which is why `ours` runs first). Each
+run writes `runs/pilot/<arm>/s<seed>/metrics.jsonl`. The `bcwm` helper is the one defined in Step 1; the image
+copies the source at build time, so **rebuild it first** if you pulled the Task 15 commit after building:
+
+```bash
+git pull && docker build -f docker/Dockerfile -t bcwm:cloud .
+```
+
+### 6. Launch (GPU box)
+
+```bash
+set -o pipefail
+bcwm python scripts/pilot.py launch --data-root /data/vd4rl --cache-root /cache \
+    --out-root runs/pilot --ledger runs/ledger.csv 2>&1 | tee -a runs/pilot-launch.log
+echo "exit code: $?"
+```
+
+(Paths are inside the container: `runs/` is the mounted directory, so the metrics, the ledger and the log all
+land in `./runs` on the host.)
+
+- Before **each** run it calls `check_can_launch` with the per-run cap (`max_gpu_hours_per_run` = 8 h at
+  `gpu_usd_per_hour`), which is conservative: most runs cost less. If the ledger plus that estimate would pass
+  `budget - reserve` ($350) it stops, prints `skipped runs (N): ...`, and exits **1**. It never touches the $150
+  reserve unless you pass `--allow-reserve`; do not, for the pilot.
+- **Resume.** A run whose `metrics.jsonl` already ends with its final checkpoint (`step == agent_steps`) is
+  skipped, so after a crash or a spot-instance loss just rerun the same command. An interrupted run restarts its
+  Phase 3 from scratch (`run_arm` truncates its metrics file), but the cached Phase 0-2 artifacts under `/cache`
+  are reused. The cost of the lost attempt is already in the ledger.
+- Pass the same `--out-root` and `--cache-root` on a resume. Do not change `Config.default()` between
+  launch and resume: the cache keys include the config hash, and mixed configs make the pilot meaningless.
+- The rented box keeps billing while it idles. When the command ends, stop the instance unless you are going on
+  to the report right away (the report needs no GPU and can run on the laptop after copying `runs/pilot` and
+  `runs/ledger.csv` over).
+
+**Expected:** exit code 0, `ls runs/pilot/*/s*/metrics.jsonl | wc -l` prints 9, each file ends with a line whose
+`step` equals `agent_steps` (250000), and
+`python -c "from bcwm.pipeline.costlog import CostLedger; print(CostLedger('runs/ledger.csv').total_usd())"`
+prints a number below $350.
+
+### 7. Report and commit
+
+```bash
+bcwm python scripts/pilot.py report --data-root /data/vd4rl --cache-root /cache \
+    --out-root runs/pilot --ledger runs/ledger.csv --results runs/pilot.md
+mkdir -p results && cp runs/pilot.md results/pilot.md
+cat results/pilot.md
+```
+
+The last lines printed by `report` are `Verdict: CONTINUE|MIXED|PIVOT` and `wrote runs/pilot.md`. It exits
+nonzero, naming the run, if any of the nine metrics files is missing or empty or a run's final score is null.
+(Launched without `bcwm`, on the laptop: `.venv/bin/python scripts/pilot.py report ...` with the host paths and
+no `--results` override writes `results/pilot.md` directly.)
+
+Read `results/pilot.md` before believing the verdict:
+
+- *Final scores*: ours, ensemble and base (mean ± sample std over 3 seeds) beside every published baseline and
+  the best (53.0).
+- *Imagined rollouts*: mean imagined length and `zero_len_frac` per arm. The **Watch** section at the end flags
+  any arm with mean `zero_len_frac` > 0.9: the gate is shut and that arm is effectively real-data only, so its
+  score says little about the idea.
+- *Diagnostic*: Spearman rho of each metric against `gap` over the pooled checkpoint rows of all 9 runs, with
+  90% bootstrap CIs and a count of rows dropped for nulls. `insufficient data` means fewer than 3 usable rows. The
+  rows are not independent (checkpoints of one run are correlated, and arms share seeds), so the CIs are
+  optimistic; treat a borderline diag result with that in mind.
+- *Verdict*: `returns_win` = mean(ours) − mean(ensemble) > sample std of the six final scores of the two arms;
+  `diag_win` = rho(`oracle_bellman_err`, gap) − rho(`oracle_latent_err`, gap) > 0.2 with the CI's lower end > 0.
+  If the decision statistic could not be computed the report says so and uses `diag_win = False`.
+
+Commit the result:
+
+```bash
+git add results/pilot.md
+git commit -m "docs(pilot): pilot report and verdict"
+```
+
+Then:
+
+- **CONTINUE or MIXED:** write Plan 2 (the full runs). For MIXED, the losing criterion goes first on Plan 2's risk list.
+- **PIVOT:** write the negative-result plan instead (spec 5.5). It adds one more setting with the same three arms
+  and 3 seeds, paid for from the $150 reserve (that needs `--allow-reserve`; note `scripts/pilot.py` is hardcoded to
+  `cheetah_run / medium`, so the plan must add a setting argument).

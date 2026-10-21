@@ -12,7 +12,9 @@ Decision rule (`decide_pilot`):
 "final score" of a run is the `score` on the last line of its metrics file.
 
 The report pools the checkpoint rows of all nine runs. Before every statistic, rows where any involved value
-is null are dropped, and the count is reported; fewer than 3 rows left means "insufficient data".
+is null are dropped, and the count is reported; fewer than 3 rows left means "insufficient data". The
+diagnostic table also lists the Bellman errors divided by `v_scale` (informational; the verdict uses the
+raw statistic).
 """
 import json
 import math
@@ -33,6 +35,7 @@ ARMS = ("ours", "ensemble", "base")   # order matters: `ensemble` reuses the art
 SEEDS = (0, 1, 2)
 MIN_ROWS = 3                          # spearman_ci / rho_diff_ci need at least this many samples
 GATE_SHUT = 0.9                       # an arm whose mean zero_len_frac exceeds this is flagged
+NORMALIZED = ("oracle_bellman_err", "deploy_bellman_err")  # also reported divided by v_scale
 DIAG_DIFF_MIN = 0.2                   # diag_win: point estimate must exceed this ...
                                       # ... and the CI's lower end must exceed 0
 
@@ -220,15 +223,25 @@ def _length_table(runs) -> list[str]:
 
 
 def _diag_table(pooled) -> list[str]:
+    """One row per diagnostic metric, then the Bellman errors divided by the row's `v_scale` (the std of
+    real 1-step targets under the checkpoint's value function), so that a value function that grows
+    over training does not by itself drive the correlation. Informational only: the verdict uses the
+    raw `oracle_bellman_err`."""
     pct = int(round(100 * CI_LEVEL))
     lines = [f"| metric | ρ vs gap | {pct}% CI | rows used | rows dropped |", "|---|---|---|---|---|"]
-    for k in KEYS:
-        kept, dropped = _complete_rows(pooled, (k, "gap"))
+    stats = [(k, (k, "gap"), lambda r, k=k: r[k]) for k in KEYS]
+    stats += [(f"{k} / v_scale", (k, "v_scale", "gap"), lambda r, k=k: r[k] / r["v_scale"])
+              for k in NORMALIZED]
+    for name, keys, value in stats:
+        kept, dropped = _complete_rows(pooled, keys)
+        if "v_scale" in keys:
+            kept = [r for r in kept if r["v_scale"] > 0]
+            dropped = len(pooled) - len(kept)
         if len(kept) < MIN_ROWS:
-            lines.append(f"| {k} | insufficient data | | {len(kept)} | {dropped} |")
+            lines.append(f"| {name} | insufficient data | | {len(kept)} | {dropped} |")
             continue
-        rho, lo, hi = spearman_ci([r[k] for r in kept], [r["gap"] for r in kept])
-        lines.append(f"| {k} | {_f(rho, 3)} | {_ci(lo, hi)} | {len(kept)} | {dropped} |")
+        rho, lo, hi = spearman_ci([value(r) for r in kept], [r["gap"] for r in kept])
+        lines.append(f"| {name} | {_f(rho, 3)} | {_ci(lo, hi)} | {len(kept)} | {dropped} |")
     return lines
 
 
@@ -267,6 +280,9 @@ def build_report(runs, total_usd: float, agent_steps: int) -> str:
          "## Diagnostic", "",
          f"Pooled {len(pooled)} checkpoint rows from {len(runs)} runs. Rows with a null in any involved value"
          " are dropped per statistic.", ""] + _diag_table(pooled) + ["",
+         "Rows `... / v_scale` divide the Bellman error by the checkpoint's `v_scale` (std of the real 1-step"
+         " targets under its value function), so a growing value scale alone cannot drive ρ. They are"
+         " informational: the verdict uses the raw statistic below.", "",
          "### Decision statistic", ""]
     if diff is None:
         L += [f"ρ(oracle_bellman_err, gap) − ρ(oracle_latent_err, gap): decision statistic unavailable "

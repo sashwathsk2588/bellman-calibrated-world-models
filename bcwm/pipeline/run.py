@@ -31,8 +31,9 @@ from typing import Callable
 import jax
 import numpy as np
 
+from bcwm.agent import recalib
 from bcwm.agent.latents import encode_episodes
-from bcwm.agent.td3bc import ARMS, AgentContext, train_agent
+from bcwm.agent.td3bc import ARMS, AgentContext, target_value, train_agent
 from bcwm.config import Config
 from bcwm.data.vd4rl import _AUTO, load_episodes, resolve_dir, split_episodes
 from bcwm.envs.dmc import make_env
@@ -218,7 +219,8 @@ def run_arm(cfg: Config, arm: str, task: str, dataset: str, seed: int, data_root
             diag = checkpoint_metrics(cfg, wm, agent, ctx, ens, result, held_eps,
                                       jax.random.fold_in(_key(seed, "checkpoint"), step))
             row = {"arm": arm, "task": task, "dataset": dataset, "seed": seed, "step": step,
-                   "score": result.score, "gap": result.gap, "mean_len": ctx.mean_len,
+                   "score": result.score, "gap": result.gap, "start_q": result.start_q,
+                   "v_scale": recalib.value_scale(cfg, target_value, agent, held_lat), "mean_len": ctx.mean_len,
                    "zero_len_frac": ctx.zero_len_frac,
                    "threshold": None if ctx.threshold is None else float(ctx.threshold), **diag,
                    **_agent_columns(ctx.metrics), "warnings": list(ctx.metrics.get("warnings", []))}

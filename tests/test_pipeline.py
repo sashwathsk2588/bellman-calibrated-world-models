@@ -288,7 +288,8 @@ def test_ours_runs_all_phases_fast_and_logs_checkpoints(runs):
     from bcwm.eval.diagnostic import KEYS
     for row, step in zip(rows, (10, 20)):
         assert {"arm", "task", "dataset", "seed", "step", "score", "gap", "mean_len", "zero_len_frac",
-                "threshold", "warnings", "nonfinite", *KEYS} <= set(row)
+                "threshold", "warnings", "nonfinite", "v_scale", "start_q", *KEYS} <= set(row)
+        assert isinstance(row["v_scale"], float) and row["v_scale"] > 0 and isinstance(row["start_q"], float)
         assert (row["arm"], row["task"], row["dataset"], row["seed"], row["step"]) == ("ours", TASK, DATASET, 3, step)
         assert all(row[k] is None or isinstance(row[k], (int, float)) for k in KEYS)
         # C1: every scalar of ctx.metrics is logged as agent_*

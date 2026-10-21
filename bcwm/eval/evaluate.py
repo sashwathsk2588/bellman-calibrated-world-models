@@ -7,7 +7,8 @@ The agent acts on an online-filtered posterior (no re-running `observe` over the
     post_{t+1} = obs_step(post_t, a_t, image_{t+1})
 
 Per episode, `gap = q_min(f_0, act(f_0)) - sum_t gamma^t r_{t+1}` over all agent steps (gamma =
-`cfg.gamma`), i.e. the critic's value estimate at the reset frame minus the realised discounted return.
+`cfg.gamma`), i.e. the critic's value estimate at the reset frame minus the realised discounted return;
+`start_q` is the mean over episodes of that value estimate q_min(f_0, act(f_0)).
 Each episode is also stored in `SeqBatch` field layout (Dreamer convention: `action[0]` is zeros,
 `reward[0]` is 0, `discount` is all ones since DMC has no terminal states, uint8 images), so the oracle
 metrics in `bcwm.eval.diagnostic` reuse `open_loop_errors` on it directly.
@@ -31,6 +32,7 @@ class EvalResult:
     score: float          # mean normalized return over episodes (raw return / 10)
     gap: float            # mean over episodes of q_min(f_0, pi(f_0)) - sum_t gamma^t r_{t+1}
     episodes: list[dict]  # SeqBatch-layout dicts (T + 1 entries per array), real transitions
+    start_q: float = float("nan")  # mean over episodes of q_min(f_0, pi(f_0)) at the reset frame
 
 
 @jax.jit
@@ -47,8 +49,8 @@ def _zero_state(cfg: Config) -> RSSMState:
                      jnp.zeros((1, cfg.stoch, cfg.classes)))
 
 
-def _run_episode(cfg: Config, wm: WMParams, agent, env, key) -> tuple[dict, float, float]:
-    """One episode: (SeqBatch-layout dict, raw return, gap)."""
+def _run_episode(cfg: Config, wm: WMParams, agent, env, key) -> tuple[dict, float, float, float]:
+    """One episode: (SeqBatch-layout dict, raw return, gap, start-state Q)."""
     action_dim = env.action_dim
     image = np.asarray(env.reset(), np.uint8)
     state, a, q0 = _filter_and_act(wm, agent, _zero_state(cfg), jnp.zeros((1, action_dim)), image,
@@ -72,7 +74,7 @@ def _run_episode(cfg: Config, wm: WMParams, agent, env, key) -> tuple[dict, floa
     is_first[0], is_last[-1] = True, True
     episode = {"image": np.stack(images), "action": np.stack(actions), "reward": np.asarray(rewards, np.float32),
                "discount": np.ones(n, np.float32), "is_first": is_first, "is_last": is_last}
-    return episode, raw, float(q0) - disc_return
+    return episode, raw, float(q0) - disc_return, float(q0)
 
 
 def evaluate(cfg: Config, task: str, wm: WMParams, agent, seed: int, n_episodes: int,
@@ -83,10 +85,11 @@ def evaluate(cfg: Config, task: str, wm: WMParams, agent, seed: int, n_episodes:
         raise ValueError(f"n_episodes must be >= 1, got {n_episodes}")
     env = env_factory(task, seed, action_repeat=cfg.action_repeat)
     key = jax.random.PRNGKey(seed)
-    episodes, scores, gaps = [], [], []
+    episodes, scores, gaps, start_qs = [], [], [], []
     for i in range(n_episodes):
-        episode, raw, gap = _run_episode(cfg, wm, agent, env, jax.random.fold_in(key, i))
+        episode, raw, gap, q0 = _run_episode(cfg, wm, agent, env, jax.random.fold_in(key, i))
         episodes.append(episode)
         scores.append(normalized_score(raw))
         gaps.append(gap)
-    return EvalResult(float(np.mean(scores)), float(np.mean(gaps)), episodes)
+        start_qs.append(q0)
+    return EvalResult(float(np.mean(scores)), float(np.mean(gaps)), episodes, float(np.mean(start_qs)))

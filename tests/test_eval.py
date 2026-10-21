@@ -135,6 +135,8 @@ def test_gap_is_zero_when_q_min_is_the_exact_discounted_return(cfg, wm, monkeypa
     off = evaluate(cfg, "fake_task", wm, StubAgent(jnp.float32(exact + 0.5)), seed=0, n_episodes=2,
                    env_factory=fake_env_factory)
     assert off.gap == pytest.approx(0.5, abs=1e-3)
+    # I2: the mean start-state Q at the reset frames is reported alongside the gap
+    assert res.start_q == pytest.approx(exact, rel=1e-6) and off.start_q == pytest.approx(exact + 0.5, rel=1e-6)
 
 
 def test_episodes_are_stored_in_seqbatch_layout(cfg, wm, agent):

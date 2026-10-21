@@ -43,17 +43,20 @@ class ArtifactCache:
                             group, key, path, type(e).__name__, e)
                 path.unlink(missing_ok=True)
         value = build()
-        self._write(path, jax.device_get(value))
+        atomic_pickle(path, jax.device_get(value))
         return value
 
-    @staticmethod
-    def _write(path: Path, host_value) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "wb") as f:
-                pickle.dump(host_value, f, protocol=pickle.HIGHEST_PROTOCOL)
-            os.replace(tmp, path)
-        except BaseException:
-            Path(tmp).unlink(missing_ok=True)
-            raise
+
+def atomic_pickle(path: Path, host_value) -> None:
+    """Pickle `host_value` to `path` via a temp file in the same directory and `os.replace`, so `path`
+    never holds a partial file. The caller converts device arrays first (`jax.device_get`)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            pickle.dump(host_value, f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise

@@ -39,7 +39,7 @@ from bcwm.data.vd4rl import _AUTO, load_episodes, resolve_dir, split_episodes
 from bcwm.envs.dmc import make_env
 from bcwm.eval.diagnostic import checkpoint_metrics
 from bcwm.eval.evaluate import evaluate
-from bcwm.pipeline.artifacts import ArtifactCache
+from bcwm.pipeline.artifacts import ArtifactCache, atomic_pickle
 from bcwm.pipeline.costlog import CostLedger
 from bcwm.stopping import train_dyn_ensemble
 from bcwm.support.knn import KnnSupport, support_key
@@ -155,6 +155,15 @@ def _agent_columns(metrics: dict) -> dict:
     return out
 
 
+def _save_checkpoint(out_dir: Path, step: int, agent, ctx: AgentContext) -> Path:
+    """Pickle the agent params and the estimator context (head, calib, threshold), as host arrays, to
+    `out_dir/ckpt_{step:07d}.pkl` (atomically)."""
+    path = Path(out_dir) / f"ckpt_{step:07d}.pkl"
+    atomic_pickle(path, jax.device_get({"step": step, "agent": agent, "head": ctx.head, "calib": ctx.calib,
+                                        "threshold": ctx.threshold}))
+    return path
+
+
 def _fresh_log(cache: ArtifactCache, group: str, key: str) -> Path:
     """The training-log path next to the artifact, emptied: only a build writes it, and a rebuild
     (after a crash or a corrupt pickle) starts a new log rather than appending to the old one."""
@@ -168,7 +177,8 @@ def run_arm(cfg: Config, arm: str, task: str, dataset: str, seed: int, data_root
             ledger: CostLedger | None = None) -> RunSummary:
     """Run Phases 0-3 for `arm` and write one JSON line per agent checkpoint to `out_dir/metrics.jsonl`
     (truncated at the start of the run); each line also carries every scalar of the agent's
-    `ctx.metrics` as `agent_<name>`. Each phase's wall-clock time is returned as GPU-hours and, with a
+    `ctx.metrics` as `agent_<name>`. Each checkpoint's agent params and estimator context are pickled
+    to `out_dir/ckpt_{step:07d}.pkl`. Each phase's wall-clock time is returned as GPU-hours and, with a
     `ledger`, recorded there (even if the run fails part-way). `expected_len` goes to `load_episodes`."""
     if arm not in ARMS:
         raise ValueError(f"unknown arm {arm!r}; known: {sorted(ARMS)}")
@@ -214,6 +224,7 @@ def run_arm(cfg: Config, arm: str, task: str, dataset: str, seed: int, data_root
                     cfg, wm, train_eps, _key(seed, "ensemble"), log_path=_fresh_log(cache, "ensemble", keys["ensemble"])))
 
         def on_checkpoint(step: int, agent, ctx: AgentContext) -> None:
+            _save_checkpoint(out_dir, step, agent, ctx)
             result = evaluate(cfg, task, wm, agent, seed * 1000 + step // cfg.ckpt_every, cfg.eval_episodes,
                               env_factory)
             diag = checkpoint_metrics(cfg, wm, agent, ctx, ens, result, held_eps,

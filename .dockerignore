@@ -1,0 +1,12 @@
+.git
+.venv
+.superpowers
+.pytest_cache
+.ruff_cache
+**/__pycache__
+*.egg-info
+*.npz
+data
+artifacts
+runs
+results

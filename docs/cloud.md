@@ -1,0 +1,243 @@
+# Cloud runbook (Task 14)
+
+Everything here runs on a **rented GPU box**. The laptop (8 GB RAM, tight disk) never builds the image,
+never downloads V-D4RL, and never runs the benchmark. `scripts/fetch_vd4rl.sh` refuses to run on macOS.
+
+**Status of this document: written, not yet executed.** The Dockerfile has not been built, the fetch script
+has never talked to Google Drive (it was exercised offline against a fake `gdown` only), and the benchmark
+has only been run on the tiny CPU config with synthetic data. The Results section below is blank until
+someone fills it in on a GPU box.
+
+Files:
+
+| File | Purpose |
+|---|---|
+| `docker/Dockerfile` | CUDA 12.4.1 + cuDNN runtime, Ubuntu 22.04, Python 3.11, `jax[cuda12]`, the package, `gdown`, `MUJOCO_GL=egl` |
+| `.dockerignore` | keeps `.venv`, `.git`, caches and data out of the build context |
+| `scripts/fetch_vd4rl.sh` | `TASK DATASET [--all]`: downloads and lays out `main/TASK/DATASET/64px` |
+| `scripts/check_camera.py` | eval camera vs dataset `is_first` frames (PASS / FAIL at 10/255) |
+| `scripts/bench_timing.py` | runs 1% of each phase, projects GPU-hours, PASS / FAIL against `max_gpu_hours_per_run` |
+
+## 0. Pre-flight on the GPU box
+
+You need Docker with the NVIDIA container toolkit, and enough free disk for the **whole** Drive folder
+(see "Data fetch caveats": its size is unknown to me). Check:
+
+```bash
+nvidia-smi                      # note the GPU model and the $/hr from the provider's page (Step 5)
+df -h /data /cache              # create them first: sudo mkdir -p /data /cache && sudo chown $USER /data /cache
+git clone <this repo> && cd <repo>
+git checkout pilot-codebase
+mkdir -p runs                   # mounted into the container; ledger and benchmark output go here
+```
+
+## 1. Build the image and run the full test suite
+
+```bash
+docker build -f docker/Dockerfile -t bcwm:cloud .
+
+# a helper used by every later step: GPU, data, cache and run output mounted
+bcwm() { docker run -i --gpus all --rm -v /data:/data -v /cache:/cache -v "$PWD/runs:/app/runs" bcwm:cloud "$@"; }
+
+bcwm python -c "import jax; print(jax.devices())"   # expect [CudaDevice(id=0)], NOT [CpuDevice(id=0)]
+bcwm pytest -v                                      # everything, including the `sim` and `slow` tests
+```
+
+**Expected:** the JAX line lists a CUDA device, and `pytest -v` ends with all tests passed (254 were
+collected on the laptop when this was written; the count grows with later tasks), no failures, no errors.
+The `sim` tests must run, not skip: they render with MuJoCo through EGL.
+
+If the `sim` tests fail with an EGL / GL error:
+
+1. Confirm the container sees the NVIDIA EGL driver: `bcwm bash -c 'ls /usr/share/glvnd/egl_vendor.d/'`
+   should list an NVIDIA entry (the image sets `NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics`).
+2. Software fallback (slow, but fine to unblock tests): `docker run ... -e MUJOCO_GL=osmesa ...`.
+   Do not silently keep the fallback for the benchmark: evaluation episodes in Phase 3 render every step.
+3. Write what happened in the Results section. Do not skip the `sim` tests.
+
+## 2. Fetch one V-D4RL setting and load it
+
+```bash
+bcwm bash scripts/fetch_vd4rl.sh cheetah_run medium
+```
+
+Expected output ends with `fetched: /data/vd4rl/main/cheetah_run/medium/64px` and a line `npz files: N`
+(N is the episode count; V-D4RL Table 5 gives about 100K transitions per dataset). Then load it with the
+default `expected_len` check:
+
+```bash
+bcwm python - <<'PY'
+from pathlib import Path
+from bcwm.config import Config
+from bcwm.data.vd4rl import load_episodes, resolve_dir
+
+cfg = Config.default()
+eps = load_episodes(resolve_dir(Path("/data/vd4rl"), "cheetah_run", "medium"), cfg.action_repeat)
+print(len(eps), "episodes,", sum(len(e["action"]) - 1 for e in eps), "transitions")
+PY
+```
+
+**Expected:** no exception (a `ValueError` about episode length means `action_repeat` does not match how the
+data was recorded: stop and report), and about 100,000 transitions in total.
+
+### Data fetch caveats (read before trusting the script)
+
+- **The exact Google Drive layout is unverified.** I could not inspect the folder
+  (`15HpW6nlJexJP5A4ygGk-1plqt9XdcWGI`) from the laptop. The script looks for a directory matching
+  `*/main/TASK/DATASET` anywhere in the downloaded tree, unpacks any zips it finds there (split `X.zip` +
+  `X.z01...` via `zip -s 0`, or `X.zip.001...` via `cat`), takes the `64px` directory and moves it to
+  `$VD4RL_ROOT/main/TASK/DATASET/64px`. For `mixed` it also accepts a folder named `medium_replay`. **Check
+  the result by eye on first use** (`find /data/vd4rl -maxdepth 4 | head`). If the layout differs the script
+  stops, prints the downloaded tree, and keeps it in `/data/vd4rl/_gdown_stage` for inspection.
+- **`gdown --folder` has a file-count limit: about 50 files per folder.** A folder with more files is
+  refused or truncated, and a `64px` folder with one npz file per episode is likely to exceed it. Options, in
+  order:
+  1. Pass the override flag through: `GDOWN_ARGS="--remaining-ok" bash scripts/fetch_vd4rl.sh ...` (this
+     downloads only the first 50 files per folder, so it is only useful if the data is stored as a few zip
+     parts; check the flag exists in the installed `gdown` version with `gdown --help`).
+  2. **Fallback: the folder's zip archives.** In the Drive web UI, open `main/TASK/DATASET`, and either
+     download the zip archive(s) there or use "Download" on the folder (Drive zips it). Copy the file IDs
+     and fetch them one by one, then unpack so that `64px/*.npz` ends up in the right place:
+     ```bash
+     mkdir -p /data/vd4rl/main/cheetah_run/medium && cd /data/vd4rl/main/cheetah_run/medium
+     gdown "https://drive.google.com/uc?id=<FILE_ID>" -O 64px.zip
+     unzip -q 64px.zip            # split parts: zip -s 0 64px.zip --out joined.zip && unzip -q joined.zip
+     ls 64px | head; ls 64px/*.npz | wc -l
+     ```
+- **Disk.** `gdown --folder` cannot pick a sub-folder, so the script downloads the *whole* Drive folder into
+  `/data/vd4rl/_gdown_stage`, moves the wanted directory out, and deletes the stage. The full folder
+  covers every task, dataset and resolution; I do not know its size. Check `df -h /data` first. A failed run
+  leaves the stage behind (so a retry can reuse it); delete it with `rm -rf /data/vd4rl/_gdown_stage` when done.
+  `--all` keeps the stage after a successful run.
+- The script is idempotent: if `main/TASK/DATASET/64px` already has npz files it prints the count and exits.
+- Google Drive rate-limits public files ("Too many users have viewed or downloaded this file"). Retry later,
+  or use a copy of the folder in your own Drive.
+
+## 3. Check that the eval camera matches the data
+
+```bash
+bcwm python scripts/check_camera.py --task cheetah_run --dataset medium --data-root /data/vd4rl
+```
+
+It compares the per-channel mean (0-255) of 20 `make_env("cheetah_run", 0).reset()` frames against every
+dataset `is_first` frame. **Expected:** the last line starts with `PASS` (every channel within 10/255).
+On `FAIL`: the camera in `bcwm/envs/dmc.py` (`CAMERA_ID`) is wrong for this task; fix it in Task 3 before going
+any further, since every evaluation score depends on it. Repeat for `walker_walk` once its data is fetched.
+
+## 4. Time the pipeline
+
+```bash
+bcwm python scripts/bench_timing.py --task cheetah_run --dataset medium --data-root /data/vd4rl \
+    --ledger /app/runs/ledger.csv --usd-per-hour <price from the provider, e.g. 0.55> 2>&1 | tee runs/bench.txt
+```
+
+The table goes to stdout and progress to stderr (hence `2>&1` for the tee). The benchmark runs 1% of the
+steps of each phase of arm `ours`; every step-driven phase is run three times (throwaway, short, timed), so
+expect it to take on the order of tens of minutes (my estimate, not measured).
+
+Output format (numbers below are placeholders to show the shape, not predictions):
+
+```
+phase                 measured s   projected h
+----------------------------------------------
+phase0_teacher             ...          ...
+phase1_world_model         ...          ...
+phase2_support             ...          ...
+phase3_agent               ...          ...
+----------------------------------------------
+total (Phases 0-3)         ...          ...
+
+phase2_ensemble            ...          ...  (not in total)
+
+phase0: ... ms/step, teacher support ... s
+...
+PASS: projected X.XX GPU-hours <= 8.00 (max_gpu_hours_per_run)
+```
+
+**Expected:** the last line is `PASS` (exit code 0): projected Phases 0-3 total is at most
+`max_gpu_hours_per_run` = 8.0. The command exits 1 on `FAIL`.
+
+How to read it:
+
+- *measured s* is the compile-free cost of the timed slice (per-step cost times the steps run, plus the
+  fixed-cost items). *projected h* is that per-step cost times the full step count from `Config.default()`.
+  JIT compile is removed by differencing a short and a longer run (see the script's docstring); the
+  `ms/step` notes show the underlying numbers, so look at them if a row looks off.
+- Phase 3 is projected from four unit costs (real-only step, imagined step, one gate refit, one
+  checkpoint = evaluation episodes + diagnostic) times the event counts that the full config implies, so
+  the periodic costs are not scaled by 1%. This includes checkpoint evaluation because `run_arm` charges it to
+  `phase3_agent` in the ledger. Evaluation needs the simulator, so this step needs working EGL.
+- `phase2_ensemble` is the extra cost of the `ensemble` arm and is excluded from the PASS / FAIL total
+  (it is cached per world model and not part of the 8 h figure in the plan). Add it by hand if you want the
+  worst case.
+- Not included: per-run JIT compile (about a minute per phase, paid on every launch) and data loading.
+  Leave some margin: a projection right at the cap has no room for the compile and loading overhead.
+- A `non-positive slope ... clamped to 0` warning on stderr means timing noise exceeded the per-step cost
+  of that phase at this slice size; rerun with a larger `--frac` (e.g. `--frac 0.03`).
+
+**If it FAILs** (projected total above 8.0 h): shrink `deter`, `hidden`, or the step counts **globally** in
+`Config.default()` (`bcwm/config.py`; never per dataset), record the change in the log below, and rerun this
+step. Remember that changing any field changes the cache hash, so nothing cached under the old config is reused.
+
+### Config changes made after benchmarking
+
+| Date | Field | Old | New | Reason (projected hours before / after) |
+|---|---|---|---|---|
+| | | | | |
+
+(Leave empty if the first benchmark passed.)
+
+## 5. Record the hardware, the price and the spend
+
+Fill in the Results table below, and add the benchmark's own spend to the ledger. The `--ledger` flag in
+Step 4 already appended one row (`phase = bench_timing`, the wall time of the benchmark at `--usd-per-hour`).
+Check it:
+
+```bash
+cat runs/ledger.csv        # header + a bench_timing row; usd = gpu_hours * usd_per_hour
+```
+
+If you ran the benchmark without `--ledger`, add the row by hand with `CostLedger.record` using the wall time
+from the provider's billing page. Also add the cost of Step 1-3 (the box was rented while you built the
+image and fetched data) if you want the ledger to match the invoice.
+
+### Results (fill in on the GPU box; blank = not yet run)
+
+| Item | Value |
+|---|---|
+| Date | |
+| Provider / instance | |
+| GPU type | |
+| $/hr (as billed) | |
+| Image tag / git commit | |
+| Step 1: `pytest -v` | passed / failed / skipped = |
+| Step 2: episodes, transitions | |
+| Step 3: camera check (max channel diff, PASS/FAIL) | |
+| Step 4: projected h per phase (0 / 1 / 2 / 3) | |
+| Step 4: projected total (limit 8.0) | |
+| Step 4: `phase2_ensemble` projected h | |
+| Benchmark wall time and spend (ledger row) | |
+| Drive layout notes (anything the fetch script had to work around) | |
+
+## 6. Commit
+
+On the GPU box (or back on the laptop after copying `docs/cloud.md` over), commit the filled-in
+`docs/cloud.md` plus any `Config.default()` change:
+
+```bash
+git add docs/cloud.md bcwm/config.py      # only the files you changed
+git commit -m "chore(cloud): docker image, data fetch, timing benchmark"
+```
+
+(The code for this task, `docker/Dockerfile`, `scripts/*`, tests and this runbook, is already committed
+under that message. Use the same message for the results commit or a `docs(cloud): record benchmark` one.)
+
+## Running a single arm afterwards
+
+```bash
+bcwm python scripts/run_arm.py --arm ours --task cheetah_run --dataset medium --seed 0 \
+    --data-root /data/vd4rl --cache-root /cache --out runs/ours-s0 --ledger runs/ledger.csv
+```
+
+`run_arm.py` records per-phase GPU-hours to the same ledger, which `CostLedger.check_can_launch` uses to
+guard the budget.

@@ -39,6 +39,28 @@ def test_conformal_coverage_on_exchangeable_data():
     assert ((err[2000:] <= pred[2000:] * cal.q).mean(0) >= 0.88).all()
 
 
+def test_conformal_is_calibrated_per_k_with_different_scales():
+    rng = np.random.default_rng(1)
+    pred = rng.uniform(0.5, 2, (6000, 2))
+    err = pred * rng.exponential(1, (6000, 2)) * np.array([1.0, 10.0])  # k=2 errors 10x larger
+    cal = ConformalCalibrator.fit(pred[:3000], err[:3000], alpha=0.1)
+    q = np.asarray(cal.q)
+    assert q[1] > 5 * q[0]
+    cov = (err[3000:] <= pred[3000:] * q).mean(0)
+    assert (cov >= 0.88).all() and (cov <= 0.93).all()
+
+
+def test_conformal_rejects_bad_alpha_and_rank_has_no_float_off_by_one():
+    one = np.ones((9, 1))
+    for bad in (0.0, 1.0, -0.1, 1.5):
+        with pytest.raises(ValueError):
+            ConformalCalibrator.fit(one, one, bad)
+    # (M+1)(1-alpha) = 10 * 0.9 = 9.000000000000002 in floats; rank must be 9, not 10 (-> inf)
+    err = np.arange(1., 10.)[:, None]
+    cal = ConformalCalibrator.fit(np.ones_like(err), err, alpha=0.1)
+    np.testing.assert_allclose(cal.q, [9.0])
+
+
 def test_conformal_quantile_rank_by_hand():
     # scores 1..9 (pred = 1), alpha = 0.2: ceil(10 * 0.8) = 8th smallest = 8
     err = np.arange(1., 10.)[:, None]
@@ -116,7 +138,7 @@ def test_errors_zero_for_perfect_model(monkeypatch, kind):
     _stub_model(monkeypatch)
     segs = _stub_segs()
     value_fn = lambda f: 0.3 * f[..., 0] - 0.1 * f[..., 1]
-    inp, err = open_loop_errors(STUB_WM, value_fn, segs, 4, kind, jax.random.PRNGKey(0))
+    _, err = open_loop_errors(STUB_WM, value_fn, segs, 4, kind, jax.random.PRNGKey(0))
     assert err.shape == (5, 4)
     assert float(jnp.abs(err).max()) < 1e-5
 
@@ -162,6 +184,20 @@ def test_error_shapes_and_segments_within_episodes(synthetic_dataset, tiny_wm):
         assert err.shape == (6, K)
         assert np.isfinite(np.asarray(err)).all() and (np.asarray(err) >= 0).all()
         np.testing.assert_allclose(inp.action, segs.action[:, 1:])
+
+
+@pytest.mark.parametrize("kind", ["bellman", "pixel"])
+def test_open_loop_errors_are_pure_targets_no_gradient_to_wm(synthetic_dataset, tiny_wm, kind):
+    eps = load_episodes(synthetic_dataset, 2, expected_len=None)
+    segs = sample_sequences(eps, 4, 4, np.random.default_rng(0))
+    D = Config.tiny().deter + Config.tiny().stoch * Config.tiny().classes
+    w = jnp.arange(D, dtype=jnp.float32) * 1e-3
+    def loss(wm):
+        inp, err = open_loop_errors(wm, lambda f: f @ w, segs, 3, kind, jax.random.PRNGKey(0))
+        return err.sum() + inp.feat_prev.sum() + inp.action.sum()
+    assert float(loss(tiny_wm)) != 0.0
+    leaves = jax.tree_util.tree_leaves(jax.grad(loss)(tiny_wm))
+    assert leaves and all(float(jnp.abs(g).max()) == 0.0 for g in leaves)
 
 
 def test_open_loop_errors_jit_with_closed_over_value_fn(synthetic_dataset, tiny_wm):

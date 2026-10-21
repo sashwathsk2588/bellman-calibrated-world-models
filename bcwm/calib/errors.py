@@ -58,7 +58,8 @@ def open_loop_errors(wm, value_fn: Callable, segs: SeqBatch, K: int,
     kind="pixel":   per-pixel MSE (mean over H, W, C) between decode(feat(z^_k)) and
         image[:, k] / 255 - 0.5.
 
-    Returns (ErrInputs, err f32 [B, K]).
+    Returns (ErrInputs, err f32 [B, K]). Both are pure targets: stop_gradient is applied, so no
+    gradient reaches `wm` even if this is called inside a differentiated loss.
     """
     if kind not in ("bellman", "pixel"):
         raise ValueError(f"kind must be 'bellman' or 'pixel', got {kind!r}")
@@ -83,10 +84,10 @@ def open_loop_errors(wm, value_fn: Callable, segs: SeqBatch, K: int,
     if kind == "pixel":
         target = jnp.asarray(segs.image[:, 1:]).astype(jnp.float32) / 255.0 - 0.5
         err = jnp.mean((decode(wm, f_img) - target) ** 2, axis=(-3, -2, -1))
-        return inputs, err
+        return jax.lax.stop_gradient((inputs, err))
 
     gamma = wm.cfg.gamma
     f_real = feat(jax.tree_util.tree_map(lambda x: x[:, 1:], post))          # posterior z_1..z_K
     real = kstep_targets(jnp.asarray(segs.reward[:, 1:], jnp.float32), _apply_value(value_fn, f_real), gamma)
     imag = kstep_targets(reward_head(wm, f_img), _apply_value(value_fn, f_img), gamma)
-    return inputs, jnp.abs(imag - real)
+    return jax.lax.stop_gradient((inputs, jnp.abs(imag - real)))

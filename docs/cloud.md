@@ -12,7 +12,8 @@ Files:
 
 | File | Purpose |
 |---|---|
-| `docker/Dockerfile` | CUDA 12.4.1 + cuDNN runtime, Ubuntu 22.04, Python 3.11, `jax[cuda12]`, the package, `gdown`, `MUJOCO_GL=egl`; dependency layers precede the source copy |
+| `docker/Dockerfile` | CUDA 12.4.1 + cuDNN runtime, Ubuntu 22.04, Python 3.11, `jax[cuda12]==0.10.2`, the package, `gdown`, `MUJOCO_GL=egl`; dependency layers precede the source copy |
+| `constraints.txt` | exact versions the tests passed with locally (jax/jaxlib 0.10.2, flax 0.12.8, optax 0.2.8, mujoco 3.16.0, dm_control 1.0.49, numpy, scipy); every `pip install` in the image uses it, and `tests/test_pins.py` fails if an environment drifts from it |
 | `.dockerignore` | keeps `.venv`, `.git`, caches and data out of the build context |
 | `scripts/fetch_vd4rl.sh` | `TASK DATASET [--all]`: downloads and lays out `main/TASK/DATASET/64px` |
 | `scripts/check_camera.py` | eval camera vs dataset `is_first` frames (PASS / FAIL at 10/255) |

@@ -1,0 +1,95 @@
+"""Phase 1 auxiliary objective: preserve the teacher's action value-rankings in the world model.
+
+For each state in a sequence we compare a handful of candidate actions (the logged action plus
+Gaussian perturbations of it). The teacher scores them with `teacher_q`; the world model's
+auxiliary `q_head` on the posterior latent should rank them the same way. Only candidates the
+dataset supports (latent kNN check on teacher features) take part, so the loss never asks the
+model to reproduce teacher values at out-of-distribution actions.
+
+Alignment (Dreamer convention, see bcwm.types): the action taken at `image[t]` is `action[t + 1]`.
+For t = 0 .. T-2 the state is `image[t]` / `post_feat[t]` and its logged action is `action[t + 1]`;
+the last timestep has no next action and is dropped.
+
+The teacher scores and the support mask are constants with respect to the world-model params
+(`stop_gradient`); only `q_wm` (and through it the posterior features) receives gradient.
+"""
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from bcwm.config import Config
+from bcwm.data.vd4rl import all_transitions
+from bcwm.support.knn import KnnSupport, support_key
+from bcwm.teacher.iql import TeacherParams, teacher_feat, teacher_q
+from bcwm.world_model.rssm import q_head
+
+FEAT_CHUNK = 2048  # transitions per teacher forward pass while fitting the support
+
+
+def sample_candidates(action, n: int, sigma: float, key):
+    """f32[B, A] -> f32[B, n + 1, A]. Index 0 is the logged action, exactly; the other n are
+    Gaussian perturbations of it (std `sigma`), clipped to [-1, 1]."""
+    noise = sigma * jax.random.normal(key, (action.shape[0], n, action.shape[-1]), action.dtype)
+    perturbed = jnp.clip(action[:, None, :] + noise, -1.0, 1.0)
+    return jnp.concatenate([action[:, None, :], perturbed], axis=1)
+
+
+def pairwise_rank_loss(q_wm, q_t, mask, margin, temp):
+    """Mean over valid pairs of softplus(-(q_wm[i] - q_wm[j]) / temp); 0 when there are none.
+
+    q_wm, q_t: f32[B, N]; mask: bool[B, N]. (i, j) is valid when q_t[i] > q_t[j] + margin and both
+    candidates are supported. Pairs are taken within each row, and the mean is over all valid pairs
+    in the batch.
+    """
+    gap_t = q_t[:, :, None] - q_t[:, None, :]
+    valid = (gap_t > margin) & mask[:, :, None] & mask[:, None, :]
+    gap_wm = q_wm[:, :, None] - q_wm[:, None, :]
+    per_pair = jax.nn.softplus(-gap_wm / temp)
+    count = valid.sum()
+    return jnp.where(valid, per_pair, 0.0).sum() / jnp.maximum(count, 1)
+
+
+def fit_teacher_support(teacher: TeacherParams, train_eps: list[dict], heldout_eps: list[dict],
+                        cfg: Config, chunk: int = FEAT_CHUNK) -> KnnSupport:
+    """kNN support over keys `support_key(teacher_feat(image), action)` of every real transition in
+    `train_eps` (the index) and `heldout_eps` (the threshold). Runs eagerly; teacher features are
+    extracted `chunk` transitions at a time, since datasets have 100k-200k frames."""
+    return KnnSupport.fit(_teacher_keys(teacher, train_eps, chunk), _teacher_keys(teacher, heldout_eps, chunk),
+                          cfg.pca_dim, cfg.knn_k, cfg.quantile)
+
+
+def _teacher_keys(teacher: TeacherParams, eps: list[dict], chunk: int) -> np.ndarray:
+    tb = all_transitions(eps)
+    out = []
+    for i in range(0, len(tb.action), chunk):
+        f = teacher_feat(teacher, jnp.asarray(tb.image[i:i + chunk]))
+        out.append(np.asarray(support_key(f, jnp.asarray(tb.action[i:i + chunk], jnp.float32))))
+    return np.concatenate(out)
+
+
+def make_rank_fn(teacher: TeacherParams, teacher_support: KnnSupport, cfg: Config):
+    """Build `rank_fn(p, post_feat, batch, key) -> f32` for `wm_loss`. jit-safe: `teacher` and
+    `teacher_support` are closed over as constants."""
+    n_cand = cfg.n_candidates + 1
+    sg = jax.lax.stop_gradient
+
+    def rank_fn(p, post_feat, batch, key):
+        image = jnp.asarray(batch.image)[:, :-1]                   # state t = 0 .. T-2
+        logged = jnp.asarray(batch.action, jnp.float32)[:, 1:]     # action taken at image[t]
+        B, T1 = logged.shape[:2]
+        A = logged.shape[-1]
+        cand = sample_candidates(logged.reshape(-1, A), cfg.n_candidates, cfg.perturb_sigma, key)
+        cand_flat = cand.reshape(-1, A)                            # [B * (T-1) * N, A], state-major
+
+        flat_image = image.reshape((-1,) + image.shape[2:])
+        t_feat = sg(teacher_feat(teacher, flat_image))
+        q_t = sg(teacher_q(teacher, jnp.repeat(flat_image, n_cand, axis=0), cand_flat))
+        in_sup = sg(teacher_support.in_support(support_key(jnp.repeat(t_feat, n_cand, axis=0), cand_flat)))
+        mask = in_sup.reshape(B * T1, n_cand).at[:, 0].set(True)   # the logged action is always supported
+
+        state = post_feat[:, :-1].reshape(B * T1, 1, -1)
+        q_wm = q_head(p, jnp.broadcast_to(state, (B * T1, n_cand, state.shape[-1])),
+                      cand_flat.reshape(B * T1, n_cand, A))
+        return pairwise_rank_loss(q_wm, q_t.reshape(B * T1, n_cand), mask, cfg.rank_margin, cfg.rank_temp)
+
+    return rank_fn

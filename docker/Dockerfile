@@ -35,11 +35,17 @@ ENV NVIDIA_VISIBLE_DEVICES=all \
     MUJOCO_GL=egl
 
 WORKDIR /app
-COPY . /app
 
+# Dependency layers come before the source copy, so editing the code does not reinstall jax or the rest.
 # JAX first, so the CUDA build is the one that satisfies the package's `jax>=...` requirement.
-RUN pip install --no-cache-dir "jax[cuda12]" \
- && pip install --no-cache-dir -e '.[dev]' \
- && pip install --no-cache-dir gdown
+RUN pip install --no-cache-dir "jax[cuda12]"
+# Install the dependencies named in pyproject.toml (runtime + dev extra) from the file alone.
+COPY pyproject.toml /app/pyproject.toml
+RUN python -c "import tomllib; p = tomllib.load(open('pyproject.toml', 'rb'))['project']; print('\\n'.join(p['dependencies'] + p['optional-dependencies']['dev']))" > /tmp/requirements.txt \
+ && pip install --no-cache-dir -r /tmp/requirements.txt gdown
+
+# Only now the source; everything is already installed, so this just links the package in editable mode.
+COPY . /app
+RUN pip install --no-cache-dir -e '.[dev]'
 
 CMD ["bash"]

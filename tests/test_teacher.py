@@ -7,12 +7,24 @@ import pytest
 
 from bcwm.config import Config
 from bcwm.data.vd4rl import all_transitions, load_episodes
-from bcwm.teacher.iql import (init_teacher, teacher_feat, teacher_q, teacher_update,
-                              train_teacher)
+from bcwm.teacher.iql import (expectile_loss, init_teacher, q_loss_fn, td_target, teacher_feat,
+                              teacher_q, teacher_update, train_teacher, v_loss_fn)
 
 
 def _eps(synthetic_dataset):
     return load_episodes(synthetic_dataset, 2, expected_len=None)
+
+
+def _batch(cfg, n=None, seed=0):
+    from bcwm.types import TransBatch
+    n = n or cfg.teacher_batch
+    rng = np.random.default_rng(seed)
+    return TransBatch(
+        image=jnp.asarray(rng.integers(0, 256, (n, 64, 64, 3), dtype=np.uint8)),
+        action=jnp.asarray(rng.uniform(-1, 1, (n, 2)), jnp.float32),
+        reward=jnp.asarray(rng.normal(size=n), jnp.float32), discount=jnp.ones((n,), jnp.float32),
+        next_image=jnp.asarray(rng.integers(0, 256, (n, 64, 64, 3), dtype=np.uint8)),
+    )
 
 
 def test_teacher_update_runs_and_outputs_have_documented_shapes(synthetic_dataset):
@@ -23,14 +35,28 @@ def test_teacher_update_runs_and_outputs_have_documented_shapes(synthetic_datase
     state = init_teacher(cfg, jax.random.PRNGKey(0), action_dim=2)
     new_state, metrics = teacher_update(state, batch, jax.random.PRNGKey(1), cfg=cfg)
     assert all(np.isfinite(float(v)) for v in metrics.values())
-    # online Q moved, target moved only slightly (polyak)
-    q0 = jax.tree_util.tree_leaves(state.params.online)
-    q1 = jax.tree_util.tree_leaves(new_state.params.online)
-    assert any(not np.array_equal(a, b) for a, b in zip(q0, q1))
-    t0 = jax.tree_util.tree_leaves(state.params.target)
-    t1 = jax.tree_util.tree_leaves(new_state.params.target)
-    for a, b in zip(t0, t1):
-        np.testing.assert_allclose(b, a, atol=0.1)
+    assert any(not np.array_equal(a, b) for a, b in zip(jax.tree_util.tree_leaves(state.params.online),
+                                                        jax.tree_util.tree_leaves(new_state.params.online)))
+
+
+def test_target_is_polyak_average_of_new_online():
+    cfg = replace(Config.tiny(), teacher_tau=0.25)
+    batch = _batch(cfg)
+    state = init_teacher(cfg, jax.random.PRNGKey(0), action_dim=2)
+    for k in state.params.target:  # target starts identical to online
+        jax.tree_util.tree_map(np.testing.assert_array_equal, state.params.target[k], state.params.online[k])
+    new_state, _ = teacher_update(state, batch, jax.random.PRNGKey(1), cfg=cfg)
+    changed = False
+    for k in state.params.target:
+        expected = jax.tree_util.tree_map(
+            lambda t, o: (1 - cfg.teacher_tau) * t + cfg.teacher_tau * o,
+            state.params.target[k], new_state.params.online[k])
+        jax.tree_util.tree_map(lambda e, a: np.testing.assert_allclose(a, e, atol=1e-6, rtol=1e-6),
+                               expected, new_state.params.target[k])
+        changed |= any(not np.array_equal(a, b) for a, b in zip(
+            jax.tree_util.tree_leaves(state.params.target[k]),
+            jax.tree_util.tree_leaves(new_state.params.target[k])))
+    assert changed
 
 
 def test_teacher_accessors_shapes(synthetic_dataset):
@@ -43,7 +69,72 @@ def test_teacher_accessors_shapes(synthetic_dataset):
     assert f.ndim == 2 and f.shape[0] == 5 and f.dtype == jnp.float32
 
 
-def test_td_target_uses_discount():
+def test_td_target_formula():
+    r = jnp.array([1.0, -2.0, 0.5])
+    v = jnp.array([100.0, 50.0, -30.0])
+    np.testing.assert_array_equal(td_target(r, jnp.zeros(3), v, 0.99), r)
+    np.testing.assert_allclose(td_target(r, jnp.ones(3), v, 0.99), r + 0.99 * v, rtol=1e-6)
+    np.testing.assert_allclose(td_target(r, jnp.array([1.0, 0.0, 1.0]), v, 0.9),
+                               jnp.array([1.0 + 90.0, -2.0, 0.5 - 27.0]), rtol=1e-6)
+
+
+def test_expectile_loss_hand_computed():
+    diff = jnp.array([2.0, -1.0, 0.5, -3.0])
+    # tau=0.7: positive diffs weighted 0.7, negative 0.3 -> mean(0.7*4, 0.3*1, 0.7*0.25, 0.3*9)
+    expected = (0.7 * 4 + 0.3 * 1 + 0.7 * 0.25 + 0.3 * 9) / 4
+    np.testing.assert_allclose(expectile_loss(diff, 0.7), expected, rtol=1e-6)
+    np.testing.assert_allclose(expectile_loss(diff, 0.5), 0.5 * jnp.mean(diff ** 2), rtol=1e-6)
+
+
+def _grad_keys(grads):
+    """Per-top-level-key max |grad|."""
+    return {k: max(float(jnp.abs(x).max()) for x in jax.tree_util.tree_leaves(v)) for k, v in grads.items()}
+
+
+def test_v_and_q_losses_update_disjoint_networks():
+    cfg = Config.tiny()
+    batch = _batch(cfg)
+    state = init_teacher(cfg, jax.random.PRNGKey(0), action_dim=2)
+    online, target = state.params.online, state.params.target
+    gv = jax.grad(lambda o: v_loss_fn(o, target, batch.image, batch.action, cfg)[0])(online)
+    gq = jax.grad(lambda o: q_loss_fn(o, batch.reward, batch.image, batch.action)[0])(online)
+    gv, gq = _grad_keys(gv), _grad_keys(gq)
+    assert gv["v_enc"] > 0 and gv["v_head"] > 0
+    assert gv["q_enc"] == gv["q_head_0"] == gv["q_head_1"] == 0
+    assert gq["q_enc"] > 0 and gq["q_head_0"] > 0 and gq["q_head_1"] > 0
+    assert gq["v_enc"] == gq["v_head"] == 0
+
+
+def test_v_loss_regresses_toward_min_target_q():
+    cfg = Config.tiny()
+    batch = _batch(cfg)
+    state = init_teacher(cfg, jax.random.PRNGKey(0), action_dim=2)
+    online, target = state.params.online, state.params.target
+    loss, v = v_loss_fn(online, target, batch.image, batch.action, cfg)
+    from bcwm.teacher.iql import _NET, _TeacherNet
+    qs = _NET.apply({"params": target}, batch.image, batch.action, method=_TeacherNet.q)
+    np.testing.assert_allclose(loss, expectile_loss(qs.min(axis=0) - v, cfg.expectile), rtol=1e-5)
+    # descending this loss (V networks only) pulls V toward the target and lowers the loss
+    import optax
+    tx = optax.adam(1e-2)
+    opt, cur = tx.init(online), online
+    for _ in range(30):
+        g = jax.grad(lambda o: v_loss_fn(o, target, batch.image, batch.action, cfg)[0])(cur)
+        upd, opt = tx.update(g, opt, cur)
+        cur = optax.apply_updates(cur, upd)
+    assert float(v_loss_fn(cur, target, batch.image, batch.action, cfg)[0]) < 0.5 * float(loss)
+
+
+def test_train_teacher_raises_on_nonfinite_loss(synthetic_dataset):
+    eps = _eps(synthetic_dataset)
+    eps[0]["reward"] = eps[0]["reward"].copy()
+    eps[0]["reward"][:] = np.nan
+    cfg = replace(Config.tiny(), teacher_steps=3, teacher_batch=64)
+    with pytest.raises(FloatingPointError):
+        train_teacher(cfg, eps, jax.random.PRNGKey(0))
+
+
+def test_q_fits_constant_reward_on_terminal_batch():
     """Terminal transitions (discount 0) must not bootstrap: with discount 0 everywhere and
     constant reward r, Q regresses to r, so Q must approach r on a trivial batch."""
     cfg = Config.tiny()

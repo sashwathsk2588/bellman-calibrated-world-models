@@ -79,9 +79,30 @@ def init_teacher(cfg: Config, key, action_dim: int) -> TeacherState:
     return TeacherState(TeacherParams(online, target), tx.init(online), jnp.zeros((), jnp.int32))
 
 
-def _expectile_loss(diff, tau):
+def expectile_loss(diff, tau):
+    """Asymmetric L2 on diff = target - prediction: weight tau where diff >= 0, 1 - tau where diff < 0."""
     weight = jnp.abs(tau - (diff < 0).astype(jnp.float32))
     return jnp.mean(weight * diff ** 2)
+
+
+def td_target(reward, discount, v_next, gamma):
+    """Q regression target r + gamma * discount * V(s'); discount 0 (terminal) does not bootstrap."""
+    return reward + gamma * discount * v_next
+
+
+def v_loss_fn(online, target, image, action, cfg: Config):
+    """Expectile regression of V(s) toward min twin target-Q at dataset actions.
+    Gradients flow only into the V networks (the target params are a separate argument)."""
+    q_tgt = jax.lax.stop_gradient(
+        _NET.apply({"params": target}, image, action, method=_TeacherNet.q).min(axis=0))
+    v = _NET.apply({"params": online}, image, method=_TeacherNet.v)
+    return expectile_loss(q_tgt - v, cfg.expectile), v
+
+
+def q_loss_fn(online, td, image, action):
+    """Sum over the two Q heads of the per-head MSE to `td`. Gradients flow only into the Q networks."""
+    q = _NET.apply({"params": online}, image, action, method=_TeacherNet.q)
+    return jnp.mean((q - td) ** 2) * 2.0, q
 
 
 @partial(jax.jit, static_argnames="cfg")
@@ -93,17 +114,12 @@ def teacher_update(state: TeacherState, batch, key, *, cfg: Config):
     action = batch.action.astype(jnp.float32)
     params = state.params
 
-    # Target Q at dataset actions (no gradient), and V(s') for the TD target.
-    q_tgt = _NET.apply({"params": params.target}, image, action, method=_TeacherNet.q).min(axis=0)
     v_next = _NET.apply({"params": params.online}, next_image, method=_TeacherNet.v)
-    td_target = jax.lax.stop_gradient(
-        batch.reward + cfg.gamma * batch.discount * v_next)
+    td = jax.lax.stop_gradient(td_target(batch.reward, batch.discount, v_next, cfg.gamma))
 
     def loss_fn(online):
-        v = _NET.apply({"params": online}, image, method=_TeacherNet.v)
-        v_loss = _expectile_loss(q_tgt - v, cfg.expectile)
-        q = _NET.apply({"params": online}, image, action, method=_TeacherNet.q)
-        q_loss = jnp.mean((q - td_target) ** 2) * 2.0  # sum over the two heads of per-head MSE
+        v_loss, v = v_loss_fn(online, params.target, image, action, cfg)
+        q_loss, q = q_loss_fn(online, td, image, action)
         return v_loss + q_loss, {"v_loss": v_loss, "q_loss": q_loss,
                                  "q_mean": q.mean(), "v_mean": v.mean()}
 
@@ -123,7 +139,9 @@ def train_teacher(cfg: Config, train_eps: list[dict], key) -> TeacherParams:
     state = init_teacher(cfg, k_init, action_dim)
     for i in range(cfg.teacher_steps):
         batch = jax.tree_util.tree_map(jnp.asarray, sample_transitions(train_eps, cfg.teacher_batch, rng))
-        state, _ = teacher_update(state, batch, jax.random.fold_in(k_loop, i), cfg=cfg)
+        state, metrics = teacher_update(state, batch, jax.random.fold_in(k_loop, i), cfg=cfg)
+    if cfg.teacher_steps > 0 and not all(np.isfinite(float(v)) for v in metrics.values()):
+        raise FloatingPointError(f"teacher training diverged: final metrics {jax.tree_util.tree_map(float, metrics)}")
     return state.params
 
 

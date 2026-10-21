@@ -130,13 +130,72 @@ def test_loss_components_follow_the_formula(cfg, params):
 
 
 def test_kl_terms_clip_at_kl_free(cfg):
-    """With kl_free huge, both KL terms sit at the clip (so they carry no gradient)."""
-    big = replace(cfg, kl_free=1e6)
-    p_big = wm_init(big, jax.random.PRNGKey(0), ACTION_DIM)
+    """With kl_free huge, both KL terms equal the clip value and contribute exactly zero gradient."""
+    big = wm_init(replace(cfg, kl_free=1e6, w_image=0.0, w_reward=0.0), jax.random.PRNGKey(0), ACTION_DIM)
     batch = _batch(cfg)
-    loss, m = jax.jit(wm_loss)(p_big, batch, jax.random.PRNGKey(4))
+    (loss, m), grads = jax.jit(jax.value_and_grad(wm_loss, has_aux=True))(big, batch, jax.random.PRNGKey(4))
     np.testing.assert_allclose(float(m["kl_prior_loss"]), 1e6)
     np.testing.assert_allclose(float(m["kl_post_loss"]), 1e6)
+    # image and reward terms are off, so a clipped KL leaves nothing to differentiate
+    assert all(float(jnp.abs(g).max()) == 0.0 for g in jax.tree_util.tree_leaves(grads))
+    # non-vacuous: the same loss with the clip removed has gradient
+    free0 = big.replace(cfg=replace(big.cfg, kl_free=0.0))
+    g0 = jax.jit(jax.grad(lambda p: wm_loss(p, batch, jax.random.PRNGKey(4))[0]))(free0)
+    assert any(float(jnp.abs(g).max()) > 0.0 for g in jax.tree_util.tree_leaves(g0))
+
+
+def _prior_head_grads(cfg, params, kl_balance):
+    """Gradient of the KL-only loss wrt the prior head, for a given balance."""
+    p = params.replace(cfg=replace(cfg, kl_balance=kl_balance, kl_free=0.0, w_image=0.0, w_reward=0.0))
+    grads = jax.jit(jax.grad(lambda q: wm_loss(q, _batch(cfg), jax.random.PRNGKey(4))[0]))(p)
+    return [g for k in ("prior_hid", "prior_norm", "prior_out") for g in jax.tree_util.tree_leaves(grads.net[k])]
+
+
+def test_post_kl_term_does_not_train_the_prior(cfg, params):
+    """KL(post || sg(prior)) must give the prior head exactly zero gradient; KL(sg(post) || prior) trains it."""
+    only_post_term = _prior_head_grads(cfg, params, kl_balance=0.0)
+    assert only_post_term and all(float(jnp.abs(g).max()) == 0.0 for g in only_post_term)
+    only_prior_term = _prior_head_grads(cfg, params, kl_balance=1.0)
+    assert any(float(jnp.abs(g).max()) > 0.0 for g in only_prior_term)
+
+
+def test_straight_through_gradient_reaches_posterior_head(cfg, params):
+    """A downstream head's gradient must flow through the sampled latent into the posterior logits.
+    One step only, so the straight-through sample is the sole path from post_out to the output."""
+    batch = SeqBatch(*(x[:, :1] for x in _batch(cfg)))
+
+    def head_out(net):
+        p = params.replace(net=net)
+        post, _ = observe(p, batch, jax.random.PRNGKey(6))
+        return reward_head(p, feat(post)).sum()
+
+    grads = jax.jit(jax.grad(head_out))(params.net)
+    for name in ("post_out", "post_hid"):
+        assert any(float(jnp.abs(g).max()) > 0.0 for g in jax.tree_util.tree_leaves(grads[name])), name
+
+
+def test_action_and_image_alignment(cfg, params):
+    """Posterior at t is built from action[t] and image[t]: action[k] reaches deter[k] (not earlier),
+    image[k] reaches the posterior logits at k and the deter only from k + 1 on."""
+    k = 4
+    batch = _batch(cfg)
+    obs = jax.jit(observe)
+    key = jax.random.PRNGKey(8)
+    base, _ = obs(params, batch, key)
+
+    action = batch.action.copy()
+    action[:, k] += 1.0
+    pert, _ = obs(params, batch._replace(action=action), key)
+    np.testing.assert_array_equal(np.asarray(pert.deter[:, :k]), np.asarray(base.deter[:, :k]))
+    assert not np.allclose(np.asarray(pert.deter[:, k]), np.asarray(base.deter[:, k]))
+
+    image = batch.image.copy()
+    image[:, k] = 255 - image[:, k]
+    pert, _ = obs(params, batch._replace(image=image), key)
+    np.testing.assert_array_equal(np.asarray(pert.deter[:, :k + 1]), np.asarray(base.deter[:, :k + 1]))
+    np.testing.assert_array_equal(np.asarray(pert.logits[:, :k]), np.asarray(base.logits[:, :k]))
+    assert not np.allclose(np.asarray(pert.logits[:, k]), np.asarray(base.logits[:, k]))
+    assert not np.allclose(np.asarray(pert.deter[:, k + 1]), np.asarray(base.deter[:, k + 1]))
 
 
 def test_rank_fn_hook_adds_constant_with_weight_w_rank(cfg, params):

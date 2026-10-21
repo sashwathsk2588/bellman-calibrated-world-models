@@ -162,6 +162,29 @@ def img_step(p: WMParams, state: RSSMState, action, key) -> RSSMState:
     return RSSMState(deter, logits, _sample(key, logits))
 
 
+def _filter_step(p: WMParams, prev: RSSMState, action, embed, key) -> tuple[RSSMState, RSSMState]:
+    """One filtering step from an already-embedded frame; shared by `observe` and `obs_step`."""
+    k_post, k_prior = jax.random.split(key)
+    deter, prior_logits = _apply(p, _RSSMNet.img, prev.deter, prev.stoch, action)
+    post_logits = _apply(p, _RSSMNet.post, deter, embed)
+    post = RSSMState(deter, post_logits, _sample(k_post, post_logits))
+    prior = RSSMState(deter, prior_logits, _sample(k_prior, prior_logits))
+    return post, prior
+
+
+def obs_step(p: WMParams, prev_state: RSSMState, prev_action, image, key) -> tuple[RSSMState, RSSMState]:
+    """One online filtering step: (posterior, prior) at the frame `image`, which `prev_action` led to.
+
+    Use it for acting: the first step passes the zero state and a zero action (what `observe` uses at
+    `is_first`), later steps pass the previous posterior and the action just taken. `image` is uint8
+    [B, 64, 64, 3] and the state / action carry the same leading batch dim. With the per-step keys of
+    `observe` (`jax.random.split(key, T)[t]`) iterating this reproduces `observe` on the same
+    sequence; `key` is split into the same (posterior, prior) sampling keys.
+    """
+    embed = _apply(p, _RSSMNet.embed, jnp.asarray(image))
+    return _filter_step(p, prev_state, jnp.asarray(prev_action, jnp.float32), embed, key)
+
+
 def observe(p: WMParams, batch: SeqBatch, key) -> tuple[RSSMState, RSSMState]:
     """Filter a [B, T] batch: returns (posterior, prior) states, each leaf shaped [B, T, ...].
 
@@ -176,13 +199,8 @@ def observe(p: WMParams, batch: SeqBatch, key) -> tuple[RSSMState, RSSMState]:
 
     def step(prev, xs):
         emb, act, first, k = xs
-        k_post, k_prior = jax.random.split(k)
         prev = jax.tree_util.tree_map(lambda x: _where_first(first, x), prev)
-        act = _where_first(first, act)
-        deter, prior_logits = _apply(p, _RSSMNet.img, prev.deter, prev.stoch, act)
-        post_logits = _apply(p, _RSSMNet.post, deter, emb)
-        post = RSSMState(deter, post_logits, _sample(k_post, post_logits))
-        prior = RSSMState(deter, prior_logits, _sample(k_prior, prior_logits))
+        post, prior = _filter_step(p, prev, _where_first(first, act), emb, k)
         return post, (post, prior)
 
     xs = tuple(jnp.swapaxes(x, 0, 1) for x in (embed, action, is_first)) + (jax.random.split(key, T),)

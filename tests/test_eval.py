@@ -1,0 +1,257 @@
+from types import SimpleNamespace
+
+import flax.struct
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from conftest import write_synthetic_dataset
+
+import bcwm.eval.diagnostic as diagnostic
+import bcwm.eval.evaluate as evaluate_mod
+from bcwm.agent.latents import encode_episodes
+from bcwm.agent.td3bc import AgentContext, init_train_state
+from bcwm.calib.errors import ErrInputs
+from bcwm.calib.estimator import ConformalCalibrator, fit_error_head
+from bcwm.config import Config
+from bcwm.data.vd4rl import load_episodes, split_episodes
+from bcwm.envs.dmc import normalized_score
+from bcwm.eval.diagnostic import checkpoint_metrics, rho_diff_ci, spearman_ci
+from bcwm.eval.evaluate import EvalResult, evaluate
+from bcwm.stopping import train_dyn_ensemble
+from bcwm.types import SeqBatch
+from bcwm.world_model.rssm import feat, wm_init
+
+ACTION_DIM = 2
+KEY = jax.random.PRNGKey
+REWARDS = [0.5, 1.0, 0.25, 0.75, 0.0, 2.0]
+
+
+# --------------------------------------------------------------------------- statistics
+def test_spearman_ci_is_one_on_a_monotone_transform():
+    x = np.random.default_rng(0).normal(size=100)
+    rho, lo, hi = spearman_ci(x, np.exp(3 * x) + 5.0)
+    assert rho == pytest.approx(1.0) and lo == pytest.approx(1.0) and hi == pytest.approx(1.0)
+
+
+def test_spearman_ci_is_near_zero_on_independent_data_and_brackets_rho():
+    rng = np.random.default_rng(1)
+    x, y = rng.normal(size=2000), rng.normal(size=2000)
+    rho, lo, hi = spearman_ci(x, y, n_boot=500)
+    assert abs(rho) < 0.15
+    assert lo < rho < hi and lo < 0 < hi
+
+
+def test_spearman_ci_is_deterministic_in_seed_and_handles_ties():
+    rng = np.random.default_rng(2)
+    x = rng.integers(0, 3, 60).astype(float)  # heavy ties
+    y = x + rng.normal(size=60)
+    assert spearman_ci(x, y, 200, seed=4) == spearman_ci(x, y, 200, seed=4)
+    assert spearman_ci(x, y, 200, seed=4) != spearman_ci(x, y, 200, seed=5)
+
+
+@pytest.mark.parametrize("bad", [([1.0, 2.0], [1.0, 2.0, 3.0]), ([1.0, 2.0], [1.0, 2.0]),
+                                 ([1.0, 2.0, np.nan], [1.0, 2.0, 3.0])])
+def test_spearman_ci_rejects_bad_inputs(bad):
+    with pytest.raises(ValueError):
+        spearman_ci(*bad)
+
+
+def test_rho_diff_ci_positive_when_x1_tracks_y_and_x2_is_noise():
+    rng = np.random.default_rng(3)
+    y = rng.normal(size=200)
+    diff, lo, hi = rho_diff_ci(np.exp(y), rng.normal(size=200), y, n_boot=500)
+    assert lo > 0 and lo < diff < hi + 1e-12
+    assert diff > 0.9
+
+
+def test_rho_diff_ci_is_zero_for_identical_predictors():
+    rng = np.random.default_rng(4)
+    x, y = rng.normal(size=80), rng.normal(size=80)
+    diff, lo, hi = rho_diff_ci(x, x, y, n_boot=200)
+    assert diff == 0.0 and lo == 0.0 and hi == 0.0
+
+
+# --------------------------------------------------------------------------- fake environment
+class FakeEnv:
+    """Deterministic 64x64x3 uint8 frames, a fixed reward sequence, a fixed episode length."""
+    action_dim = ACTION_DIM
+
+    def __init__(self, task, seed, action_repeat=2):
+        self.task, self.seed, self.action_repeat = task, seed, action_repeat
+        self.t = 0
+
+    def _frame(self):
+        return np.random.default_rng(100 + self.t).integers(0, 256, (64, 64, 3), dtype=np.uint8)
+
+    def reset(self):
+        self.t = 0
+        return self._frame()
+
+    def step(self, a):
+        assert np.asarray(a).shape == (ACTION_DIM,) and np.all(np.abs(a) <= 1.0)
+        r = REWARDS[self.t]
+        self.t += 1
+        return self._frame(), r, self.t == len(REWARDS)
+
+
+def fake_env_factory(task, seed, action_repeat=2):
+    return FakeEnv(task, seed, action_repeat)
+
+
+@flax.struct.dataclass
+class StubAgent:
+    """`value` is the q_min the stub reports; the policy is all zeros."""
+    value: jnp.ndarray
+
+
+@pytest.fixture(scope="module")
+def cfg():
+    return Config.tiny()
+
+
+@pytest.fixture(scope="module")
+def wm(cfg):
+    return wm_init(cfg, KEY(0), ACTION_DIM)
+
+
+@pytest.fixture(scope="module")
+def agent(cfg, wm):
+    D = cfg.deter + cfg.stoch * cfg.classes
+    return init_train_state(cfg, KEY(1), D, ACTION_DIM).params
+
+
+# --------------------------------------------------------------------------- evaluate
+def test_gap_is_zero_when_q_min_is_the_exact_discounted_return(cfg, wm, monkeypatch):
+    exact = sum(cfg.gamma ** t * r for t, r in enumerate(REWARDS))
+    monkeypatch.setattr(evaluate_mod, "act", lambda agent, f: jnp.zeros(f.shape[:-1] + (ACTION_DIM,)))
+    monkeypatch.setattr(evaluate_mod, "q_min", lambda agent, f, a: jnp.full(f.shape[:-1], agent.value))
+    res = evaluate(cfg, "fake_task", wm, StubAgent(jnp.float32(exact)), seed=0, n_episodes=2,
+                   env_factory=fake_env_factory)
+    assert abs(res.gap) < 1e-3
+    assert res.score == pytest.approx(normalized_score(sum(REWARDS)))
+    # the gap really is q_min - discounted return: an off-by-0.5 critic shows up as a gap of 0.5
+    off = evaluate(cfg, "fake_task", wm, StubAgent(jnp.float32(exact + 0.5)), seed=0, n_episodes=2,
+                   env_factory=fake_env_factory)
+    assert off.gap == pytest.approx(0.5, abs=1e-3)
+
+
+def test_episodes_are_stored_in_seqbatch_layout(cfg, wm, agent):
+    res = evaluate(cfg, "fake_task", wm, agent, seed=0, n_episodes=2, env_factory=fake_env_factory)
+    assert isinstance(res, EvalResult) and len(res.episodes) == 2 and np.isfinite(res.gap)
+    T = len(REWARDS)
+    for ep in res.episodes:
+        assert set(ep) == set(SeqBatch._fields)
+        assert ep["image"].shape == (T + 1, 64, 64, 3) and ep["image"].dtype == np.uint8
+        assert ep["action"].shape == (T + 1, ACTION_DIM)
+        np.testing.assert_array_equal(ep["action"][0], 0.0)
+        assert np.all(np.abs(ep["action"]) <= 1.0)
+        np.testing.assert_allclose(ep["reward"], [0.0] + REWARDS)
+        assert ep["is_first"].tolist() == [True] + [False] * T
+        assert ep["is_last"].tolist() == [False] * T + [True]
+        np.testing.assert_array_equal(ep["image"][0], FakeEnv("t", 0).reset())
+    # batching two episodes yields a valid SeqBatch for the oracle metrics
+    SeqBatch(*(np.stack([e[k] for e in res.episodes]) for k in SeqBatch._fields))
+
+
+def test_evaluate_rejects_zero_episodes(cfg, wm, agent):
+    with pytest.raises(ValueError):
+        evaluate(cfg, "fake_task", wm, agent, 0, 0, env_factory=fake_env_factory)
+
+
+@pytest.mark.sim
+def test_evaluate_runs_on_the_real_simulator(cfg):
+    a_dim = 6  # cheetah_run
+    wm6 = wm_init(cfg, KEY(0), a_dim)
+    agent6 = init_train_state(cfg, KEY(1), cfg.deter + cfg.stoch * cfg.classes, a_dim).params
+    res = evaluate(cfg, "cheetah_run", wm6, agent6, seed=0, n_episodes=1)
+    ep = res.episodes[0]
+    assert ep["reward"].shape == (501,) and ep["image"].shape == (501, 64, 64, 3)  # 1000 / action_repeat steps
+    assert res.score == pytest.approx(normalized_score(float(ep["reward"].sum())))
+    assert 0.0 <= res.score <= 100.0 and np.isfinite(res.gap)
+
+
+# --------------------------------------------------------------------------- checkpoint_metrics
+@pytest.fixture(scope="module")
+def world(cfg, wm, agent, tmp_path_factory):
+    eps = load_episodes(write_synthetic_dataset(tmp_path_factory.mktemp("data")), cfg.action_repeat,
+                        expected_len=None)
+    train, held = split_episodes(eps, 1 / 3, seed=0)
+    ens = train_dyn_ensemble(cfg, wm, train, KEY(3))
+    lat = encode_episodes(wm, train, KEY(4))
+    M = 64
+    rng = np.random.default_rng(0)
+    inputs = ErrInputs(lat.feat[rng.integers(0, len(lat.feat), (M, cfg.H_max))],
+                       rng.uniform(-1, 1, (M, cfg.H_max, ACTION_DIM)).astype(np.float32))
+    err = rng.uniform(0.1, 1.0, (M, cfg.H_max))
+    head = fit_error_head(inputs, err, cfg, KEY(5))
+    calib = ConformalCalibrator.fit(np.full((M, cfg.H_max), 0.5), err, cfg.alpha)
+    result = evaluate(cfg, "fake_task", wm, agent, 0, 2, env_factory=fake_env_factory)
+    return SimpleNamespace(held=held, ens=ens, head=head, calib=calib, result=result)
+
+
+@pytest.fixture
+def small_sets(monkeypatch):
+    monkeypatch.setattr(diagnostic, "N_SEGMENTS", 40)
+    monkeypatch.setattr(diagnostic, "N_STARTS", 24)
+
+
+def _ctx(head=None, calib=None):
+    return AgentContext(head, calib, None if head is None else 0.1, 0.0, 0.0)
+
+
+EXPECTED_KEYS = {"oracle_pixel_err", "oracle_latent_err", "oracle_bellman_err", "oracle_pred_err",
+                 "deploy_pixel_err", "deploy_latent_err", "deploy_bellman_err", "deploy_pred_err",
+                 "ens_disagreement"}
+
+
+def test_checkpoint_metrics_returns_exactly_the_key_set_and_finite_values(cfg, wm, agent, world, small_sets):
+    out = checkpoint_metrics(cfg, wm, agent, _ctx(world.head, world.calib), world.ens, world.result,
+                             world.held, KEY(7))
+    assert set(out) == EXPECTED_KEYS
+    assert all(isinstance(v, float) and np.isfinite(v) for v in out.values()), out
+    for k in ("oracle_pixel_err", "oracle_latent_err", "oracle_bellman_err", "oracle_pred_err",
+              "deploy_pixel_err", "deploy_latent_err", "deploy_bellman_err", "deploy_pred_err",
+              "ens_disagreement"):
+        assert out[k] > 0, k
+    again = checkpoint_metrics(cfg, wm, agent, _ctx(world.head, world.calib), world.ens, world.result,
+                               world.held, KEY(7))
+    assert again == out  # deterministic in the key
+
+
+def test_unavailable_metrics_are_nan_but_keys_are_kept(cfg, wm, agent, world, small_sets):
+    out = checkpoint_metrics(cfg, wm, agent, _ctx(), None, world.result, world.held, KEY(7))
+    assert set(out) == EXPECTED_KEYS
+    for k in ("oracle_pred_err", "deploy_pred_err", "ens_disagreement"):
+        assert np.isnan(out[k]), k
+    for k in EXPECTED_KEYS - {"oracle_pred_err", "deploy_pred_err", "ens_disagreement"}:
+        assert np.isfinite(out[k]), k
+    no_ens = checkpoint_metrics(cfg, wm, agent, _ctx(world.head, world.calib), None, world.result,
+                                world.held, KEY(7))
+    assert np.isnan(no_ens["ens_disagreement"]) and np.isfinite(no_ens["deploy_pred_err"])
+    no_head = checkpoint_metrics(cfg, wm, agent, _ctx(), world.ens, world.result, world.held, KEY(7))
+    assert np.isnan(no_head["deploy_pred_err"]) and np.isfinite(no_head["ens_disagreement"])
+
+
+def test_oracle_pixel_error_matches_a_direct_open_loop_computation(cfg, wm, agent, world, small_sets, monkeypatch):
+    """With a single length-2 episode and one window, the oracle pixel error is exactly
+    open_loop_errors(kind='pixel') on that window (same key derivation)."""
+    from bcwm.calib.errors import open_loop_errors
+    ep = {k: v[:2] for k, v in world.result.episodes[0].items()}
+    result = EvalResult(0.0, 0.0, [ep])
+    monkeypatch.setattr(diagnostic, "N_SEGMENTS", 1)
+    out = checkpoint_metrics(cfg, wm, agent, _ctx(), None, result, world.held, KEY(7))
+    seg = SeqBatch(*(v[None] for k, v in ep.items()))
+    k_oracle = jax.random.split(KEY(7), 5)[1]
+    k_pix = jax.random.split(k_oracle, 3)[0]
+    _, err = open_loop_errors(wm, lambda f: jnp.zeros(f.shape[:-1]), seg, 1, "pixel",
+                              jax.random.fold_in(k_pix, 0))
+    assert out["oracle_pixel_err"] == pytest.approx(float(err.mean()), rel=1e-5)
+
+
+def test_checkpoint_metrics_rejects_empty_inputs(cfg, wm, agent, world):
+    with pytest.raises(ValueError):
+        checkpoint_metrics(cfg, wm, agent, _ctx(), None, EvalResult(0.0, 0.0, []), world.held, KEY(0))
+    with pytest.raises(ValueError):
+        checkpoint_metrics(cfg, wm, agent, _ctx(), None, world.result, [], KEY(0))

@@ -6,14 +6,15 @@ returns the three error kinds on two populations plus the estimator's own predic
 disagreement, and `spearman_ci` / `rho_diff_ci` do the correlation analysis across checkpoints.
 
 Populations (all 1-step errors come from K = 1 windows of length `cfg.burn_in + 2`, evaluated with
-`open_loop_errors(burn_in=cfg.burn_in)`, so the start state is a posterior filtered over `burn_in`
+`open_loop_errors_all(burn_in=cfg.burn_in)`, so the start state is a posterior filtered over `burn_in`
 warm-up frames, like the rollout start states):
   oracle  windows sampled from the policy's own evaluation episodes (real next frames of the states the
           policy visits), at the policy's real actions;
   deploy  windows sampled from held-out dataset episodes at the logged actions.
 `latent_err` is the L2 distance between feat(img_step(post_b, a)) and feat(post_{b+1}) (b = burn_in) on
-the same windows. `deploy_pred_err` and `ens_disagreement` are measured at start states filtered
-over whole held-out episodes (as Phase 3 imagination starts), under the policy's actions.
+the same windows. The three errors share one `observe` pass and one imagined step. `deploy_pred_err`
+and `ens_disagreement` are measured at start states filtered over whole held-out episodes (as Phase 3
+imagination starts), under the policy's actions.
 """
 from functools import partial
 
@@ -25,12 +26,13 @@ from scipy import stats
 from bcwm.agent import recalib
 from bcwm.agent.latents import encode_episodes, take
 from bcwm.agent.td3bc import act, target_value
+from bcwm.calib.errors import ErrInputs, open_loop_errors_all
 from bcwm.calib.estimator import predict_error
 from bcwm.config import Config
 from bcwm.eval.evaluate import EvalResult
 from bcwm.stopping import StopSignal, ens_disagreement
 from bcwm.types import SeqBatch
-from bcwm.world_model.rssm import feat, img_step, observe
+from bcwm.world_model.rssm import feat
 
 N_SEGMENTS = 2048    # K = 1 windows per population (drawn with replacement)
 N_START_EPS = 16     # held-out episodes filtered for imagination start states
@@ -43,32 +45,23 @@ KEYS = ("oracle_pixel_err", "oracle_latent_err", "oracle_bellman_err", "oracle_p
 
 
 @partial(jax.jit, static_argnames=("burn_in",))
-def _latent_errors(wm, segs: SeqBatch, key, burn_in):
-    """L2 distance between the prior feat after the logged action and the posterior feat, f32 [B]."""
-    k_obs, k_img = jax.random.split(key)
-    post, _ = observe(wm, segs, k_obs)
-    z0 = jax.tree_util.tree_map(lambda x: x[:, burn_in], post)
-    prior1 = img_step(wm, z0, jnp.asarray(segs.action[:, burn_in + 1], jnp.float32), k_img)
-    z1 = jax.tree_util.tree_map(lambda x: x[:, burn_in + 1], post)
-    return jnp.linalg.norm(feat(prior1) - feat(z1), axis=-1)
-
-
-def _latent_err(wm, segs: SeqBatch, key, burn_in: int) -> float:
-    m = segs.action.shape[0]
-    errs = [np.asarray(_latent_errors(wm, SeqBatch(*(x[s:s + recalib.SEG_CHUNK] for x in segs)),
-                                      jax.random.fold_in(key, c), burn_in))
-            for c, s in enumerate(range(0, m, recalib.SEG_CHUNK))]
-    return float(np.concatenate(errs).mean())
+def _all_errors(wm, agent, segs: SeqBatch, key, burn_in):
+    return open_loop_errors_all(wm, lambda f: target_value(agent, f), segs, 1, key, burn_in)
 
 
 def _one_step_metrics(cfg: Config, wm, agent, ctx, eps: list[dict], rng, key) -> dict:
-    """pixel / latent / Bellman 1-step errors, and the calibrated predicted error, on sampled windows."""
+    """pixel / latent / Bellman 1-step errors, and the calibrated predicted error, on sampled windows.
+    All three errors come from one `observe` pass (shared posteriors and imagined step) per chunk of
+    `recalib.SEG_CHUNK` windows; chunk c uses `fold_in(key, c)`."""
     segs = recalib.sample_segments(eps, N_SEGMENTS, 1, rng, cfg.burn_in)
-    k_pix, k_bell, k_lat = jax.random.split(key, 3)
-    inputs, pixel = recalib.segment_errors(wm, target_value, agent, segs, 1, "pixel", k_pix, cfg.burn_in)
-    _, bellman = recalib.segment_errors(wm, target_value, agent, segs, 1, "bellman", k_bell, cfg.burn_in)
-    out = {"pixel_err": float(pixel.mean()), "latent_err": _latent_err(wm, segs, k_lat, cfg.burn_in),
-           "bellman_err": float(bellman.mean()), "pred_err": float("nan")}
+    m = segs.action.shape[0]
+    parts = [jax.device_get(_all_errors(wm, agent, SeqBatch(*(x[s:s + recalib.SEG_CHUNK] for x in segs)),
+                                        jax.random.fold_in(key, c), cfg.burn_in))
+             for c, s in enumerate(range(0, m, recalib.SEG_CHUNK))]
+    inputs, errs = jax.tree_util.tree_map(lambda *xs: np.concatenate(xs), *parts)
+    inputs = ErrInputs(*inputs)
+    out = {"pixel_err": float(errs["pixel"].mean()), "latent_err": float(errs["latent"].mean()),
+           "bellman_err": float(errs["bellman"].mean()), "pred_err": float("nan")}
     if ctx.head is not None:
         pred = predict_error(ctx.head, inputs.feat_prev[:, 0], inputs.action[:, 0], 1)
         out["pred_err"] = float(ctx.calib.upper(pred, 1).mean())

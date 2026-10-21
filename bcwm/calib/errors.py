@@ -49,6 +49,50 @@ def _apply_value(value_fn: Callable, f):
     return value_fn(f.reshape(-1, f.shape[-1])).reshape(lead)
 
 
+def _check(segs: SeqBatch, K: int, burn_in: int) -> None:
+    if burn_in < 0:
+        raise ValueError(f"burn_in must be >= 0, got {burn_in}")
+    if segs.action.shape[1] != burn_in + K + 1:
+        raise ValueError(f"segments must have length burn_in + K + 1 = {burn_in + K + 1}, got {segs.action.shape[1]}")
+
+
+def _open_loop(wm, segs: SeqBatch, K: int, key, b: int):
+    """One `observe` pass and the K-step imagined rollout from `post[:, b]`.
+    Returns (post, inputs, f_img [B, K, D])."""
+    k_obs, k_img = jax.random.split(key)
+    post, _ = observe(wm, segs, k_obs)
+    action = jnp.asarray(segs.action, jnp.float32)
+    z0 = jax.tree_util.tree_map(lambda x: x[:, b], post)
+
+    def step(z, xs):
+        a, k = xs
+        z = img_step(wm, z, a, k)
+        return z, z
+
+    _, zs = jax.lax.scan(step, z0, (jnp.swapaxes(action[:, b + 1:], 0, 1), jax.random.split(k_img, K)))
+    zs = jax.tree_util.tree_map(lambda x: jnp.swapaxes(x, 0, 1), zs)       # z^_1..z^_K, [B, K, ...]
+    f_img = feat(zs)                                                         # [B, K, D]
+    f_prev = jnp.concatenate([feat(z0)[:, None], f_img[:, :-1]], axis=1)     # feat(z^_0..z^_{K-1})
+    return post, ErrInputs(f_prev, action[:, b + 1:]), f_img
+
+
+def _pixel_err(wm, segs: SeqBatch, f_img, b: int):
+    target = jnp.asarray(segs.image[:, b + 1:]).astype(jnp.float32) / 255.0 - 0.5
+    return jnp.mean((decode(wm, f_img) - target) ** 2, axis=(-3, -2, -1))
+
+
+def _real_feat(post, b: int):
+    return feat(jax.tree_util.tree_map(lambda x: x[:, b + 1:], post))         # posterior z_1..z_K
+
+
+def _bellman_err(wm, value_fn: Callable, segs: SeqBatch, post, f_img, b: int):
+    gamma = wm.cfg.gamma
+    real = kstep_targets(jnp.asarray(segs.reward[:, b + 1:], jnp.float32), _apply_value(value_fn, _real_feat(post, b)),
+                         gamma)
+    imag = kstep_targets(reward_head(wm, f_img), _apply_value(value_fn, f_img), gamma)
+    return jnp.abs(imag - real)
+
+
 def open_loop_errors(wm, value_fn: Callable, segs: SeqBatch, K: int,
                      kind: Literal["bellman", "pixel"], key, burn_in: int = 0):
     """Open-loop errors of the imagined rollout against the real segment, for k = 1..K.
@@ -68,34 +112,23 @@ def open_loop_errors(wm, value_fn: Callable, segs: SeqBatch, K: int,
     """
     if kind not in ("bellman", "pixel"):
         raise ValueError(f"kind must be 'bellman' or 'pixel', got {kind!r}")
-    if burn_in < 0:
-        raise ValueError(f"burn_in must be >= 0, got {burn_in}")
-    b = burn_in
-    if segs.action.shape[1] != b + K + 1:
-        raise ValueError(f"segments must have length burn_in + K + 1 = {b + K + 1}, got {segs.action.shape[1]}")
-    k_obs, k_img = jax.random.split(key)
-    post, _ = observe(wm, segs, k_obs)
-    action = jnp.asarray(segs.action, jnp.float32)
-    z0 = jax.tree_util.tree_map(lambda x: x[:, b], post)
-
-    def step(z, xs):
-        a, k = xs
-        z = img_step(wm, z, a, k)
-        return z, z
-
-    _, zs = jax.lax.scan(step, z0, (jnp.swapaxes(action[:, b + 1:], 0, 1), jax.random.split(k_img, K)))
-    zs = jax.tree_util.tree_map(lambda x: jnp.swapaxes(x, 0, 1), zs)       # z^_1..z^_K, [B, K, ...]
-    f_img = feat(zs)                                                         # [B, K, D]
-    f_prev = jnp.concatenate([feat(z0)[:, None], f_img[:, :-1]], axis=1)     # feat(z^_0..z^_{K-1})
-    inputs = ErrInputs(f_prev, action[:, b + 1:])
-
+    _check(segs, K, burn_in)
+    post, inputs, f_img = _open_loop(wm, segs, K, key, burn_in)
     if kind == "pixel":
-        target = jnp.asarray(segs.image[:, b + 1:]).astype(jnp.float32) / 255.0 - 0.5
-        err = jnp.mean((decode(wm, f_img) - target) ** 2, axis=(-3, -2, -1))
-        return jax.lax.stop_gradient((inputs, err))
+        err = _pixel_err(wm, segs, f_img, burn_in)
+    else:
+        err = _bellman_err(wm, value_fn, segs, post, f_img, burn_in)
+    return jax.lax.stop_gradient((inputs, err))
 
-    gamma = wm.cfg.gamma
-    f_real = feat(jax.tree_util.tree_map(lambda x: x[:, b + 1:], post))          # posterior z_1..z_K
-    real = kstep_targets(jnp.asarray(segs.reward[:, b + 1:], jnp.float32), _apply_value(value_fn, f_real), gamma)
-    imag = kstep_targets(reward_head(wm, f_img), _apply_value(value_fn, f_img), gamma)
-    return jax.lax.stop_gradient((inputs, jnp.abs(imag - real)))
+
+def open_loop_errors_all(wm, value_fn: Callable, segs: SeqBatch, K: int, key, burn_in: int = 0):
+    """Every error kind from ONE observe pass and one imagined rollout (shared posteriors), for the
+    diagnostic: (ErrInputs, {"pixel", "bellman", "latent"}: f32 [B, K]). "pixel" and "bellman" equal
+    `open_loop_errors` of that kind under the same `key`; "latent" is the L2 distance between the
+    imagined feat(z^_k) and the posterior feat(z_k). stop_gradient is applied."""
+    _check(segs, K, burn_in)
+    post, inputs, f_img = _open_loop(wm, segs, K, key, burn_in)
+    errs = {"pixel": _pixel_err(wm, segs, f_img, burn_in),
+            "bellman": _bellman_err(wm, value_fn, segs, post, f_img, burn_in),
+            "latent": jnp.linalg.norm(f_img - _real_feat(post, burn_in), axis=-1)}
+    return jax.lax.stop_gradient((inputs, errs))

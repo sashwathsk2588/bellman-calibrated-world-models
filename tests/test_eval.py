@@ -245,10 +245,34 @@ def test_oracle_pixel_error_matches_a_direct_open_loop_computation(cfg, wm, agen
     out = checkpoint_metrics(cfg, wm, agent, _ctx(), None, result, world.held, KEY(7))
     seg = SeqBatch(*(v[None] for k, v in ep.items()))
     k_oracle = jax.random.split(KEY(7), 5)[1]
-    k_pix = jax.random.split(k_oracle, 3)[0]
     _, err = open_loop_errors(wm, lambda f: jnp.zeros(f.shape[:-1]), seg, 1, "pixel",
-                              jax.random.fold_in(k_pix, 0), cfg.burn_in)
+                              jax.random.fold_in(k_oracle, 0), cfg.burn_in)
     assert out["oracle_pixel_err"] == pytest.approx(float(err.mean()), rel=1e-5)
+
+
+def test_pixel_latent_and_bellman_errors_share_one_observe_pass(cfg, wm, agent, world, small_sets, monkeypatch):
+    """M2: the three 1-step errors come from the same posteriors and the same imagined step: each equals
+    the single-kind computation under the one shared key (before, each kind drew its own key)."""
+    from bcwm.agent.td3bc import target_value
+    from bcwm.calib.errors import open_loop_errors
+    from bcwm.world_model.rssm import feat, img_step, observe
+    L = cfg.burn_in + 2
+    ep = {k: v[:L] for k, v in world.result.episodes[0].items()}
+    monkeypatch.setattr(diagnostic, "N_SEGMENTS", 1)
+    out = checkpoint_metrics(cfg, wm, agent, _ctx(), None, EvalResult(0.0, 0.0, [ep]), world.held, KEY(7))
+    seg = SeqBatch(*(v[None] for k, v in ep.items()))
+    key = jax.random.fold_in(jax.random.split(KEY(7), 5)[1], 0)
+    vf = lambda f: target_value(agent, f)
+    _, pixel = open_loop_errors(wm, vf, seg, 1, "pixel", key, cfg.burn_in)
+    _, bellman = open_loop_errors(wm, vf, seg, 1, "bellman", key, cfg.burn_in)
+    k_obs, k_img = jax.random.split(key)
+    post, _ = observe(wm, seg, k_obs)
+    z0 = jax.tree_util.tree_map(lambda x: x[:, cfg.burn_in], post)
+    z1 = img_step(wm, z0, jnp.asarray(seg.action[:, cfg.burn_in + 1], jnp.float32), jax.random.split(k_img, 1)[0])
+    latent = jnp.linalg.norm(feat(z1) - feat(jax.tree_util.tree_map(lambda x: x[:, cfg.burn_in + 1], post)), axis=-1)
+    assert out["oracle_pixel_err"] == pytest.approx(float(pixel.mean()), rel=1e-5)
+    assert out["oracle_bellman_err"] == pytest.approx(float(bellman.mean()), rel=1e-5)
+    assert out["oracle_latent_err"] == pytest.approx(float(latent.mean()), rel=1e-5)
 
 
 def test_one_step_windows_include_the_burn_in_prefix(cfg, wm, agent, world, small_sets):

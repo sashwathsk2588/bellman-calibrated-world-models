@@ -19,8 +19,10 @@ import bcwm.pipeline.run as run_mod
 from bcwm.config import Config
 from bcwm.pipeline.artifacts import ArtifactCache
 from bcwm.pipeline.costlog import BudgetExceeded, CostLedger
-from bcwm.pipeline.run import RunSummary, run_arm
+from bcwm.pipeline.run import RunSummary, cache_keys, run_arm
+from bcwm.stopping.ensemble import EnsParams, ens_predict, init_ensemble
 from bcwm.support.knn import KnnSupport
+from bcwm.teacher.iql import init_teacher, teacher_feat, teacher_q
 from bcwm.world_model.rssm import WMParams, wm_init
 
 KEY = jax.random.PRNGKey
@@ -100,6 +102,15 @@ def test_ledger_records_rows_and_totals(tmp_path):
     assert rows[0].split(",")[1:3] == ["run1", "teacher"]
 
 
+def test_ledger_total_skips_a_repeated_header_row(tmp_path):
+    a, b = CostLedger(tmp_path / "a.csv"), CostLedger(tmp_path / "b.csv")
+    a.record("r", "agent", 1.0, 2.0)
+    b.record("r", "agent", 3.0, 2.0)
+    merged = tmp_path / "m.csv"
+    merged.write_text((tmp_path / "a.csv").read_text() + (tmp_path / "b.csv").read_text())  # header appears twice
+    assert CostLedger(merged).total_usd() == pytest.approx(8.0)
+
+
 def test_ledger_blocks_a_launch_that_would_dip_into_the_reserve(tmp_path):
     cfg = replace(Config.tiny(), budget_usd=100.0, reserve_usd=30.0, gpu_usd_per_hour=2.0)  # spendable: 70
     ledger = CostLedger(tmp_path / "ledger.csv")
@@ -110,6 +121,55 @@ def test_ledger_blocks_a_launch_that_would_dip_into_the_reserve(tmp_path):
     ledger.check_can_launch(5.5, cfg, allow_reserve=True)  # the reserve is released
     with pytest.raises(BudgetExceeded):
         ledger.check_can_launch(20.5, cfg, allow_reserve=True)  # but never past the whole budget
+
+
+# --------------------------------------------------------------------------- cache keys
+def _keys(cfg, arm="ours"):
+    return cache_keys(cfg, arm, TASK, DATASET, 0)
+
+
+def test_ranked_world_model_key_depends_on_the_ranking_support_settings():
+    cfg = Config.tiny()
+    for change in ({"knn_k": 2}, {"pca_dim": 4}, {"quantile": 0.9}):
+        other = replace(cfg, **change)
+        assert _keys(cfg)["world_model"] != _keys(other)["world_model"], change
+        assert _keys(cfg)["ensemble"] != _keys(other, "ensemble")["ensemble"], change  # built on that model
+
+
+def test_unranked_world_model_key_ignores_the_support_settings_and_is_shared():
+    cfg = replace(Config.tiny(), w_rank=0.0)
+    other = replace(cfg, knn_k=2)
+    assert _keys(cfg)["world_model"] == _keys(other)["world_model"]
+    assert _keys(cfg, "base")["world_model"] == _keys(cfg)["world_model"]  # base == ablation 2
+    assert _keys(cfg)["support"] != _keys(other)["support"]  # the Phase-2 support itself still rebuilds
+    ranked = replace(Config.tiny(), w_rank=1.0)
+    assert _keys(ranked, "base")["world_model"] == _keys(replace(ranked, knn_k=2), "base")["world_model"]
+    assert _keys(ranked, "base")["world_model"] != _keys(ranked)["world_model"]
+
+
+def test_ensemble_key_depends_on_head_hidden_and_the_ensemble_fields():
+    cfg = Config.tiny()
+    for change in ({"head_hidden": cfg.head_hidden + 1}, {"n_heads": cfg.n_heads + 1}, {"ens_steps": cfg.ens_steps + 1}):
+        assert _keys(cfg, "ensemble")["ensemble"] != _keys(replace(cfg, **change), "ensemble")["ensemble"], change
+    assert _keys(cfg)["world_model"] == _keys(replace(cfg, head_hidden=cfg.head_hidden + 1))["world_model"]
+
+
+def test_cache_round_trips_teacher_and_ensemble_params_under_jit(tmp_path):
+    cfg = Config.tiny()
+    teacher = init_teacher(cfg, KEY(0), 2).params
+    ens = init_ensemble(cfg, 12, 2, KEY(1))
+    cache = ArtifactCache(tmp_path)
+    cache.get_or_build("teacher", "k", lambda: teacher)
+    cache.get_or_build("ensemble", "k", lambda: ens)
+    t2 = ArtifactCache(tmp_path).get_or_build("teacher", "k", lambda: pytest.fail("rebuilt"))
+    e2 = ArtifactCache(tmp_path).get_or_build("ensemble", "k", lambda: pytest.fail("rebuilt"))
+    image = np.random.default_rng(0).integers(0, 256, (3, 64, 64, 3), dtype=np.uint8)
+    action = np.zeros((3, 2), np.float32)
+    np.testing.assert_array_equal(teacher_q(t2, image, action), teacher_q(teacher, image, action))
+    np.testing.assert_array_equal(teacher_feat(t2, image), teacher_feat(teacher, image))
+    f = np.ones((3, 12), np.float32)
+    assert isinstance(e2, EnsParams) and (e2.out_dim, e2.cfg) == (ens.out_dim, cfg)
+    np.testing.assert_array_equal(jax.jit(ens_predict)(e2, f, action), jax.jit(ens_predict)(ens, f, action))
 
 
 # --------------------------------------------------------------------------- run_arm
@@ -206,11 +266,13 @@ def test_ablation_2_reuses_the_base_world_model(runs):
 @pytest.mark.slow
 def test_cache_layout_and_keys(runs):
     _, tmp, _, cfg = runs
-    key = f"{TASK}-{DATASET}-s3-{cfg.hash('teacher')}"
-    assert (tmp / "cache" / "teacher" / f"{key}.pkl").is_file()
-    wm_key = f"{TASK}-{DATASET}-s3-{cfg.hash('world_model')}"
-    assert (tmp / "cache" / "world_model" / f"{wm_key}.pkl").is_file()
-    assert (tmp / "cache" / "support" / f"{TASK}-{DATASET}-s3-{cfg.hash('world_model')}-{cfg.hash('support')}.pkl").is_file()
+    keys = cache_keys(cfg, "ours", TASK, DATASET, 3)
+    for group in ("teacher", "world_model", "support"):
+        assert (tmp / "cache" / group / f"{keys[group]}.pkl").is_file()
+    assert keys["teacher"] == f"{TASK}-{DATASET}-s3-{cfg.hash('teacher')}"
+    base_keys = cache_keys(cfg, "base", TASK, DATASET, 3)
+    assert (tmp / "cache" / "world_model" / f"{base_keys['world_model']}.pkl").is_file()
+    assert cache_keys(replace(cfg, w_rank=0.0), "ours", TASK, DATASET, 3)["world_model"] == base_keys["world_model"]
     assert len(list((tmp / "cache" / "world_model").glob("*.pkl"))) == 2  # ours + base
     assert len(list((tmp / "cache" / "ensemble").glob("*.pkl"))) == 1
 

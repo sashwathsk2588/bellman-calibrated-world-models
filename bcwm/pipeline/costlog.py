@@ -31,7 +31,8 @@ class CostLedger:
         if not self.path.is_file():
             return 0.0
         with open(self.path, newline="") as f:
-            return sum(float(row["usd"]) for row in csv.DictReader(f))
+            # skip a repeated header row (e.g. two ledgers concatenated)
+            return sum(float(row["usd"]) for row in csv.DictReader(f) if row["usd"] != "usd")
 
     def check_can_launch(self, est_hours: float, cfg: Config, allow_reserve: bool = False) -> None:
         """Raise `BudgetExceeded` if `total + est_hours * cfg.gpu_usd_per_hour` would exceed

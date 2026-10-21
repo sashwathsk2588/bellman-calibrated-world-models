@@ -80,6 +80,33 @@ def test_failed_replace_leaves_no_file_at_the_final_path(tmp_path, monkeypatch):
     assert list((tmp_path / "teacher").glob("*")) == []  # and no stray temp file either
 
 
+def test_corrupt_pickle_is_deleted_and_rebuilt_with_a_warning(tmp_path, caplog):
+    cache, calls = ArtifactCache(tmp_path), []
+
+    def build():
+        calls.append(1)
+        return {"x": np.arange(2)}
+
+    path = cache.path("world_model", "k")
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"\x80\x05not a pickle")  # e.g. a truncated copy from another machine
+    with caplog.at_level("WARNING", logger="bcwm.pipeline.artifacts"):
+        out = cache.get_or_build("world_model", "k", build)
+    assert calls == [1] and list(out["x"]) == [0, 1]
+    assert any("world_model" in r.getMessage() and "rebuilding" in r.getMessage() for r in caplog.records)
+    with open(path, "rb") as f:  # the rebuilt artifact replaced the bad file
+        assert list(pickle.load(f)["x"]) == [0, 1]
+    cache.get_or_build("world_model", "k", build)
+    assert calls == [1]
+
+
+def test_empty_pickle_is_rebuilt_too(tmp_path):
+    path = ArtifactCache(tmp_path).path("teacher", "k")
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"")
+    assert ArtifactCache(tmp_path).get_or_build("teacher", "k", lambda: 7) == 7
+
+
 def test_failed_build_caches_nothing(tmp_path):
     def bad():
         raise RuntimeError("diverged")
@@ -152,6 +179,30 @@ def test_ensemble_key_depends_on_head_hidden_and_the_ensemble_fields():
     for change in ({"head_hidden": cfg.head_hidden + 1}, {"n_heads": cfg.n_heads + 1}, {"ens_steps": cfg.ens_steps + 1}):
         assert _keys(cfg, "ensemble")["ensemble"] != _keys(replace(cfg, **change), "ensemble")["ensemble"], change
     assert _keys(cfg)["world_model"] == _keys(replace(cfg, head_hidden=cfg.head_hidden + 1))["world_model"]
+
+
+# Which cache groups each group's version feeds, per arm (ranked `ours` / unranked `base`).
+_VERSION_REBUILDS = {
+    "teacher": {"ours": {"teacher", "world_model", "support", "ensemble"}, "base": {"teacher"}},
+    "world_model": {"ours": {"world_model", "support", "ensemble"}, "base": {"world_model", "support", "ensemble"}},
+    "support": {"ours": {"world_model", "support", "ensemble"}, "base": {"support"}},  # ranking uses a support
+    "ensemble": {"ours": {"ensemble"}, "base": {"ensemble"}},
+}
+
+
+@pytest.mark.parametrize("group", sorted(_VERSION_REBUILDS))
+def test_bumping_an_artifact_version_rebuilds_that_group_and_its_dependents(group, monkeypatch):
+    cfg = Config.tiny()
+    before = {arm: _keys(cfg, arm) for arm in ("ours", "base")}
+    monkeypatch.setitem(run_mod.ARTIFACT_VERSION, group, run_mod.ARTIFACT_VERSION[group] + 1)
+    for arm, expected in _VERSION_REBUILDS[group].items():
+        after = _keys(cfg, arm)
+        changed = {g for g in after if after[g] != before[arm][g]}
+        assert changed == expected, (group, arm)
+
+
+def test_artifact_versions_cover_every_cached_group():
+    assert set(run_mod.ARTIFACT_VERSION) == {"teacher", "world_model", "support", "ensemble"}
 
 
 def test_cache_round_trips_teacher_and_ensemble_params_under_jit(tmp_path):
@@ -274,7 +325,7 @@ def test_cache_layout_and_keys(runs):
     keys = cache_keys(cfg, "ours", TASK, DATASET, 3)
     for group in ("teacher", "world_model", "support"):
         assert (tmp / "cache" / group / f"{keys[group]}.pkl").is_file()
-    assert keys["teacher"] == f"{TASK}-{DATASET}-s3-{cfg.hash('teacher')}"
+    assert keys["teacher"].startswith(f"{TASK}-{DATASET}-s3-{cfg.hash('teacher')}-v")
     base_keys = cache_keys(cfg, "base", TASK, DATASET, 3)
     assert (tmp / "cache" / "world_model" / f"{base_keys['world_model']}.pkl").is_file()
     assert cache_keys(replace(cfg, w_rank=0.0), "ours", TASK, DATASET, 3)["world_model"] == base_keys["world_model"]

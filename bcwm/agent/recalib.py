@@ -74,11 +74,16 @@ def _one_step_targets(value_fn, vparams, reward, discount, next_feat, gamma):
     return reward + gamma * discount * value_fn(vparams, next_feat)
 
 
-def err_threshold(cfg: Config, value_fn: AgentFn, vparams, held: LatentData) -> float:
-    """err_threshold_rel * std of the real 1-step targets r + gamma * discount * V(f') over every
-    held-out transition."""
+def value_scale(cfg: Config, value_fn: AgentFn, vparams, held: LatentData) -> float:
+    """std of the real 1-step targets r + gamma * discount * V(f') over every held-out transition: the
+    scale of the value function, against which Bellman errors are judged."""
     y = _one_step_targets(value_fn, vparams, held.reward, held.discount, held.next_feat, cfg.gamma)
-    return float(cfg.err_threshold_rel * jnp.std(y))
+    return float(jnp.std(y))
+
+
+def err_threshold(cfg: Config, value_fn: AgentFn, vparams, held: LatentData) -> float:
+    """err_threshold_rel * `value_scale`."""
+    return cfg.err_threshold_rel * value_scale(cfg, value_fn, vparams, held)
 
 
 @partial(jax.jit, static_argnames=("policy_fn", "H_max"))

@@ -379,3 +379,19 @@ def test_same_seed_arms_draw_identical_real_batches(world, small_calib, monkeypa
     assert len(streams["ours"]) == len(streams["ensemble"]) == 300
     for a, b in zip(streams["ours"], streams["ensemble"]):
         np.testing.assert_array_equal(a, b)
+
+
+def test_value_scale_is_the_std_of_real_one_step_targets_and_sets_err_threshold():
+    held = SimpleNamespace(reward=np.array([1.0, 2.0, 0.0, 4.0], np.float32),
+                           discount=np.array([1.0, 1.0, 0.0, 1.0], np.float32),
+                           next_feat=np.array([[1.0], [3.0], [5.0], [-1.0]], np.float32))
+    value_fn = _sum_value
+    cfg = Config.tiny()
+    y = held.reward + cfg.gamma * held.discount * held.next_feat[:, 0]
+    assert recalib.value_scale(cfg, value_fn, None, held) == pytest.approx(float(np.std(y)), rel=1e-6)
+    assert recalib.err_threshold(cfg, value_fn, None, held) == pytest.approx(
+        cfg.err_threshold_rel * recalib.value_scale(cfg, value_fn, None, held), rel=1e-6)
+
+
+def _sum_value(params, f):
+    return f.sum(-1)

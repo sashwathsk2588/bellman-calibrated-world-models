@@ -84,6 +84,8 @@ def _row(arm, seed, step, rng, final_score, **over):
     # the Bellman error tracks the gap, the latent error does not
     row.update({k: float(rng.normal()) for k in KEYS})
     row["oracle_bellman_err"] = gap + 0.1 * float(rng.normal())
+    row["v_scale"] = float(rng.uniform(0.5, 2.0))
+    row["start_q"] = float(rng.normal())
     row["nonfinite"] = []
     row.update(over)
     return row
@@ -144,6 +146,25 @@ def test_report_renders_from_fake_metrics(tmp_path):
     assert re.search(r"\| deploy_pixel_err \|[^\n]*\| 9 \| 9 \|\n", text)
     # spend
     assert "$12.50" in text
+
+
+def test_report_adds_v_scale_normalized_bellman_correlations_but_decides_on_the_raw_one(tmp_path):
+    from bcwm.eval.diagnostic import spearman_ci
+    text = make_report(tmp_path)
+    runs = pilot.load_runs(tmp_path / "runs")
+    rows = [r for arm in ARMS for seed in range(3) for r in runs[(arm, seed)]]
+    for k in ("oracle_bellman_err", "deploy_bellman_err"):
+        line = next(l for l in text.splitlines() if l.startswith(f"| {k} / v_scale |"))
+        rho = spearman_ci([r[k] / r["v_scale"] for r in rows], [r["gap"] for r in rows])[0]
+        assert f"| {rho:.3f} |" in line and line.rstrip().endswith("| 18 | 0 |")
+    # the decision statistic is still the raw rho(oracle_bellman_err) - rho(oracle_latent_err)
+    assert "ρ(oracle_bellman_err, gap) − ρ(oracle_latent_err, gap)" in text
+
+
+def test_report_normalized_rows_drop_rows_without_a_positive_v_scale(tmp_path):
+    text = make_report(tmp_path, ours={"v_scale": None}, base={"v_scale": 0.0})
+    line = next(l for l in text.splitlines() if l.startswith("| oracle_bellman_err / v_scale |"))
+    assert line.rstrip().endswith("| 6 | 12 |")
 
 
 def test_report_nulls_are_dropped_per_statistic(tmp_path):

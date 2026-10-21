@@ -1,0 +1,139 @@
+"""Phase 0: IQL critic on pixels (the teacher).
+
+IQL never queries actions outside the dataset during training: V(s) is fit to an upper
+expectile of the target twin-Q at dataset actions, and Q regresses onto r + gamma * discount * V(s').
+No policy-extraction head is trained: nothing downstream uses a teacher policy. Consequently
+`cfg.iql_temperature` is unused here (it is the advantage-weighting temperature of that head).
+
+Design choices:
+- Q and V use *separate* conv encoders. V's expectile loss therefore cannot reshape the Q
+  encoder whose output (`teacher_feat`) feeds the Phase 1 kNN support check.
+- Targets: Polyak-averaged copy of the Q encoder and both Q heads (`cfg.teacher_tau`).
+- `random_shift` is applied independently to `image` and `next_image` each update.
+"""
+from functools import partial
+from typing import Any, NamedTuple
+
+import flax.linen as nn
+import jax
+import jax.numpy as jnp
+import numpy as np
+import optax
+
+from bcwm.config import Config
+from bcwm.data.vd4rl import sample_transitions
+from bcwm.nets import MLP, ConvEncoder, random_shift
+
+# Architecture constants (not in Config: they are not tuned per run and do not enter the cache hash).
+ENC_DEPTH = 32
+HEAD_HIDDEN = 256
+HEAD_LAYERS = 2
+_Q_KEYS = ("q_enc", "q_head_0", "q_head_1")
+
+
+class TeacherParams(NamedTuple):
+    """Pytree. `online` holds every network ({q_enc, q_head_0, q_head_1, v_enc, v_head});
+    `target` holds the Polyak-averaged copy of the Q networks only."""
+    online: Any
+    target: Any
+
+
+class TeacherState(NamedTuple):
+    params: TeacherParams
+    opt_state: Any
+    step: jax.Array
+
+
+class _TeacherNet(nn.Module):
+    def __call__(self, image, action):  # only used to create all params at init
+        self.v(image)
+        return self.q(image, action)
+
+    def setup(self):
+        self.q_enc = ConvEncoder(ENC_DEPTH)
+        self.q_head_0 = MLP(HEAD_HIDDEN, HEAD_LAYERS, 1)
+        self.q_head_1 = MLP(HEAD_HIDDEN, HEAD_LAYERS, 1)
+        self.v_enc = ConvEncoder(ENC_DEPTH)
+        self.v_head = MLP(HEAD_HIDDEN, HEAD_LAYERS, 1)
+
+    def feat(self, image):
+        return self.q_enc(image)
+
+    def q(self, image, action):
+        """Twin Q values, shape [2, B]."""
+        x = jnp.concatenate([self.q_enc(image), action.astype(jnp.float32)], axis=-1)
+        return jnp.stack([self.q_head_0(x)[..., 0], self.q_head_1(x)[..., 0]])
+
+    def v(self, image):
+        return self.v_head(self.v_enc(image))[..., 0]
+
+
+_NET = _TeacherNet()
+
+
+def init_teacher(cfg: Config, key, action_dim: int) -> TeacherState:
+    img = jnp.zeros((1, cfg.image, cfg.image, 3), jnp.uint8)
+    online = _NET.init(key, img, jnp.zeros((1, action_dim)))["params"]
+    target = {k: online[k] for k in _Q_KEYS}
+    tx = optax.adam(cfg.teacher_lr)
+    return TeacherState(TeacherParams(online, target), tx.init(online), jnp.zeros((), jnp.int32))
+
+
+def _expectile_loss(diff, tau):
+    weight = jnp.abs(tau - (diff < 0).astype(jnp.float32))
+    return jnp.mean(weight * diff ** 2)
+
+
+@partial(jax.jit, static_argnames="cfg")
+def teacher_update(state: TeacherState, batch, key, *, cfg: Config):
+    """One IQL step on a TransBatch of jnp arrays. Returns (new_state, metrics)."""
+    k_img, k_next = jax.random.split(key)
+    image = random_shift(k_img, batch.image, cfg.shift_pad)
+    next_image = random_shift(k_next, batch.next_image, cfg.shift_pad)
+    action = batch.action.astype(jnp.float32)
+    params = state.params
+
+    # Target Q at dataset actions (no gradient), and V(s') for the TD target.
+    q_tgt = _NET.apply({"params": params.target}, image, action, method=_TeacherNet.q).min(axis=0)
+    v_next = _NET.apply({"params": params.online}, next_image, method=_TeacherNet.v)
+    td_target = jax.lax.stop_gradient(
+        batch.reward + cfg.gamma * batch.discount * v_next)
+
+    def loss_fn(online):
+        v = _NET.apply({"params": online}, image, method=_TeacherNet.v)
+        v_loss = _expectile_loss(q_tgt - v, cfg.expectile)
+        q = _NET.apply({"params": online}, image, action, method=_TeacherNet.q)
+        q_loss = jnp.mean((q - td_target) ** 2) * 2.0  # sum over the two heads of per-head MSE
+        return v_loss + q_loss, {"v_loss": v_loss, "q_loss": q_loss,
+                                 "q_mean": q.mean(), "v_mean": v.mean()}
+
+    (_, metrics), grads = jax.value_and_grad(loss_fn, has_aux=True)(params.online)
+    tx = optax.adam(cfg.teacher_lr)
+    updates, opt_state = tx.update(grads, state.opt_state, params.online)
+    online = optax.apply_updates(params.online, updates)
+    target = optax.incremental_update({k: online[k] for k in _Q_KEYS}, params.target, cfg.teacher_tau)
+    return TeacherState(TeacherParams(online, target), opt_state, state.step + 1), metrics
+
+
+def train_teacher(cfg: Config, train_eps: list[dict], key) -> TeacherParams:
+    """Run `cfg.teacher_steps` IQL updates on transitions sampled from `train_eps`."""
+    k_init, k_loop, k_seed = jax.random.split(key, 3)
+    rng = np.random.default_rng(int(jax.random.randint(k_seed, (), 0, 2 ** 31 - 1)))
+    action_dim = train_eps[0]["action"].shape[-1]
+    state = init_teacher(cfg, k_init, action_dim)
+    for i in range(cfg.teacher_steps):
+        batch = jax.tree_util.tree_map(jnp.asarray, sample_transitions(train_eps, cfg.teacher_batch, rng))
+        state, _ = teacher_update(state, batch, jax.random.fold_in(k_loop, i), cfg=cfg)
+    return state.params
+
+
+@jax.jit
+def teacher_q(p: TeacherParams, image, action):
+    """min over the twin Q heads at (image, action): f32 [B]."""
+    return _NET.apply({"params": p.online}, image, action, method=_TeacherNet.q).min(axis=0)
+
+
+@jax.jit
+def teacher_feat(p: TeacherParams, image):
+    """Q-encoder output that the Q heads consume: f32 [B, F], F = 32 * ENC_DEPTH."""
+    return _NET.apply({"params": p.online}, image, method=_TeacherNet.feat)

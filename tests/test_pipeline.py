@@ -239,6 +239,11 @@ def test_ours_runs_all_phases_fast_and_logs_checkpoints(runs):
                 "threshold", "warnings", "nonfinite", *KEYS} <= set(row)
         assert (row["arm"], row["task"], row["dataset"], row["seed"], row["step"]) == ("ours", TASK, DATASET, 3, step)
         assert all(row[k] is None or isinstance(row[k], (int, float)) for k in KEYS)
+        # C1: every scalar of ctx.metrics is logged as agent_*
+        assert {"agent_critic_loss", "agent_actor_loss", "agent_real_td", "agent_img_td",
+                "agent_td_target_mean"} <= set(row)
+        assert not any(k.startswith("agent_warnings") for k in row)
+    assert "agent_err_threshold" not in rows[0] and isinstance(rows[1]["agent_err_threshold"], float)
     assert rows[0]["threshold"] is None and rows[1]["threshold"] is not None  # first refit at step 15
     assert summary.final_score == rows[-1]["score"] and summary.final_gap == rows[-1]["gap"]
     assert set(summary.gpu_hours_by_phase) == {"phase0_teacher", "phase1_world_model", "phase2_support",
@@ -277,6 +282,19 @@ def test_cache_layout_and_keys(runs):
     assert len(list((tmp / "cache" / "ensemble").glob("*.pkl"))) == 1
 
 @pytest.mark.slow
+def test_training_logs_sit_next_to_the_cached_artifacts(runs):
+    _, tmp, _, cfg = runs
+    ours, ens = cache_keys(cfg, "ours", TASK, DATASET, 3), cache_keys(cfg, "ensemble", TASK, DATASET, 3)
+    for group, key, phase, last in (("teacher", ours["teacher"], "teacher", cfg.teacher_steps),
+                                    ("world_model", ours["world_model"], "world_model", cfg.wm_steps),
+                                    ("ensemble", ens["ensemble"], "ensemble", cfg.ens_steps)):
+        log = ArtifactCache(tmp / "cache").log_path(group, key)
+        assert log.parent == (tmp / "cache" / group) and log.name == f"{key}.log.jsonl"
+        rows = [json.loads(l) for l in log.read_text().splitlines()]
+        assert [r["step"] for r in rows] == [last] and rows[0]["phase"] == phase  # tiny: logs at the last step
+
+
+@pytest.mark.slow
 def test_ledger_has_every_phase_of_every_run(runs):
     _, tmp, ledger, cfg = runs
     rows = (tmp / "ledger.csv").read_text().splitlines()[1:]
@@ -297,6 +315,21 @@ def test_phase_clock_attributes_nested_time_to_the_inner_phase_only():
     assert clock.seconds["inner"] >= 0.05
     assert 0.04 <= clock.seconds["outer"] < clock.seconds["outer"] + clock.seconds["inner"]
     assert clock.seconds["outer"] < 0.05 + 0.04  # does not include the inner 0.05 s
+
+
+def test_agent_columns_prefix_every_scalar_metric_and_skip_the_rest():
+    cols = run_mod._agent_columns({"critic_loss": 1.0, "err_threshold": np.float32(0.25), "n": 3,
+                                   "img_td": float("nan"), "warnings": ["w"], "note": "x"})
+    assert cols == {"agent_critic_loss": 1.0, "agent_err_threshold": 0.25, "agent_n": 3.0,
+                    "agent_img_td": cols["agent_img_td"]} and math.isnan(cols["agent_img_td"])
+    row = run_mod._jsonable_row(cols)
+    assert row["agent_img_td"] is None and row["nonfinite"] == ["agent_img_td"]
+
+
+def test_cache_log_path_is_next_to_the_artifact(tmp_path):
+    cache = ArtifactCache(tmp_path)
+    assert cache.log_path("teacher", "k1") == tmp_path / "teacher" / "k1.log.jsonl"
+    assert cache.log_path("teacher", "k1").parent == cache.path("teacher", "k1").parent
 
 
 def test_jsonable_row_nulls_non_finite_numbers_and_lists_them():

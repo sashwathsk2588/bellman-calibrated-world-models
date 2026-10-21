@@ -11,11 +11,13 @@ ensemble keys also carry the world-model hash, since they are built on its laten
 run seed only, so the seed in the key pins the split. `base` trains its world model with
 `replace(cfg, w_rank=0.0)`, which hashes differently from the ranked one and therefore gets its own
 entry; the no-ranking ablation is `run_arm(replace(cfg, w_rank=0.0), "ours", ...)`, which reuses it.
-Latents are re-encoded on every run (never cached). All arms of one seed share the same RNG keys, so
+Each trained artifact (teacher, world model, ensemble) gets a training log `{key}.log.jsonl` next to its
+pickle (see `bcwm.train_log`). Latents are re-encoded on every run (never cached). All arms of one seed share the same RNG keys, so
 they see the same real-batch stream.
 """
 import json
 import logging
+import numbers
 import time
 import zlib
 from contextlib import contextmanager
@@ -38,6 +40,7 @@ from bcwm.pipeline.costlog import CostLedger
 from bcwm.stopping import train_dyn_ensemble
 from bcwm.support.knn import KnnSupport, support_key
 from bcwm.teacher.iql import train_teacher
+from bcwm.train_log import jsonable_row as _jsonable_row
 from bcwm.world_model.ranking import fit_teacher_support, make_rank_fn
 from bcwm.world_model.train import train_world_model
 
@@ -103,26 +106,33 @@ def cache_keys(cfg: Config, arm: str, task: str, dataset: str, seed: int) -> dic
             "ensemble": f"{base}-{wm_id}-{cfg.hash('ensemble')}-{cfg.hash('calibration')}"}
 
 
-def _jsonable_row(row: dict) -> dict:
-    """Strict-JSON copy of `row`: NumPy scalars become Python ones, NaN / +-inf / None become null, and
-    the keys whose value was NaN or +-inf are listed under `nonfinite`."""
-    out, nonfinite = {}, []
-    for k, v in row.items():
-        if isinstance(v, np.generic):
+def _agent_columns(metrics: dict) -> dict:
+    """`agent_<name>: float` for every scalar number in the agent's `ctx.metrics` (losses, err_threshold,
+    matching targets); lists and strings (`warnings`) are skipped. Non-finite values stay NaN / inf here
+    and become null (listed under `nonfinite`) in `_jsonable_row`."""
+    out = {}
+    for k, v in metrics.items():
+        if isinstance(v, (np.ndarray, jax.Array)) and v.ndim == 0:
             v = v.item()
-        if isinstance(v, float) and not np.isfinite(v):
-            nonfinite.append(k)
-            v = None
-        out[k] = v
-    out["nonfinite"] = nonfinite
+        if isinstance(v, (numbers.Real, np.number)) and not isinstance(v, bool):
+            out[f"agent_{k}"] = float(v)
     return out
+
+
+def _fresh_log(cache: ArtifactCache, group: str, key: str) -> Path:
+    """The training-log path next to the artifact, emptied: only a build writes it, and a rebuild
+    (after a crash or a corrupt pickle) starts a new log rather than appending to the old one."""
+    path = cache.log_path(group, key)
+    path.unlink(missing_ok=True)
+    return path
 
 
 def run_arm(cfg: Config, arm: str, task: str, dataset: str, seed: int, data_root, cache_root, out_dir,
             env_factory: Callable = make_env, expected_len=_AUTO,
             ledger: CostLedger | None = None) -> RunSummary:
     """Run Phases 0-3 for `arm` and write one JSON line per agent checkpoint to `out_dir/metrics.jsonl`
-    (truncated at the start of the run). Each phase's wall-clock time is returned as GPU-hours and, with a
+    (truncated at the start of the run); each line also carries every scalar of the agent's
+    `ctx.metrics` as `agent_<name>`. Each phase's wall-clock time is returned as GPU-hours and, with a
     `ledger`, recorded there (even if the run fails part-way). `expected_len` goes to `load_episodes`."""
     if arm not in ARMS:
         raise ValueError(f"unknown arm {arm!r}; known: {sorted(ARMS)}")
@@ -146,11 +156,12 @@ def run_arm(cfg: Config, arm: str, task: str, dataset: str, seed: int, data_root
             rank_fn = None
             if wm_cfg.w_rank > 0:
                 with clock.phase("phase0_teacher"):
-                    teacher = cache.get_or_build("teacher", keys["teacher"],
-                                                 lambda: train_teacher(wm_cfg, train_eps, _key(seed, "teacher")))
+                    teacher = cache.get_or_build("teacher", keys["teacher"], lambda: train_teacher(
+                        wm_cfg, train_eps, _key(seed, "teacher"), log_path=_fresh_log(cache, "teacher", keys["teacher"])))
                     teacher_support = fit_teacher_support(teacher, train_eps, held_eps, wm_cfg)
                 rank_fn = make_rank_fn(teacher, teacher_support, wm_cfg)
-            return train_world_model(wm_cfg, train_eps, _key(seed, "world_model"), rank_fn)
+            return train_world_model(wm_cfg, train_eps, _key(seed, "world_model"), rank_fn,
+                                     log_path=_fresh_log(cache, "world_model", keys["world_model"]))
 
         with clock.phase("phase1_world_model"):
             wm = cache.get_or_build("world_model", keys["world_model"], build_world_model)
@@ -166,8 +177,8 @@ def run_arm(cfg: Config, arm: str, task: str, dataset: str, seed: int, data_root
                                        cfg.pca_dim, cfg.knn_k, cfg.quantile))
             ens = None
             if arm == "ensemble":
-                ens = cache.get_or_build("ensemble", keys["ensemble"],
-                                         lambda: train_dyn_ensemble(cfg, wm, train_eps, _key(seed, "ensemble")))
+                ens = cache.get_or_build("ensemble", keys["ensemble"], lambda: train_dyn_ensemble(
+                    cfg, wm, train_eps, _key(seed, "ensemble"), log_path=_fresh_log(cache, "ensemble", keys["ensemble"])))
 
         def on_checkpoint(step: int, agent, ctx: AgentContext) -> None:
             result = evaluate(cfg, task, wm, agent, seed * 1000 + step // cfg.ckpt_every, cfg.eval_episodes,
@@ -178,7 +189,7 @@ def run_arm(cfg: Config, arm: str, task: str, dataset: str, seed: int, data_root
                    "score": result.score, "gap": result.gap, "mean_len": ctx.mean_len,
                    "zero_len_frac": ctx.zero_len_frac,
                    "threshold": None if ctx.threshold is None else float(ctx.threshold), **diag,
-                   "warnings": list(ctx.metrics.get("warnings", []))}
+                   **_agent_columns(ctx.metrics), "warnings": list(ctx.metrics.get("warnings", []))}
             row = _jsonable_row(row)
             rows.append(row)
             with open(metrics_path, "a") as f:

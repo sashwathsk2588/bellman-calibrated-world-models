@@ -21,6 +21,12 @@ def fitted():
     return sup, train, held
 
 
+def test_fit_stores_all_train_keys_and_positive_threshold(fitted):
+    sup, train, _ = fitted
+    assert sup.train_proj.shape[0] == len(train)
+    assert float(sup.threshold) > 0
+
+
 def test_fresh_heldout_distribution_passes_at_quantile_rate(fitted):
     sup, _, _ = fitted
     rate = float(np.mean(np.asarray(sup.in_support(_gauss(2, 4000)))))
@@ -62,24 +68,30 @@ def test_distance_is_mean_of_k_nearest_in_standardized_space():
 
 
 def test_shift_along_dropped_direction_leaves_support():
-    """Data varies only in its first 3 dims; pca_dim=3 drops the rest. A query moved only
-    along a dropped direction is invisible to the PCA-space kNN but caught by the residual."""
+    """Low-rank data: 3 latent factors mixed into 10 dims plus small noise, fit with
+    pca_dim=3. A query moved orthogonally to the kept subspace has unchanged PCA
+    coordinates, so a kNN-only distance cannot see it; the residual term must."""
     rng = np.random.default_rng(8)
+    mix = rng.standard_normal((3, 10)).astype(np.float32)
 
     def make(n):
-        x = np.zeros((n, 10), np.float32)
-        x[:, :3] = rng.standard_normal((n, 3))
-        x[:, 3:] = 0.05 * rng.standard_normal((n, 7))  # small noise in dropped dims
-        return x
+        return (rng.standard_normal((n, 3)).astype(np.float32) @ mix
+                + 0.05 * rng.standard_normal((n, 10)).astype(np.float32))
 
-    train, held, fresh = make(2000), make(2000), make(500)
+    train, held, fresh = make(2000), make(2000), make(1000)
     sup = KnnSupport.fit(train, held, pca_dim=3, k=5, quantile=0.95)
     assert sup.proj.shape == (10, 3)
     assert abs(float(np.mean(np.asarray(sup.in_support(fresh)))) - 0.95) <= 0.03
-    q = held[np.asarray(sup.in_support(held))][:20]
-    assert np.asarray(sup.in_support(q)).all()
-    shifted = q.copy()
-    shifted[:, 9] += 5.0  # far outside the data's range along a dropped direction
+    q = fresh[np.asarray(sup.in_support(fresh))][:20]
+    assert len(q) == 20
+    # unit direction in standardized space with the kept subspace projected out
+    proj = np.asarray(sup.proj)
+    e = np.eye(10, dtype=np.float32)[9]
+    v = e - proj @ (proj.T @ e)
+    v = (v / np.linalg.norm(v)).astype(np.float32)
+    shifted = q + 20.0 * v * np.asarray(sup.std)
+    proj_q = lambda a: ((a - sup.mean) / sup.std) @ sup.proj
+    np.testing.assert_allclose(proj_q(shifted), proj_q(q), atol=1e-4)  # PCA coords unchanged
     assert not np.asarray(sup.in_support(shifted)).any()
 
 
@@ -119,8 +131,10 @@ def test_constant_feature_gives_no_nan():
     assert np.isfinite(np.asarray(sup.distance(q))).all()
     assert np.isfinite(float(sup.threshold))
     q2 = q.copy()
-    q2[:, 2] = 9.0  # moved along the constant feature: must stay finite
+    assert np.asarray(sup.in_support(q)).mean() > 0.8  # in-distribution queries still pass
+    q2[:, 2] = 100.0  # large shift along the constant (dropped) feature
     assert np.isfinite(np.asarray(sup.distance(q2))).all()
+    assert not np.asarray(sup.in_support(q2)).any()
 
 
 def test_fit_rejects_k_larger_than_train():

@@ -17,3 +17,11 @@ def test_group_hash_isolated():
 def test_published_best():
     assert PUBLISHED[("cheetah_run", "medium")]["best"] == 53.0
     assert len(PUBLISHED) == 6
+
+def test_hash_canonical_over_numeric_types():
+    import numpy as np
+    d = Config.default()
+    assert replace(d, gamma=1).hash("common") == replace(d, gamma=1.0).hash("common")
+    assert replace(d, gamma=np.float32(0.5)).hash("common") == replace(d, gamma=0.5).hash("common")
+    assert replace(d, wm_steps=np.int64(100_000)).hash("world_model") == d.hash("world_model")
+    assert replace(d, wm_steps=100_000.0).hash("world_model") == d.hash("world_model")

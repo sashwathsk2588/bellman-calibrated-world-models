@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import numbers
 from dataclasses import dataclass, fields, replace
 
 # hash group -> field names (flat fields on Config)
@@ -131,13 +132,21 @@ class Config:
         if group not in GROUPS:
             raise KeyError(f"unknown hash group {group!r}; known: {sorted(GROUPS)}")
         names = set(GROUPS["common"]) | set(GROUPS[group])
-        payload = {n: getattr(self, n) for n in names}
+        payload = {n: _canonical(getattr(self, n)) for n in names}
         for dep in DEPENDS_ON.get(group, ()):
             payload[f"_dep_{dep}"] = self.hash(dep)
         blob = json.dumps(payload, sort_keys=True)
         return hashlib.sha1(blob.encode()).hexdigest()[:10]
 
 
+def _canonical(value):
+    """Numerically equal values (1, 1.0, np.int64(1)) hash identically."""
+    if isinstance(value, numbers.Real):
+        return float(value)
+    return value
+
+
 # Guard: every Config field belongs to exactly one group.
 _grouped = [n for names in GROUPS.values() for n in names]
-assert sorted(_grouped) == sorted(f.name for f in fields(Config)), "GROUPS out of sync with Config"
+if sorted(_grouped) != sorted(f.name for f in fields(Config)):
+    raise RuntimeError("GROUPS out of sync with Config fields")

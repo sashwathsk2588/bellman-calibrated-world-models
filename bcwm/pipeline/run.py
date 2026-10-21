@@ -9,13 +9,13 @@
 Cache keys are `{task}-{dataset}-s{seed}-{cfg.hash(group)}-v{tag}` (see `cache_keys`); the support and
 ensemble keys also carry the world-model id, since they are built on its latents. The `v{tag}` part is a
 digest of the `ARTIFACT_VERSION` entries the artifact depends on: bump a group's version when its code
-changes what it builds, and that group and everything built on it are rebuilt. The train / held-out split depends on the
-run seed only, so the seed in the key pins the split. `base` trains its world model with
+changes what it builds, and that group and everything built on it are rebuilt. The train / held-out split
+depends on the run seed only, so the seed in the key pins the split. `base` trains its world model with
 `replace(cfg, w_rank=0.0)`, which hashes differently from the ranked one and therefore gets its own
 entry; the no-ranking ablation is `run_arm(replace(cfg, w_rank=0.0), "ours", ...)`, which reuses it.
 Each trained artifact (teacher, world model, ensemble) gets a training log `{key}.log.jsonl` next to its
-pickle (see `bcwm.train_log`). Latents are re-encoded on every run (never cached). All arms of one seed share the same RNG keys, so
-they see the same real-batch stream.
+pickle (see `bcwm.train_log`). Latents are re-encoded on every run (never cached). All arms of one seed
+share the same RNG keys, so they see the same real-batch stream.
 """
 import hashlib
 import json

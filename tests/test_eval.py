@@ -235,10 +235,11 @@ def test_unavailable_metrics_are_nan_but_keys_are_kept(cfg, wm, agent, world, sm
 
 
 def test_oracle_pixel_error_matches_a_direct_open_loop_computation(cfg, wm, agent, world, small_sets, monkeypatch):
-    """With a single length-2 episode and one window, the oracle pixel error is exactly
-    open_loop_errors(kind='pixel') on that window (same key derivation)."""
+    """With a single episode of exactly burn_in + 2 entries and one window, the oracle pixel error is
+    exactly open_loop_errors(kind='pixel', burn_in=cfg.burn_in) on that window (same key derivation)."""
     from bcwm.calib.errors import open_loop_errors
-    ep = {k: v[:2] for k, v in world.result.episodes[0].items()}
+    L = cfg.burn_in + 2
+    ep = {k: v[:L] for k, v in world.result.episodes[0].items()}
     result = EvalResult(0.0, 0.0, [ep])
     monkeypatch.setattr(diagnostic, "N_SEGMENTS", 1)
     out = checkpoint_metrics(cfg, wm, agent, _ctx(), None, result, world.held, KEY(7))
@@ -246,8 +247,15 @@ def test_oracle_pixel_error_matches_a_direct_open_loop_computation(cfg, wm, agen
     k_oracle = jax.random.split(KEY(7), 5)[1]
     k_pix = jax.random.split(k_oracle, 3)[0]
     _, err = open_loop_errors(wm, lambda f: jnp.zeros(f.shape[:-1]), seg, 1, "pixel",
-                              jax.random.fold_in(k_pix, 0))
+                              jax.random.fold_in(k_pix, 0), cfg.burn_in)
     assert out["oracle_pixel_err"] == pytest.approx(float(err.mean()), rel=1e-5)
+
+
+def test_one_step_windows_include_the_burn_in_prefix(cfg, wm, agent, world, small_sets):
+    """An episode shorter than burn_in + 2 entries cannot supply a window."""
+    short = {k: v[:cfg.burn_in + 1] for k, v in world.result.episodes[0].items()}
+    with pytest.raises(ValueError):
+        checkpoint_metrics(cfg, wm, agent, _ctx(), None, EvalResult(0.0, 0.0, [short]), world.held, KEY(7))
 
 
 def test_checkpoint_metrics_rejects_empty_inputs(cfg, wm, agent, world):

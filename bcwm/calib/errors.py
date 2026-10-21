@@ -1,12 +1,16 @@
 """k-step open-loop error targets (Bellman or pixel) for the error estimator.
 
-Segments are `SeqBatch` windows of length K + 1 (Dreamer convention: `action[k]` leads to
-`image[k]`, `reward[k]` is received on arriving at `image[k]`). The start latent is the posterior
-at index 0; the model then imagines forward on the logged actions `action[1..K]`:
+Segments are `SeqBatch` windows of length `burn_in + K + 1` (Dreamer convention: `action[t]` leads
+to `image[t]`, `reward[t]` is received on arriving at `image[t]`). The whole window is filtered, but the
+first `burn_in` frames only warm the posterior up (a single frame carries no velocity, so a posterior
+filtered from one frame mostly measures state-estimation error). With b = burn_in the start latent is
+the posterior at index b; the model then imagines forward on the logged actions `action[b+1 .. b+K]`:
 
-    z^_0 = post[:, 0],   z^_k = img_step(z^_{k-1}, action[:, k]),   k = 1..K.
+    z^_0 = post[:, b],   z^_k = img_step(z^_{k-1}, action[:, b + k]),   k = 1..K.
 
-The real side uses the posteriors `post[:, k]` and `reward[:, k]`.
+The real side uses the posteriors `post[:, b + k]`, `reward[:, b + k]` and `image[:, b + k]`. The
+burn-in prefix therefore influences only the start state (and the filtered real posteriors), never the
+indexing of actions, rewards or images.
 """
 from typing import Callable, Literal, NamedTuple
 
@@ -46,11 +50,12 @@ def _apply_value(value_fn: Callable, f):
 
 
 def open_loop_errors(wm, value_fn: Callable, segs: SeqBatch, K: int,
-                     kind: Literal["bellman", "pixel"], key):
+                     kind: Literal["bellman", "pixel"], key, burn_in: int = 0):
     """Open-loop errors of the imagined rollout against the real segment, for k = 1..K.
 
     `wm` is the WMParams pytree (first argument, jit-friendly), `value_fn(f) -> f32[N]` is a traced
-    callable (typically closed over). The discount is `wm.cfg.gamma`.
+    callable (typically closed over). The discount is `wm.cfg.gamma`. `burn_in` (default 0: the start
+    state is the first frame's posterior) is the number of warm-up frames before the start state.
 
     kind="bellman": |imagined k-step target - real k-step target|; both use `kstep_targets`
         with value_fn at the step-k latent (imagined z^_k vs posterior z_k) and rewards
@@ -63,31 +68,34 @@ def open_loop_errors(wm, value_fn: Callable, segs: SeqBatch, K: int,
     """
     if kind not in ("bellman", "pixel"):
         raise ValueError(f"kind must be 'bellman' or 'pixel', got {kind!r}")
-    if segs.action.shape[1] != K + 1:
-        raise ValueError(f"segments must have length K + 1 = {K + 1}, got {segs.action.shape[1]}")
+    if burn_in < 0:
+        raise ValueError(f"burn_in must be >= 0, got {burn_in}")
+    b = burn_in
+    if segs.action.shape[1] != b + K + 1:
+        raise ValueError(f"segments must have length burn_in + K + 1 = {b + K + 1}, got {segs.action.shape[1]}")
     k_obs, k_img = jax.random.split(key)
     post, _ = observe(wm, segs, k_obs)
     action = jnp.asarray(segs.action, jnp.float32)
-    z0 = jax.tree_util.tree_map(lambda x: x[:, 0], post)
+    z0 = jax.tree_util.tree_map(lambda x: x[:, b], post)
 
     def step(z, xs):
         a, k = xs
         z = img_step(wm, z, a, k)
         return z, z
 
-    _, zs = jax.lax.scan(step, z0, (jnp.swapaxes(action[:, 1:], 0, 1), jax.random.split(k_img, K)))
+    _, zs = jax.lax.scan(step, z0, (jnp.swapaxes(action[:, b + 1:], 0, 1), jax.random.split(k_img, K)))
     zs = jax.tree_util.tree_map(lambda x: jnp.swapaxes(x, 0, 1), zs)       # z^_1..z^_K, [B, K, ...]
     f_img = feat(zs)                                                         # [B, K, D]
     f_prev = jnp.concatenate([feat(z0)[:, None], f_img[:, :-1]], axis=1)     # feat(z^_0..z^_{K-1})
-    inputs = ErrInputs(f_prev, action[:, 1:])
+    inputs = ErrInputs(f_prev, action[:, b + 1:])
 
     if kind == "pixel":
-        target = jnp.asarray(segs.image[:, 1:]).astype(jnp.float32) / 255.0 - 0.5
+        target = jnp.asarray(segs.image[:, b + 1:]).astype(jnp.float32) / 255.0 - 0.5
         err = jnp.mean((decode(wm, f_img) - target) ** 2, axis=(-3, -2, -1))
         return jax.lax.stop_gradient((inputs, err))
 
     gamma = wm.cfg.gamma
-    f_real = feat(jax.tree_util.tree_map(lambda x: x[:, 1:], post))          # posterior z_1..z_K
-    real = kstep_targets(jnp.asarray(segs.reward[:, 1:], jnp.float32), _apply_value(value_fn, f_real), gamma)
+    f_real = feat(jax.tree_util.tree_map(lambda x: x[:, b + 1:], post))          # posterior z_1..z_K
+    real = kstep_targets(jnp.asarray(segs.reward[:, b + 1:], jnp.float32), _apply_value(value_fn, f_real), gamma)
     imag = kstep_targets(reward_head(wm, f_img), _apply_value(value_fn, f_img), gamma)
     return jax.lax.stop_gradient((inputs, jnp.abs(imag - real)))

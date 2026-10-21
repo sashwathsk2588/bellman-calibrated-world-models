@@ -127,45 +127,87 @@ def _stub_model(monkeypatch, bias=0.0):
         monkeypatch.setattr(errors_mod, name, fn)
 
 
-def _stub_segs(B=5, K=4, seed=0):
-    rng = np.random.default_rng(seed)
-    action = rng.integers(0, 2, (B, K + 1, ACTION_DIM)).astype(np.float32)
+def _stub_segs(B=5, K=4, seed=0, burn_in=0, action=None):
+    """Windows of length burn_in + K + 1 consistent with the stub world (latent = cumsum of actions)."""
+    L = burn_in + K + 1
+    if action is None:
+        action = np.random.default_rng(seed).integers(0, 2, (B, L, ACTION_DIM)).astype(np.float32)
+    B = action.shape[0]
     deter = np.cumsum(np.concatenate([np.zeros_like(action[:, :1]), action[:, 1:]], 1), 1)
     z = deter.sum(-1)
-    first = np.zeros((B, K + 1), bool); first[:, 0] = True
-    return SeqBatch(image=np.broadcast_to((z % 256).astype(np.uint8)[..., None, None, None], (B, K + 1, 4, 4, 3)).copy(),
-                    action=action, reward=z.astype(np.float32), discount=np.ones((B, K + 1), np.float32),
-                    is_first=first, is_last=np.zeros((B, K + 1), bool))
+    first = np.zeros((B, L), bool); first[:, 0] = True
+    return SeqBatch(image=np.broadcast_to((z % 256).astype(np.uint8)[..., None, None, None], (B, L, 4, 4, 3)).copy(),
+                    action=action, reward=z.astype(np.float32), discount=np.ones((B, L), np.float32),
+                    is_first=first, is_last=np.zeros((B, L), bool))
 
 
+@pytest.mark.parametrize("burn_in", [0, 3])
 @pytest.mark.parametrize("kind", ["bellman", "pixel"])
-def test_errors_zero_for_perfect_model(monkeypatch, kind):
+def test_errors_zero_for_perfect_model(monkeypatch, kind, burn_in):
     _stub_model(monkeypatch)
-    segs = _stub_segs()
+    segs = _stub_segs(burn_in=burn_in)
     value_fn = lambda f: 0.3 * f[..., 0] - 0.1 * f[..., 1]
-    _, err = open_loop_errors(STUB_WM, value_fn, segs, 4, kind, jax.random.PRNGKey(0))
+    _, err = open_loop_errors(STUB_WM, value_fn, segs, 4, kind, jax.random.PRNGKey(0), burn_in)
     assert err.shape == (5, 4)
     assert float(jnp.abs(err).max()) < 1e-5
 
 
-def test_errors_positive_and_grow_with_biased_model(monkeypatch):
+@pytest.mark.parametrize("burn_in", [0, 3])
+def test_errors_positive_and_grow_with_biased_model(monkeypatch, burn_in):
     _stub_model(monkeypatch, bias=0.5)
-    segs = _stub_segs()
+    segs = _stub_segs(burn_in=burn_in)
     key = jax.random.PRNGKey(0)
-    _, bell = open_loop_errors(STUB_WM, lambda f: 0.0 * f[..., 0], segs, 4, "bellman", key)
-    _, pix = open_loop_errors(STUB_WM, lambda f: 0.0 * f[..., 0], segs, 4, "pixel", key)
+    _, bell = open_loop_errors(STUB_WM, lambda f: 0.0 * f[..., 0], segs, 4, "bellman", key, burn_in)
+    _, pix = open_loop_errors(STUB_WM, lambda f: 0.0 * f[..., 0], segs, 4, "pixel", key, burn_in)
     assert (np.asarray(bell) > 0.1).all()
     assert (np.diff(np.asarray(pix).mean(0)) > 0).all()
 
 
-def test_err_inputs_pair_each_step_with_its_incoming_latent_and_action(monkeypatch):
+@pytest.mark.parametrize("burn_in", [0, 3])
+def test_err_inputs_pair_each_step_with_its_incoming_latent_and_action(monkeypatch, burn_in):
     _stub_model(monkeypatch)
-    segs = _stub_segs()
-    inp, _ = open_loop_errors(STUB_WM, lambda f: f[..., 0], segs, 4, "bellman", jax.random.PRNGKey(0))
+    segs = _stub_segs(burn_in=burn_in)
+    b = burn_in
+    inp, _ = open_loop_errors(STUB_WM, lambda f: f[..., 0], segs, 4, "bellman", jax.random.PRNGKey(0), b)
     a = np.asarray(segs.action)
-    np.testing.assert_allclose(inp.action, a[:, 1:5])                      # action[k] enters step k
+    np.testing.assert_allclose(inp.action, a[:, b + 1:b + 5])              # action[b+k] enters step k
     deter = np.cumsum(np.concatenate([np.zeros_like(a[:, :1]), a[:, 1:]], 1), 1)
-    np.testing.assert_allclose(inp.feat_prev[..., :ACTION_DIM], deter[:, :4])  # feat(z_{k-1})
+    np.testing.assert_allclose(inp.feat_prev[..., :ACTION_DIM], deter[:, b:b + 4])  # feat(z_{b+k-1})
+
+
+def test_burn_in_prefix_changes_only_the_start_state_not_the_indexing(monkeypatch):
+    """Two windows share their last K + 1 actions and differ in the burn-in prefix: the action inputs
+    and the errors (zero for a perfect model) are identical, and the start latents differ by exactly
+    the cumulative effect of the changed prefix."""
+    _stub_model(monkeypatch)
+    b, K = 3, 4
+    base = _stub_segs(B=6, K=K, burn_in=b, seed=1)
+    prefix = np.asarray(base.action).copy()
+    prefix[:, 1:b + 1] = 1.0 - prefix[:, 1:b + 1]                        # flip the burn-in actions only
+    other = _stub_segs(action=prefix, K=K, burn_in=b)
+    value_fn = lambda f: 0.3 * f[..., 0] - 0.1 * f[..., 1]
+    key = jax.random.PRNGKey(0)
+    inp_a, err_a = open_loop_errors(STUB_WM, value_fn, base, K, "bellman", key, b)
+    inp_b, err_b = open_loop_errors(STUB_WM, value_fn, other, K, "bellman", key, b)
+    np.testing.assert_array_equal(inp_a.action, inp_b.action)
+    np.testing.assert_array_equal(inp_a.action, np.asarray(base.action)[:, b + 1:])
+    assert float(jnp.abs(err_a).max()) < 1e-5 and float(jnp.abs(err_b).max()) < 1e-5
+    shift = (prefix[:, 1:b + 1] - np.asarray(base.action)[:, 1:b + 1]).sum(1)          # [B, A]
+    np.testing.assert_allclose(np.asarray(inp_b.feat_prev - inp_a.feat_prev)[..., :ACTION_DIM],
+                               np.broadcast_to(shift[:, None], (6, K, ACTION_DIM)), atol=1e-5)
+    assert np.abs(shift).sum() > 0                                       # the prefixes really differ
+
+
+def test_open_loop_errors_validates_segment_length_against_burn_in(monkeypatch):
+    _stub_model(monkeypatch)
+    segs = _stub_segs(burn_in=3)                                         # length 8 = 3 + 4 + 1
+    key = jax.random.PRNGKey(0)
+    with pytest.raises(ValueError, match="burn_in"):
+        open_loop_errors(STUB_WM, lambda f: f[..., 0], segs, 4, "bellman", key)             # burn_in = 0 expects 5
+    with pytest.raises(ValueError, match="burn_in"):
+        open_loop_errors(STUB_WM, lambda f: f[..., 0], segs, 4, "bellman", key, 2)
+    with pytest.raises(ValueError, match="burn_in"):
+        open_loop_errors(STUB_WM, lambda f: f[..., 0], segs, 4, "bellman", key, -1)
 
 
 # ---- real RSSM (tiny) on the synthetic dataset
@@ -174,21 +216,22 @@ def tiny_wm():
     return wm_init(Config.tiny(), jax.random.PRNGKey(0), ACTION_DIM)
 
 
-def test_error_shapes_and_segments_within_episodes(synthetic_dataset, tiny_wm):
+@pytest.mark.parametrize("burn_in", [0, 2])
+def test_error_shapes_and_segments_within_episodes(synthetic_dataset, tiny_wm, burn_in):
     cfg = tiny_wm.cfg
     eps = load_episodes(synthetic_dataset, 2, expected_len=None)
     K = 3
-    segs = sample_sequences(eps, 6, K + 1, np.random.default_rng(0))
+    segs = sample_sequences(eps, 6, burn_in + K + 1, np.random.default_rng(0))
     # a window never crosses an episode boundary: no interior is_first / is_last
     assert not segs.is_first[:, 1:].any() and not segs.is_last[:, :-1].any()
     D = cfg.deter + cfg.stoch * cfg.classes
     value_fn = lambda f: f[..., 0]
     for kind in ("bellman", "pixel"):
-        inp, err = open_loop_errors(tiny_wm, value_fn, segs, K, kind, jax.random.PRNGKey(1))
+        inp, err = open_loop_errors(tiny_wm, value_fn, segs, K, kind, jax.random.PRNGKey(1), burn_in)
         assert inp.feat_prev.shape == (6, K, D) and inp.action.shape == (6, K, ACTION_DIM)
         assert err.shape == (6, K)
         assert np.isfinite(np.asarray(err)).all() and (np.asarray(err) >= 0).all()
-        np.testing.assert_allclose(inp.action, segs.action[:, 1:])
+        np.testing.assert_allclose(inp.action, segs.action[:, burn_in + 1:])
 
 
 @pytest.mark.parametrize("kind", ["bellman", "pixel"])

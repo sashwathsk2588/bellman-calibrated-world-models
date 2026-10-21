@@ -21,7 +21,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
                     "wm_steps", "wm_lr", "kl_balance", "kl_free", "w_image", "w_reward",
                     "w_rank", "n_candidates", "perturb_sigma", "rank_margin", "rank_temp"),
     "support": ("pca_dim", "knn_k", "quantile"),
-    "calibration": ("H_max", "alpha", "err_threshold_rel", "refit_every", "warmup_steps",
+    "calibration": ("H_max", "burn_in", "alpha", "err_threshold_rel", "refit_every", "warmup_steps",
                     "head_hidden", "head_steps"),
     "ensemble": ("n_heads", "ens_steps"),
     "agent": ("agent_steps", "batch_real", "batch_img", "agent_lr", "agent_tau",
@@ -76,6 +76,7 @@ class Config:
     quantile: float = 0.95
     # calibration
     H_max: int = 5
+    burn_in: int = 10  # warm-up frames filtered before an open-loop window's start state
     alpha: float = 0.1
     err_threshold_rel: float = 0.1
     refit_every: int = 50_000
@@ -116,7 +117,7 @@ class Config:
             teacher_steps=20, teacher_batch=8,
             deter=32, stoch=4, classes=4, hidden=32,
             wm_batch=4, seq_len=10, wm_steps=20,
-            pca_dim=8, knn_k=3,
+            pca_dim=8, knn_k=3, burn_in=4,
             refit_every=10, warmup_steps=5, head_hidden=16, head_steps=20,
             ens_steps=20,
             agent_steps=20, batch_real=8, batch_img=8,

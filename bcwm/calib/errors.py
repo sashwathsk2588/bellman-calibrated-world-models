@@ -1,0 +1,92 @@
+"""k-step open-loop error targets (Bellman or pixel) for the error estimator.
+
+Segments are `SeqBatch` windows of length K + 1 (Dreamer convention: `action[k]` leads to
+`image[k]`, `reward[k]` is received on arriving at `image[k]`). The start latent is the posterior
+at index 0; the model then imagines forward on the logged actions `action[1..K]`:
+
+    z^_0 = post[:, 0],   z^_k = img_step(z^_{k-1}, action[:, k]),   k = 1..K.
+
+The real side uses the posteriors `post[:, k]` and `reward[:, k]`.
+"""
+from typing import Callable, Literal, NamedTuple
+
+import jax
+import jax.numpy as jnp
+
+from bcwm.types import SeqBatch
+from bcwm.world_model.rssm import decode, feat, img_step, observe, reward_head
+
+
+class ErrInputs(NamedTuple):
+    """Inputs of the error head for step k (column k - 1): the (latent, action) pair entering step k."""
+    feat_prev: jnp.ndarray  # f32 [B, K, D]   feat(z^_{k-1}), the imagined latent
+    action: jnp.ndarray     # f32 [B, K, A]   action[:, k], applied at z^_{k-1}
+
+
+def kstep_targets(rewards, v, gamma):
+    """k-step bootstrapped targets for k = 1..K.
+
+    rewards: f32 [B, K], column j holds r_{j+1};  v: f32 [B, K], column j holds V(z_{j+1}).
+    out[:, k-1] = sum_{i<k} gamma^i r_{1+i} + gamma^k V(z_k).
+
+    Termination is deliberately ignored (no discount-mask): DMC has no terminal states and
+    segments never cross episode ends, so every k-step window is fully inside one episode.
+    """
+    rewards = jnp.asarray(rewards, jnp.float32)
+    v = jnp.asarray(v, jnp.float32)
+    powers = gamma ** jnp.arange(rewards.shape[-1], dtype=jnp.float32)
+    ret = jnp.cumsum(rewards * powers, axis=-1)
+    return ret + powers * gamma * v
+
+
+def _apply_value(value_fn: Callable, f):
+    """value_fn maps f32 [N, D] -> [N]; apply it to any leading shape."""
+    lead = f.shape[:-1]
+    return value_fn(f.reshape(-1, f.shape[-1])).reshape(lead)
+
+
+def open_loop_errors(wm, value_fn: Callable, segs: SeqBatch, K: int,
+                     kind: Literal["bellman", "pixel"], key):
+    """Open-loop errors of the imagined rollout against the real segment, for k = 1..K.
+
+    `wm` is the WMParams pytree (first argument, jit-friendly), `value_fn(f) -> f32[N]` is a traced
+    callable (typically closed over). The discount is `wm.cfg.gamma`.
+
+    kind="bellman": |imagined k-step target - real k-step target|; both use `kstep_targets`
+        with value_fn at the step-k latent (imagined z^_k vs posterior z_k) and rewards
+        reward_head(feat(z^_i)) vs the logged reward[:, i].
+    kind="pixel":   per-pixel MSE (mean over H, W, C) between decode(feat(z^_k)) and
+        image[:, k] / 255 - 0.5.
+
+    Returns (ErrInputs, err f32 [B, K]).
+    """
+    if kind not in ("bellman", "pixel"):
+        raise ValueError(f"kind must be 'bellman' or 'pixel', got {kind!r}")
+    if segs.action.shape[1] != K + 1:
+        raise ValueError(f"segments must have length K + 1 = {K + 1}, got {segs.action.shape[1]}")
+    k_obs, k_img = jax.random.split(key)
+    post, _ = observe(wm, segs, k_obs)
+    action = jnp.asarray(segs.action, jnp.float32)
+    z0 = jax.tree_util.tree_map(lambda x: x[:, 0], post)
+
+    def step(z, xs):
+        a, k = xs
+        z = img_step(wm, z, a, k)
+        return z, z
+
+    _, zs = jax.lax.scan(step, z0, (jnp.swapaxes(action[:, 1:], 0, 1), jax.random.split(k_img, K)))
+    zs = jax.tree_util.tree_map(lambda x: jnp.swapaxes(x, 0, 1), zs)       # z^_1..z^_K, [B, K, ...]
+    f_img = feat(zs)                                                         # [B, K, D]
+    f_prev = jnp.concatenate([feat(z0)[:, None], f_img[:, :-1]], axis=1)     # feat(z^_0..z^_{K-1})
+    inputs = ErrInputs(f_prev, action[:, 1:])
+
+    if kind == "pixel":
+        target = jnp.asarray(segs.image[:, 1:]).astype(jnp.float32) / 255.0 - 0.5
+        err = jnp.mean((decode(wm, f_img) - target) ** 2, axis=(-3, -2, -1))
+        return inputs, err
+
+    gamma = wm.cfg.gamma
+    f_real = feat(jax.tree_util.tree_map(lambda x: x[:, 1:], post))          # posterior z_1..z_K
+    real = kstep_targets(jnp.asarray(segs.reward[:, 1:], jnp.float32), _apply_value(value_fn, f_real), gamma)
+    imag = kstep_targets(reward_head(wm, f_img), _apply_value(value_fn, f_img), gamma)
+    return inputs, jnp.abs(imag - real)

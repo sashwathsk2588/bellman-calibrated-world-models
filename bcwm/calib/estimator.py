@@ -105,10 +105,12 @@ class ConformalCalibrator:
         If ceil((M + 1)(1 - alpha)) > M the quantile is +inf (too little data to certify the
         level), so the bound is vacuous rather than falsely tight.
         """
+        if not 0.0 < alpha < 1.0:
+            raise ValueError(f"alpha must be in (0, 1), got {alpha}")
         pred = np.maximum(np.asarray(pred, np.float64), PRED_FLOOR)
         scores = np.sort(np.asarray(err, np.float64) / pred, axis=0)
         M = scores.shape[0]
-        rank = int(np.ceil((M + 1) * (1.0 - alpha)))
+        rank = int(np.ceil(round((M + 1) * (1.0 - alpha), 9)))  # round: avoid float off-by-one
         q = np.full(scores.shape[1], np.inf) if rank > M else scores[rank - 1]
         return cls(jnp.asarray(q, jnp.float32))
 

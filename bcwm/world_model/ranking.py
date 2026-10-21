@@ -52,10 +52,12 @@ def pairwise_rank_loss(q_wm, q_t, mask, margin, temp):
 def fit_teacher_support(teacher: TeacherParams, train_eps: list[dict], heldout_eps: list[dict],
                         cfg: Config, chunk: int = FEAT_CHUNK) -> KnnSupport:
     """kNN support over keys `support_key(teacher_feat(image), action)` of every real transition in
-    `train_eps` (the index) and `heldout_eps` (the threshold). Runs eagerly; teacher features are
-    extracted `chunk` transitions at a time, since datasets have 100k-200k frames."""
+    `train_eps` (the index) and `heldout_eps` (the threshold), with the action columns weighted by
+    `cfg.support_action_weight`. Runs eagerly; teacher features are extracted `chunk` transitions at a
+    time, since datasets have 100k-200k frames."""
     return KnnSupport.fit(_teacher_keys(teacher, train_eps, chunk), _teacher_keys(teacher, heldout_eps, chunk),
-                          cfg.pca_dim, cfg.knn_k, cfg.quantile)
+                          cfg.pca_dim, cfg.knn_k, cfg.quantile, action_dim=train_eps[0]["action"].shape[-1],
+                          action_weight=cfg.support_action_weight)
 
 
 def _teacher_keys(teacher: TeacherParams, eps: list[dict], chunk: int) -> np.ndarray:

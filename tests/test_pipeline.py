@@ -203,6 +203,7 @@ def test_bumping_an_artifact_version_rebuilds_that_group_and_its_dependents(grou
 
 def test_artifact_versions_cover_every_cached_group():
     assert set(run_mod.ARTIFACT_VERSION) == {"teacher", "world_model", "support", "ensemble"}
+    assert run_mod.ARTIFACT_VERSION["support"] >= 2  # C2 changed what a support key means
 
 
 def test_cache_round_trips_teacher_and_ensemble_params_under_jit(tmp_path):
@@ -330,6 +331,10 @@ def test_cache_layout_and_keys(runs):
     assert (tmp / "cache" / "world_model" / f"{base_keys['world_model']}.pkl").is_file()
     assert cache_keys(replace(cfg, w_rank=0.0), "ours", TASK, DATASET, 3)["world_model"] == base_keys["world_model"]
     assert len(list((tmp / "cache" / "world_model").glob("*.pkl"))) == 2  # ours + base
+    with open(tmp / "cache" / "support" / f"{keys['support']}.pkl", "rb") as f:
+        sup = pickle.load(f)
+    d_state = cfg.deter + cfg.stoch * cfg.classes
+    np.testing.assert_allclose(sup.scale[-2:], np.sqrt(d_state / 2), rtol=1e-6)  # C2: balanced weighting
     assert len(list((tmp / "cache" / "ensemble").glob("*.pkl"))) == 1
 
 @pytest.mark.slow
@@ -375,6 +380,18 @@ def test_agent_columns_prefix_every_scalar_metric_and_skip_the_rest():
                     "agent_img_td": cols["agent_img_td"]} and math.isnan(cols["agent_img_td"])
     row = run_mod._jsonable_row(cols)
     assert row["agent_img_td"] is None and row["nonfinite"] == ["agent_img_td"]
+
+
+def test_phase2_support_weights_the_latent_action_columns():
+    from types import SimpleNamespace
+    rng = np.random.default_rng(0)
+    lat = lambda n: SimpleNamespace(feat=rng.normal(size=(n, 12)).astype(np.float32),
+                                    action=rng.uniform(-1, 1, (n, 3)).astype(np.float32))
+    cfg = Config.tiny()
+    sup = run_mod.fit_latent_support(cfg, lat(60), lat(30))
+    np.testing.assert_allclose(np.asarray(sup.scale), [1.0] * 12 + [2.0] * 3, rtol=1e-6)  # sqrt(12 / 3)
+    sup = run_mod.fit_latent_support(replace(cfg, support_action_weight=0.5), lat(60), lat(30))
+    np.testing.assert_allclose(np.asarray(sup.scale), [1.0] * 12 + [0.5] * 3)
 
 
 def test_cache_log_path_is_next_to_the_artifact(tmp_path):

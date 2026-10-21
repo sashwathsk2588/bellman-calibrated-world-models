@@ -20,7 +20,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
     "world_model": ("deter", "stoch", "classes", "hidden", "wm_batch", "seq_len",
                     "wm_steps", "wm_lr", "kl_balance", "kl_free", "w_image", "w_reward",
                     "w_rank", "n_candidates", "perturb_sigma", "rank_margin", "rank_temp"),
-    "support": ("pca_dim", "knn_k", "quantile"),
+    "support": ("pca_dim", "knn_k", "quantile", "support_action_weight"),
     "calibration": ("H_max", "burn_in", "alpha", "err_threshold_rel", "refit_every", "warmup_steps",
                     "head_hidden", "head_steps"),
     "ensemble": ("n_heads", "ens_steps"),
@@ -74,6 +74,9 @@ class Config:
     pca_dim: int = 64
     knn_k: int = 10
     quantile: float = 0.95
+    # weight of the standardized action columns in support keys: "balanced" = sqrt(D_state / D_action),
+    # or a positive float (see bcwm.support.knn)
+    support_action_weight: float | str = "balanced"
     # calibration
     H_max: int = 5
     burn_in: int = 10  # warm-up frames filtered before an open-loop window's start state

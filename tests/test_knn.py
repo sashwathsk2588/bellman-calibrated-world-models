@@ -148,3 +148,101 @@ def test_support_key_concatenates_features_and_action():
     assert key.shape == (4, 9)
     np.testing.assert_array_equal(np.asarray(key[:, :7]), 1.0)
     np.testing.assert_array_equal(np.asarray(key[:, 7:]), 0.0)
+
+
+# --------------------------------------------------------------------------- action weighting (final review C2)
+def test_action_weight_defaults_to_balanced_and_is_in_the_support_hash():
+    from dataclasses import replace
+    d = Config.default()
+    assert d.support_action_weight == "balanced" and Config.tiny().support_action_weight == "balanced"
+    assert d.hash("support") != replace(d, support_action_weight=1.0).hash("support")
+    assert d.hash("agent") != replace(d, support_action_weight=1.0).hash("agent")
+    assert d.hash("world_model") == replace(d, support_action_weight=1.0).hash("world_model")
+
+
+def test_resolve_action_weight():
+    from bcwm.support.knn import resolve_action_weight
+    assert resolve_action_weight("balanced", 1536, 6) == pytest.approx(16.0)
+    assert resolve_action_weight(2.5, 10, 2) == 2.5
+    for bad in ("balance", -1.0, 0.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="support_action_weight"):
+            resolve_action_weight(bad, 10, 2)
+
+
+def test_weight_scales_the_standardized_action_columns_in_fit_and_query():
+    """Full-rank PCA: distance == plain kNN in standardized space with the action columns times w."""
+    rng = np.random.default_rng(5)
+    train = (rng.standard_normal((200, 6)) * np.array([1, 2, 3, .5, 4, 1])).astype(np.float32) + 3.0
+    held, q = train[:50] + 0.1, rng.standard_normal((20, 6)).astype(np.float32)
+    sup = KnnSupport.fit(train, held, pca_dim=6, k=4, quantile=0.9, action_dim=2, action_weight="balanced")
+    w = np.sqrt(4 / 2)
+    np.testing.assert_allclose(np.asarray(sup.scale), [1, 1, 1, 1, w, w], rtol=1e-6)
+    mu, sd = train.mean(0), train.std(0)
+    scale = np.array([1, 1, 1, 1, w, w])
+    zt, zq = (train - mu) / sd * scale, (q - mu) / sd * scale
+    d = np.linalg.norm(zq[:, None] - zt[None], axis=-1)
+    np.testing.assert_allclose(sup.distance(q), np.sort(d, axis=1)[:, :4].mean(1), rtol=1e-4, atol=1e-5)
+    zh = (held - mu) / sd * scale
+    dh = np.sort(np.linalg.norm(zh[:, None] - zt[None], axis=-1), axis=1)[:, :4].mean(1)
+    np.testing.assert_allclose(float(sup.threshold), np.quantile(dh, 0.9), rtol=1e-4)  # threshold weighted too
+
+
+def test_no_action_columns_means_no_scaling(fitted):
+    sup, _, _ = fitted
+    np.testing.assert_array_equal(np.asarray(sup.scale), 1.0)
+    with pytest.raises(ValueError, match="action_dim"):
+        KnnSupport.fit(_gauss(0, 50), _gauss(1, 50), 4, 3, 0.95, action_dim=D)
+
+
+# RSSM-shaped synthetic latents, as in the reviewer's probe: feat = [deter 512 | 32 one-hot blocks of 32]
+# (D_state = 1536), A = 6 actions. States and logged actions are driven by one 8-dim factor, so a logged
+# action is a (noisy) function of the state and a uniform-random action is off the data manifold.
+_DETER, _STOCH, _CLASSES, _A, _Z = 512, 32, 32, 6, 8
+
+
+def _rssm_like(rng, n, mats):
+    m_deter, m_stoch, m_act = mats
+    s = rng.standard_normal((n, _Z))
+    deter = np.tanh(s @ m_deter + 0.1 * rng.standard_normal((n, _DETER)))
+    logits = (s @ m_stoch).reshape(n, _STOCH, _CLASSES)
+    onehot = np.eye(_CLASSES)[(logits + rng.gumbel(size=logits.shape)).argmax(-1)].reshape(n, -1)
+    action = np.tanh(s @ m_act + 0.1 * rng.standard_normal((n, _A)))
+    return np.concatenate([deter, onehot], -1).astype(np.float32), action.astype(np.float32)
+
+
+@pytest.fixture(scope="module")
+def rssm_probe():
+    rng = np.random.default_rng(0)
+    mats = (rng.standard_normal((_Z, _DETER)), rng.standard_normal((_Z, _STOCH * _CLASSES)),
+            0.7 * rng.standard_normal((_Z, _A)))
+    sets = [_rssm_like(rng, n, mats) for n in (4000, 1000, 1000)]  # train, held-out, fresh queries
+    cfg = Config.default()  # the real pca_dim / knn_k / quantile
+
+    def rates(weight):
+        (ft, at), (fh, ah), (fq, aq) = sets
+        sup = KnnSupport.fit(support_key(ft, at), support_key(fh, ah), cfg.pca_dim, cfg.knn_k, cfg.quantile,
+                             action_dim=_A, action_weight=weight)
+        return action_probe_rates(sup, fq, aq, jax.random.PRNGKey(1))
+
+    from bcwm.support.knn import action_probe_rates
+    return {"unweighted": rates(1.0), "balanced": rates("balanced")}
+
+
+def test_balanced_weight_rejects_random_actions_far_more_often_than_logged(rssm_probe):
+    un, bal = rssm_probe["unweighted"], rssm_probe["balanced"]
+    print(f"\nC2 synthetic in-support rates: unweighted {un}\n                               balanced   {bal}")
+    # the bug, reproduced: unweighted, the action is drowned out by 1536 state dims + the PCA residual
+    assert un["uniform"] > un["logged"] - 0.10, un
+    # the fix: balanced weighting rejects uniform-random actions (bar: at most half the logged rate)
+    assert bal["logged"] > 0.85, bal
+    assert bal["uniform"] <= 0.5 * bal["logged"], bal
+    assert bal["perturbed"] < bal["logged"], bal
+
+
+def test_action_probe_rates_keys_and_ranges(fitted):
+    from bcwm.support.knn import action_probe_rates
+    sup, train, _ = fitted
+    f, a = train[:100, :-2], train[:100, -2:]
+    sup2 = KnnSupport.fit(train, train[:200], 8, 3, 0.95, action_dim=2)
+    out = action_probe_rates(sup2, f, np.clip(a, -1, 1), jax.random.PRNGKey(0), sigma=0.3)
+    assert set(out) == {"logged", "perturbed", "uniform"} and all(0.0 <= v <= 1.0 for v in out.values())

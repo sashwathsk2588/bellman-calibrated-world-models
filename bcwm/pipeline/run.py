@@ -57,7 +57,7 @@ METRICS_FILE = "metrics.jsonl"
 ARTIFACT_VERSION: dict[str, int] = {
     "teacher": 1,
     "world_model": 1,
-    "support": 1,
+    "support": 2,   # 2: action columns weighted by `support_action_weight` (final review C2)
     "ensemble": 1,
 }
 
@@ -106,6 +106,20 @@ def _version_tag(*groups: str) -> str:
     """`v` + a short digest of the ARTIFACT_VERSION entries of `groups`."""
     blob = json.dumps({g: ARTIFACT_VERSION[g] for g in groups}, sort_keys=True)
     return "v" + hashlib.sha1(blob.encode()).hexdigest()[:6]
+
+
+def latent_keys(seed: int):
+    """(train, held-out) keys with which `run_arm` encodes the Phase-2/3 latents of seed `seed`."""
+    return tuple(jax.random.split(_key(seed, "latents")))
+
+
+def fit_latent_support(cfg: Config, train_lat, held_lat) -> KnnSupport:
+    """The Phase-2 support index on world-model latents: keys `support_key(feat, action)` of the train
+    latents (index) and held-out latents (threshold), action columns weighted by
+    `cfg.support_action_weight`."""
+    return KnnSupport.fit(support_key(train_lat.feat, train_lat.action), support_key(held_lat.feat, held_lat.action),
+                          cfg.pca_dim, cfg.knn_k, cfg.quantile, action_dim=train_lat.action.shape[-1],
+                          action_weight=cfg.support_action_weight)
 
 
 def cache_keys(cfg: Config, arm: str, task: str, dataset: str, seed: int) -> dict[str, str]:
@@ -188,14 +202,11 @@ def run_arm(cfg: Config, arm: str, task: str, dataset: str, seed: int, data_root
             wm = cache.get_or_build("world_model", keys["world_model"], build_world_model)
 
         with clock.phase("phase2_support"):
-            k_lat_tr, k_lat_ho = jax.random.split(_key(seed, "latents"))
+            k_lat_tr, k_lat_ho = latent_keys(seed)
             latents = (encode_episodes(wm, train_eps, k_lat_tr), encode_episodes(wm, held_eps, k_lat_ho))
             train_lat, held_lat = latents
-            support = cache.get_or_build(
-                "support", keys["support"],
-                lambda: KnnSupport.fit(support_key(train_lat.feat, train_lat.action),
-                                       support_key(held_lat.feat, held_lat.action),
-                                       cfg.pca_dim, cfg.knn_k, cfg.quantile))
+            support = cache.get_or_build("support", keys["support"],
+                                         lambda: fit_latent_support(cfg, train_lat, held_lat))
             ens = None
             if arm == "ensemble":
                 ens = cache.get_or_build("ensemble", keys["ensemble"], lambda: train_dyn_ensemble(

@@ -226,6 +226,11 @@ def test_fit_teacher_support_uses_teacher_features_of_transitions(cfg, teacher, 
     assert sup.train_proj.shape[0] == len(tb.action)
     assert sup.mean.shape == (f_dim + ACTION_DIM,)
     assert sup.train_proj.shape[1] == cfg.pca_dim
+    # C2: the action columns carry the balanced weight sqrt(F / A); the feature columns are unweighted
+    np.testing.assert_allclose(np.asarray(sup.scale[-ACTION_DIM:]), np.sqrt(f_dim / ACTION_DIM), rtol=1e-6)
+    np.testing.assert_array_equal(np.asarray(sup.scale[:-ACTION_DIM]), 1.0)
+    unweighted = fit_teacher_support(teacher, train, held, replace(cfg, support_action_weight=1.0))
+    np.testing.assert_array_equal(np.asarray(unweighted.scale), 1.0)
     # a train key is in support of itself
     key = jnp.concatenate([teacher_feat(teacher, jnp.asarray(tb.image[:8])), jnp.asarray(tb.action[:8])], -1)
     assert bool(sup.in_support(key).all())

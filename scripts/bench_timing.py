@@ -46,8 +46,8 @@ from bcwm.envs.dmc import make_env
 from bcwm.eval.diagnostic import checkpoint_metrics
 from bcwm.eval.evaluate import evaluate
 from bcwm.pipeline.costlog import CostLedger
+from bcwm.pipeline.run import fit_latent_support
 from bcwm.stopping import train_dyn_ensemble
-from bcwm.support.knn import KnnSupport, support_key
 from bcwm.teacher.iql import train_teacher
 from bcwm.world_model.ranking import fit_teacher_support, make_rank_fn
 from bcwm.world_model.train import train_world_model
@@ -244,9 +244,7 @@ def run_benchmark(cfg: Config, task: str, dataset: str, data_root, frac: float, 
     # Phase 2: encode + kNN support (fixed), and the ensemble arm's dynamics ensemble (steps)
     def encode_and_fit():
         tr, ho = encode_episodes(wm, train_eps, k_lat_tr), encode_episodes(wm, held_eps, k_lat_ho)
-        sup = KnnSupport.fit(support_key(tr.feat, tr.action), support_key(ho.feat, ho.action),
-                             cfg.pca_dim, cfg.knn_k, cfg.quantile)
-        return tr, ho, sup
+        return tr, ho, fit_latent_support(cfg, tr, ho)
 
     (train_lat, held_lat, support), t_p2 = _timed_warm(encode_and_fit)
     phase2 = PhaseRow("phase2_support", t_p2, project_hours(0.0, 0, t_p2))

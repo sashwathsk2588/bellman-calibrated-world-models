@@ -1,0 +1,12 @@
+# Exact versions the test suite was run against (laptop .venv, `pip freeze`). Install with
+#   pip install -c constraints.txt -e '.[dev]'
+# The Docker image installs every package against this file too, so local and cloud runs match.
+# pyproject.toml keeps lower bounds only; change a version here, re-run the tests, then rebuild the image.
+jax==0.10.2
+jaxlib==0.10.2
+flax==0.12.8
+optax==0.2.8
+mujoco==3.16.0
+dm_control==1.0.49
+numpy==2.4.6
+scipy==1.17.1

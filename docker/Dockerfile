@@ -37,15 +37,17 @@ ENV NVIDIA_VISIBLE_DEVICES=all \
 WORKDIR /app
 
 # Dependency layers come before the source copy, so editing the code does not reinstall jax or the rest.
+# Every install is constrained by constraints.txt: the exact versions the test suite passed with locally.
+COPY constraints.txt /app/constraints.txt
 # JAX first, so the CUDA build is the one that satisfies the package's `jax>=...` requirement.
-RUN pip install --no-cache-dir "jax[cuda12]"
+RUN pip install --no-cache-dir -c /app/constraints.txt "jax[cuda12]==0.10.2"
 # Install the dependencies named in pyproject.toml (runtime + dev extra) from the file alone.
 COPY pyproject.toml /app/pyproject.toml
 RUN python -c "import tomllib; p = tomllib.load(open('pyproject.toml', 'rb'))['project']; print('\\n'.join(p['dependencies'] + p['optional-dependencies']['dev']))" > /tmp/requirements.txt \
- && pip install --no-cache-dir -r /tmp/requirements.txt gdown
+ && pip install --no-cache-dir -c /app/constraints.txt -r /tmp/requirements.txt gdown
 
 # Only now the source; everything is already installed, so this just links the package in editable mode.
 COPY . /app
-RUN pip install --no-cache-dir -e '.[dev]'
+RUN pip install --no-cache-dir -c /app/constraints.txt -e '.[dev]'
 
 CMD ["bash"]

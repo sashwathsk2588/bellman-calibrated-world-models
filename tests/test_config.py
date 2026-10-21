@@ -1,0 +1,19 @@
+from dataclasses import replace
+from bcwm.config import Config
+from bcwm.published import PUBLISHED
+
+def test_tiny_changes_sizes_not_algorithm():
+    d, t = Config.default(), Config.tiny()
+    assert t.wm_steps < d.wm_steps and t.deter < d.deter
+    for f in ["gamma", "alpha", "quantile", "H_max", "expectile", "bc_alpha", "action_repeat"]:
+        assert getattr(t, f) == getattr(d, f)
+
+def test_group_hash_isolated():
+    d = Config.default()
+    assert d.hash("world_model") == replace(d, bc_alpha=9.9).hash("world_model")
+    assert d.hash("world_model") != replace(d, w_rank=0.0).hash("world_model")
+    assert d.hash("world_model") != replace(d, expectile=0.9).hash("world_model")  # depends on teacher
+
+def test_published_best():
+    assert PUBLISHED[("cheetah_run", "medium")]["best"] == 53.0
+    assert len(PUBLISHED) == 6

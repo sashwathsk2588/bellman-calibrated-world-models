@@ -1,7 +1,8 @@
 """Phase 1 auxiliary objective: preserve the teacher's action value-rankings in the world model.
 
 For each state in a sequence we compare a handful of candidate actions (the logged action plus
-Gaussian perturbations of it). The teacher scores them with `teacher_q`; the world model's
+Gaussian perturbations of it). The teacher scores them with `teacher_q_from_feat` on the state's
+teacher features (each image is encoded once, not once per candidate); the world model's
 auxiliary `q_head` on the posterior latent should rank them the same way. Only candidates the
 dataset supports (latent kNN check on teacher features) take part, so the loss never asks the
 model to reproduce teacher values at out-of-distribution actions.
@@ -20,7 +21,7 @@ import numpy as np
 from bcwm.config import Config
 from bcwm.data.vd4rl import all_transitions
 from bcwm.support.knn import KnnSupport, support_key
-from bcwm.teacher.iql import TeacherParams, teacher_feat, teacher_q
+from bcwm.teacher.iql import TeacherParams, teacher_feat, teacher_q_from_feat
 from bcwm.world_model.rssm import q_head
 
 FEAT_CHUNK = 2048  # transitions per teacher forward pass while fitting the support
@@ -84,9 +85,9 @@ def make_rank_fn(teacher: TeacherParams, teacher_support: KnnSupport, cfg: Confi
         cand_flat = cand.reshape(-1, A)                            # [B * (T-1) * N, A], state-major
 
         flat_image = image.reshape((-1,) + image.shape[2:])
-        t_feat = sg(teacher_feat(teacher, flat_image))
-        q_t = sg(teacher_q(teacher, jnp.repeat(flat_image, n_cand, axis=0), cand_flat))
-        in_sup = sg(teacher_support.in_support(support_key(jnp.repeat(t_feat, n_cand, axis=0), cand_flat)))
+        t_feat = jnp.repeat(sg(teacher_feat(teacher, flat_image)), n_cand, axis=0)  # encoded once per state
+        q_t = sg(teacher_q_from_feat(teacher, t_feat, cand_flat))
+        in_sup = sg(teacher_support.in_support(support_key(t_feat, cand_flat)))
         mask = in_sup.reshape(B * T1, n_cand).at[:, 0].set(True)   # the logged action is always supported
 
         state = post_feat[:, :-1].reshape(B * T1, 1, -1)

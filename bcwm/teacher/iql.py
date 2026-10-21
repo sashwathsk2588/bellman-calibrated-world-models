@@ -62,7 +62,11 @@ class _TeacherNet(nn.Module):
 
     def q(self, image, action):
         """Twin Q values, shape [2, B]."""
-        x = jnp.concatenate([self.q_enc(image), action.astype(jnp.float32)], axis=-1)
+        return self.q_from_feat(self.q_enc(image), action)
+
+    def q_from_feat(self, f, action):
+        """Twin Q values from Q-encoder features `f` (= `feat(image)`), shape [2, B]."""
+        x = jnp.concatenate([f, action.astype(jnp.float32)], axis=-1)
         return jnp.stack([self.q_head_0(x)[..., 0], self.q_head_1(x)[..., 0]])
 
     def v(self, image):
@@ -151,7 +155,14 @@ def train_teacher(cfg: Config, train_eps: list[dict], key, log_path=None) -> Tea
 @jax.jit
 def teacher_q(p: TeacherParams, image, action):
     """min over the twin Q heads at (image, action): f32 [B]."""
-    return _NET.apply({"params": p.online}, image, action, method=_TeacherNet.q).min(axis=0)
+    return teacher_q_from_feat(p, teacher_feat(p, image), action)
+
+
+@jax.jit
+def teacher_q_from_feat(p: TeacherParams, feat, action):
+    """`teacher_q` from precomputed `teacher_feat(p, image)` features: f32 [B]. Lets a caller score
+    several actions per state without re-encoding the image for each."""
+    return _NET.apply({"params": p.online}, feat, action, method=_TeacherNet.q_from_feat).min(axis=0)
 
 
 @jax.jit

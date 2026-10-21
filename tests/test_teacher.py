@@ -8,7 +8,7 @@ import pytest
 from bcwm.config import Config
 from bcwm.data.vd4rl import all_transitions, load_episodes
 from bcwm.teacher.iql import (expectile_loss, init_teacher, q_loss_fn, td_target, teacher_feat,
-                              teacher_q, teacher_update, train_teacher, v_loss_fn)
+                              teacher_q, teacher_q_from_feat, teacher_update, train_teacher, v_loss_fn)
 
 
 def _eps(synthetic_dataset):
@@ -67,6 +67,15 @@ def test_teacher_accessors_shapes(synthetic_dataset):
     f = teacher_feat(p, img)
     assert q.shape == (5,) and q.dtype == jnp.float32
     assert f.ndim == 2 and f.shape[0] == 5 and f.dtype == jnp.float32
+
+
+def test_teacher_q_from_feat_equals_teacher_q(synthetic_dataset):
+    cfg = Config.tiny()
+    p = init_teacher(cfg, jax.random.PRNGKey(3), action_dim=2).params
+    img = all_transitions(_eps(synthetic_dataset)).image[:6]
+    a = jnp.asarray(np.random.default_rng(0).uniform(-1, 1, (6, 2)), jnp.float32)
+    np.testing.assert_array_equal(np.asarray(teacher_q_from_feat(p, teacher_feat(p, img), a)),
+                                  np.asarray(teacher_q(p, img, a)))
 
 
 def test_td_target_formula():

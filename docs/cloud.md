@@ -17,6 +17,7 @@ Files:
 | `scripts/fetch_vd4rl.sh` | `TASK DATASET [--all]`: downloads and lays out `main/TASK/DATASET/64px` |
 | `scripts/check_camera.py` | eval camera vs dataset `is_first` frames (PASS / FAIL at 10/255) |
 | `scripts/bench_timing.py` | runs 1% of each phase for the `ours` and `ensemble` arms, projects GPU-hours, PASS / FAIL / INVALID against `max_gpu_hours_per_run` |
+| `scripts/check_support.py` | after Phases 0-2 are cached: in-support rates of logged / perturbed / uniform-random actions on held-out latents, PASS / FAIL |
 
 ## 0. Pre-flight on the GPU box
 
@@ -56,6 +57,13 @@ If the `sim` tests fail with an EGL / GL error:
 3. Write what happened in the Results section. Do not skip the `sim` tests.
 
 ## 2. Fetch one V-D4RL setting and load it
+
+**Fetch on a cheap machine, not on the GPU box.** The download is slow, rate-limited and of unknown size
+(see the caveats below), and the GPU box bills the whole time. Prefer a small CPU instance (or the
+provider's cheapest box) that writes into a **persistent volume** you then attach to the GPU box, or fetch
+straight into a persistent volume / network disk from such an instance. Only fall back to fetching on the
+GPU box if the provider cannot move a volume between instances, and then count the fetch time in the
+ledger (Step 5). The commands are the same either way; the `bcwm` helper only needs `/data` mounted.
 
 ```bash
 bcwm bash scripts/fetch_vd4rl.sh cheetah_run medium
@@ -276,17 +284,79 @@ copies the source at build time, so **rebuild it first** if you pulled the Task 
 git pull && docker build -f docker/Dockerfile -t bcwm:cloud .
 ```
 
-### 6. Launch (GPU box)
+### 6. Launch (GPU box): one run first, inspect it, then fan out
+
+Do not launch all nine runs blind. Launch `ours` seed 0 alone, check that its gate opens and that its
+support check responds to the action, and only then launch the rest.
+
+**6a. Launch `ours` seed 0 only.**
 
 ```bash
 set -o pipefail
 bcwm python scripts/pilot.py launch --data-root /data/vd4rl --cache-root /cache \
-    --out-root runs/pilot --ledger runs/ledger.csv 2>&1 | tee -a runs/pilot-launch.log
+    --out-root runs/pilot --ledger runs/ledger.csv --arms ours --seeds 0 2>&1 | tee -a runs/pilot-launch.log
 echo "exit code: $?"
 ```
 
 (Paths are inside the container: `runs/` is the mounted directory, so the metrics, the ledger and the log all
 land in `./runs` on the host.)
+
+**6b. Inspect its metrics.** Every checkpoint row of `runs/pilot/ours/s0/metrics.jsonl` carries the
+imagined-rollout statistics and every scalar of the agent's training metrics as `agent_*`:
+
+```bash
+# on the host (install jq if missing); one line per checkpoint
+jq -c '{step, score, gap, mean_len, zero_len_frac, threshold, agent_err_threshold, v_scale,
+        deploy_pred_err, agent_critic_loss, nonfinite, warnings}' runs/pilot/ours/s0/metrics.jsonl
+```
+
+- `mean_len` / `zero_len_frac` (after the warm-up checkpoint, i.e. once `threshold` is not null): the gate is
+  **shut** if `zero_len_frac` stays above 0.9 (the report's `GATE_SHUT`), i.e. almost every imagined rollout
+  is cut at step 1 and the arm is effectively real-data only.
+- `agent_err_threshold` is the Bellman-error threshold (`err_threshold_rel` x `v_scale`); compare it with
+  `deploy_pred_err`, the mean calibrated upper bound along imagined rollouts. If `deploy_pred_err` is far
+  above `agent_err_threshold`, the threshold is what shuts the gate. If it is not, the support check is the
+  cause: look at 6c before touching any threshold.
+- `nonfinite` should be empty apart from fields that are legitimately null; the agent losses must be finite
+  (training raises `FloatingPointError` otherwise).
+- The Phase 0 / 1 training logs sit next to the cached artifacts:
+  `ls /cache/*/*.log.jsonl`; each line is `{phase, step, <losses>}` every 1000 steps. A run that diverged
+  stopped with `FloatingPointError` and its last log line shows which value went non-finite.
+- Each checkpoint also wrote `runs/pilot/ours/s0/ckpt_<step>.pkl` (agent params, Bellman head, calibrator,
+  threshold), so a later analysis does not need to rerun the agent.
+
+**6c. Check that the support index responds to the action** (needs the Phase 0-2 artifacts 6a cached):
+
+```bash
+bcwm python scripts/check_support.py --task cheetah_run --dataset medium --seed 0 \
+    --data-root /data/vd4rl --cache-root /cache
+```
+
+It prints the in-support rate of the logged actions, Gaussian perturbations (sigma = 0.3) and uniform-random
+actions on held-out latents. **Expected:** the last line starts with `PASS` (uniform-random more than 10
+points below logged). On `FAIL` the support check is not gating actions; stop and report the three rates
+rather than fanning out (`support_action_weight` in `Config.default()` is the knob, and changing it changes
+the support hash).
+
+**6d. Fan out.** Run the same command as 6a without `--arms` / `--seeds`. `ours/s0` is already complete and
+is skipped; the other eight run in the order ours, ensemble, base.
+
+```bash
+bcwm python scripts/pilot.py launch --data-root /data/vd4rl --cache-root /cache \
+    --out-root runs/pilot --ledger runs/ledger.csv 2>&1 | tee -a runs/pilot-launch.log
+echo "exit code: $?"
+```
+
+**If the gate was shut in 6b** (and 6b points at the threshold, not the support): retune
+`err_threshold_rel` **once, globally**, in `Config.default()` (`bcwm/config.py`; e.g. 0.1 to 0.3), record
+it in the "Config changes" table above, then redo 6a-6b before fanning out. Only the `calibration` hash
+changes (and with it the `agent` hash), so the cached teacher, world models and support indexes are reused;
+the dynamics ensembles (one per seed) are retrained, because their cache key folds in the whole
+`calibration` hash (for `head_hidden`). **Move the old run aside first**, otherwise the launcher sees a finished `ours/s0` and
+skips it: `mkdir -p runs/pilot-pre-retune && mv runs/pilot/ours/s0 runs/pilot-pre-retune/ours-s0`. Retune
+at most once; if the gate is still shut, stop and report.
+
+Notes for every launch:
 
 - Before **each** run it calls `check_can_launch` with the per-run cap (`max_gpu_hours_per_run` = 8 h at
   `gpu_usd_per_hour`), which is conservative: most runs cost less. If the ledger plus that estimate would pass
@@ -297,7 +367,12 @@ land in `./runs` on the host.)
   Phase 3 from scratch (`run_arm` truncates its metrics file), but the cached Phase 0-2 artifacts under `/cache`
   are reused. The cost of the lost attempt is already in the ledger.
 - Pass the same `--out-root` and `--cache-root` on a resume. Do not change `Config.default()` between
-  launch and resume: the cache keys include the config hash, and mixed configs make the pilot meaningless.
+  launch and resume (the single `err_threshold_rel` retune above is the one exception, done before fanning
+  out and with the old run moved aside): the cache keys include the config hash, and mixed configs make the
+  pilot meaningless.
+- A cached artifact that fails to unpickle (e.g. a truncated copy) is logged as a warning, deleted and
+  rebuilt. After a code change that alters what a phase builds, bump that group in `ARTIFACT_VERSION`
+  (`bcwm/pipeline/run.py`); the group and everything built on it are rebuilt.
 - The rented box keeps billing while it idles. When the command ends, stop the instance unless you are going on
   to the report right away (the report needs no GPU and can run on the laptop after copying `runs/pilot` and
   `runs/ledger.csv` over).
@@ -331,7 +406,11 @@ Read `results/pilot.md` before believing the verdict:
   any arm with mean `zero_len_frac` > 0.9: the gate is shut and that arm is effectively real-data only, so its
   score says little about the idea.
 - *Diagnostic*: Spearman rho of each metric against `gap` over the pooled checkpoint rows of all 9 runs, with
-  90% bootstrap CIs and a count of rows dropped for nulls. `insufficient data` means fewer than 3 usable rows. The
+  90% bootstrap CIs and a count of rows dropped for nulls. The rows `oracle_bellman_err / v_scale` and
+  `deploy_bellman_err / v_scale` divide the Bellman error by the checkpoint's `v_scale` (std of the real
+  1-step targets under its value function): if the raw rho is high but the normalized one is not, the
+  correlation is mostly the value scale growing over training. They are informational; the verdict uses
+  the raw statistic. `insufficient data` means fewer than 3 usable rows. The
   rows are not independent (checkpoints of one run are correlated, and arms share seeds), so the CIs are
   optimistic; treat a borderline diag result with that in mind.
 - *Verdict*: `returns_win` = mean(ours) − mean(ensemble) > sample std of the six final scores of the two arms;
@@ -351,3 +430,14 @@ Then:
 - **PIVOT:** write the negative-result plan instead (spec 5.5). It adds one more setting with the same three arms
   and 3 seeds, paid for from the $150 reserve (that needs `--allow-reserve`; note `scripts/pilot.py` is hardcoded to
   `cheetah_run / medium`, so the plan must add a setting argument).
+
+## Known limitations
+
+- **The teacher sees single frames (final review I7, deferred to Plan 2).** The Phase 0 IQL teacher scores
+  one 64x64 frame, and a single frame carries no velocity, while the cheetah_run reward depends on forward
+  velocity. The teacher's action rankings, which shape the `ours` world model through the ranking loss, are
+  therefore noisier than they would be with velocity information. This confounds `ours` vs `base` (and the
+  no-ranking ablation): a gap between them mixes the effect of ranking with the quality of a single-frame
+  teacher. It does **not** confound `ours` vs `ensemble`, the pilot's returns comparison: both arms use the
+  same cached teacher and the same ranked world model, and differ only in the stop signal. Frame stacking
+  for the teacher is planned for Plan 2 (a teacher-group change, with an `ARTIFACT_VERSION` bump).

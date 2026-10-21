@@ -104,8 +104,11 @@ def _name(arm: str, seed: int) -> str:
 
 
 def launch(cfg: Config, data_root, cache_root, out_root, ledger: CostLedger, tiny: bool = False,
-           allow_reserve: bool = False) -> LaunchResult:
-    """Run the nine pilot runs in order (all seeds of `ours`, then `ensemble`, then `base`).
+           allow_reserve: bool = False, arms=ARMS, seeds=SEEDS) -> LaunchResult:
+    """Run the nine pilot runs in order (all seeds of `ours`, then `ensemble`, then `base`), or the subset
+    `arms` x `seeds` (each a non-empty subset of ARMS / SEEDS), still in that order whatever order they are
+    given in, so `ensemble` always follows the `ours` run whose artifacts it reuses. The runbook launches
+    `ours` seed 0 alone first and inspects it before fanning out.
 
     A run whose metrics file already ends with its final checkpoint is skipped (resume; note that an
     interrupted run restarts from scratch, but its cached phase artifacts are reused). Before each run that
@@ -113,7 +116,11 @@ def launch(cfg: Config, data_root, cache_root, out_root, ledger: CostLedger, tin
     (conservative: most runs use less). On `BudgetExceeded` nothing more is launched, the unlaunched runs are
     listed, and `exit_code` is 1. Any other exception from a run propagates (its cost is already in the ledger).
     """
-    plan = [(arm, seed) for arm in ARMS for seed in SEEDS]
+    bad = [a for a in arms if a not in ARMS] + [s for s in seeds if s not in SEEDS]
+    if bad or not arms or not seeds:
+        raise ValueError(f"arms must be a non-empty subset of {ARMS} and seeds of {SEEDS}; got arms={tuple(arms)}, "
+                         f"seeds={tuple(seeds)}")
+    plan = [(arm, seed) for arm in ARMS if arm in arms for seed in SEEDS if seed in seeds]
     result = LaunchResult()
     for i, (arm, seed) in enumerate(plan):
         out_dir = run_dir(out_root, arm, seed)

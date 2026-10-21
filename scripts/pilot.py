@@ -1,12 +1,14 @@
 """The pilot: launch the nine runs, then write results/pilot.md with the CONTINUE / MIXED / PIVOT verdict.
 
     python scripts/pilot.py launch --data-root /data/vd4rl --cache-root /cache [--out-root runs/pilot] \
-        [--ledger runs/ledger.csv] [--tiny] [--allow-reserve]
+        [--ledger runs/ledger.csv] [--arms ours ensemble base] [--seeds 0 1 2] [--tiny] [--allow-reserve]
     python scripts/pilot.py report --data-root /data/vd4rl --cache-root /cache [--out-root runs/pilot] \
         [--ledger runs/ledger.csv] [--results results/pilot.md]
 
 `launch` runs arms ours, ensemble, base for seeds 0-2 on cheetah_run / medium, checking the budget before every
-run and skipping runs that already finished (so it can be re-run after an interruption). It exits nonzero if the
+run and skipping runs that already finished (so it can be re-run after an interruption). `--arms` / `--seeds`
+restrict it to a subset (still run in the order ours, ensemble, base), e.g. `--arms ours --seeds 0` to inspect
+one run before fanning out (docs/cloud.md). It exits nonzero if the
 budget guard stopped it. `--tiny` uses Config.tiny() and skips the episode-length check (smoke tests only).
 `report` only reads files; `--data-root` and `--cache-root` are accepted for symmetry and not used.
 """
@@ -36,6 +38,10 @@ def build_parser() -> argparse.ArgumentParser:
                        if name == "launch" else "expect Config.tiny()'s agent_steps in the metrics files")
         if name == "launch":
             p.add_argument("--allow-reserve", action="store_true", help="let the launch spend the held-back reserve")
+            p.add_argument("--arms", nargs="+", choices=pilot.ARMS, default=list(pilot.ARMS),
+                           help="arms to run (default: all; always run in the order ours, ensemble, base)")
+            p.add_argument("--seeds", nargs="+", type=int, choices=pilot.SEEDS, default=list(pilot.SEEDS),
+                           help="seeds to run (default: 0 1 2)")
         else:
             p.add_argument("--results", type=Path, default=Path("results/pilot.md"), help="report output path")
     return ap
@@ -51,8 +57,8 @@ def main(argv=None) -> int:
     ledger = CostLedger(args.ledger or DEFAULT_LEDGER)
     cfg = Config.tiny() if args.tiny else Config.default()
     if args.cmd == "launch":
-        return pilot.launch(cfg, args.data_root, args.cache_root, out_root, ledger,
-                            tiny=args.tiny, allow_reserve=args.allow_reserve).exit_code
+        return pilot.launch(cfg, args.data_root, args.cache_root, out_root, ledger, tiny=args.tiny,
+                            allow_reserve=args.allow_reserve, arms=tuple(args.arms), seeds=tuple(args.seeds)).exit_code
     try:
         text = pilot.write_report(out_root, ledger, args.results, cfg.agent_steps)
     except (OSError, ValueError) as e:  # missing / torn / incomplete runs, null final scores

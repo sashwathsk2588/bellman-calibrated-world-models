@@ -436,3 +436,41 @@ def test_cli_report_prints_a_clean_error_and_exits_1(tmp_path, capsys):
     err = capsys.readouterr().err
     assert code == 1 and err.startswith("error:") and "base/s2" in err and err.count("\n") == 1
     assert not results.exists()
+
+
+# --------------------------------------------------------------------------- launch subsets (final review I1)
+def test_launch_a_subset_runs_only_those_runs_in_the_canonical_order(tmp_path, fake_run_arm):
+    ledger = FakeLedger()
+    result = pilot.launch(CFG, tmp_path / "data", tmp_path / "cache", tmp_path / "out", ledger,
+                          arms=("ours",), seeds=(0,))
+    assert [(c["arm"], c["seed"]) for c in fake_run_arm] == [("ours", 0)] and len(ledger.calls) == 1
+    assert result.ran == [("ours", 0)] and result.exit_code == 0
+    fake_run_arm.clear()
+    pilot.launch(CFG, tmp_path / "data", tmp_path / "cache", tmp_path / "out2", FakeLedger(),
+                 arms=("base", "ensemble", "ours"), seeds=(2, 1))
+    # `ensemble` reuses what `ours` cached, so ours always goes first whatever order is passed
+    assert [(c["arm"], c["seed"]) for c in fake_run_arm] == [
+        ("ours", 1), ("ours", 2), ("ensemble", 1), ("ensemble", 2), ("base", 1), ("base", 2)]
+
+
+def test_launch_rejects_arms_and_seeds_outside_the_pilot(tmp_path, fake_run_arm):
+    for kw in ({"arms": ("pixel",)}, {"seeds": (3,)}, {"arms": ()}, {"seeds": ()}):
+        with pytest.raises(ValueError):
+            pilot.launch(CFG, tmp_path / "d", tmp_path / "c", tmp_path / "o", FakeLedger(), **kw)
+    assert fake_run_arm == []
+
+
+def test_cli_launch_forwards_arms_and_seeds_and_defaults_to_the_full_pilot(tmp_path, fake_run_arm):
+    script = _load_script()
+    base = ["launch", "--data-root", "d", "--cache-root", "c", "--tiny",
+            "--out-root", str(tmp_path / "o"), "--ledger", str(tmp_path / "l.csv")]
+    assert script.main(base + ["--arms", "ours", "--seeds", "0"]) == 0
+    assert [(c["arm"], c["seed"]) for c in fake_run_arm] == [("ours", 0)]
+    fake_run_arm.clear()
+    assert script.main(base) == 0  # ours/s0 is complete now, so the other 8 run, in the original order
+    assert [(c["arm"], c["seed"]) for c in fake_run_arm] == [
+        (a, s) for a in ("ours", "ensemble", "base") for s in (0, 1, 2)][1:]
+    with pytest.raises(SystemExit):
+        script.build_parser().parse_args(base + ["--arms", "pixel"])
+    with pytest.raises(SystemExit):
+        script.build_parser().parse_args(base + ["--seeds", "7"])

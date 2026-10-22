@@ -367,16 +367,14 @@ def test_ledger_has_every_phase_of_every_run(runs):
 
 
 
-def test_phase_clock_attributes_nested_time_to_the_inner_phase_only():
+def test_phase_clock_attributes_nested_time_to_the_inner_phase_only(monkeypatch):
+    ticks = iter([0.0, 2.0, 7.0, 9.0])  # enter outer, enter inner, exit inner, exit outer
+    monkeypatch.setattr(run_mod.time, "perf_counter", lambda: next(ticks))
     clock = run_mod._PhaseClock()
     with clock.phase("outer"):
-        time.sleep(0.02)
         with clock.phase("inner"):
-            time.sleep(0.05)
-        time.sleep(0.02)
-    assert clock.seconds["inner"] >= 0.05
-    assert 0.04 <= clock.seconds["outer"] < clock.seconds["outer"] + clock.seconds["inner"]
-    assert clock.seconds["outer"] < 0.05 + 0.04  # does not include the inner 0.05 s
+            pass
+    assert clock.seconds == {"outer": 4.0, "inner": 5.0}  # outer excludes the inner 5 s
 
 
 def test_agent_columns_prefix_every_scalar_metric_and_skip_the_rest():

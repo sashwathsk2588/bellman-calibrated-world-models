@@ -33,6 +33,9 @@ GROUPS: dict[str, tuple[str, ...]] = {
 # Groups whose hashes are folded into a group's hash (phase dependencies).
 DEPENDS_ON: dict[str, tuple[str, ...]] = {
     "world_model": ("teacher",),  # ranking needs the teacher
+    # heads are fitted on the frozen world model's posterior latents, and
+    # train_dyn_ensemble samples with cfg.wm_batch / cfg.seq_len
+    "ensemble": ("world_model",),
     "agent": ("world_model", "support", "calibration", "ensemble"),
 }
 

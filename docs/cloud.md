@@ -431,14 +431,3 @@ Then:
 - **PIVOT:** write the negative-result plan instead (spec 5.5). It adds one more setting with the same three arms
   and 3 seeds, paid for from the $150 reserve (that needs `--allow-reserve`; note `scripts/pilot.py` is hardcoded to
   `cheetah_run / medium`, so the plan must add a setting argument).
-
-## Known limitations
-
-- **The teacher sees single frames (final review I7, deferred to Plan 2).** The Phase 0 IQL teacher scores
-  one 64x64 frame, and a single frame carries no velocity, while the cheetah_run reward depends on forward
-  velocity. The teacher's action rankings, which shape the `ours` world model through the ranking loss, are
-  therefore noisier than they would be with velocity information. This confounds `ours` vs `base` (and the
-  no-ranking ablation): a gap between them mixes the effect of ranking with the quality of a single-frame
-  teacher. It does **not** confound `ours` vs `ensemble`, the pilot's returns comparison: both arms use the
-  same cached teacher and the same ranked world model, and differ only in the stop signal. Frame stacking
-  for the teacher is planned for Plan 2 (a teacher-group change, with an `ARTIFACT_VERSION` bump).

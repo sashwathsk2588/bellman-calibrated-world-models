@@ -215,7 +215,7 @@ def test_cache_round_trips_teacher_and_ensemble_params_under_jit(tmp_path):
     cache.get_or_build("ensemble", "k", lambda: ens)
     t2 = ArtifactCache(tmp_path).get_or_build("teacher", "k", lambda: pytest.fail("rebuilt"))
     e2 = ArtifactCache(tmp_path).get_or_build("ensemble", "k", lambda: pytest.fail("rebuilt"))
-    image = np.random.default_rng(0).integers(0, 256, (3, 64, 64, 3), dtype=np.uint8)
+    image = np.random.default_rng(0).integers(0, 256, (3, 64, 64, 3 * cfg.frame_stack), dtype=np.uint8)
     action = np.zeros((3, 2), np.float32)
     np.testing.assert_array_equal(teacher_q(t2, image, action), teacher_q(teacher, image, action))
     np.testing.assert_array_equal(teacher_feat(t2, image), teacher_feat(teacher, image))

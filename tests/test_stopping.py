@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 import bcwm.stopping.ensemble as ens_mod
+import bcwm.agent.recalib as recalib
 from bcwm.calib.estimator import ConformalCalibrator, fit_error_head, predict_error
 from bcwm.calib.errors import ErrInputs
 from bcwm.config import Config
@@ -141,6 +142,52 @@ def test_fixed_scores_are_all_zero(parts):
     out = StopSignal("fixed").score(parts.f, parts.a, 3)
     assert out.shape == parts.f.shape[:1] and out.dtype == jnp.float32
     assert float(jnp.abs(out).max()) == 0.0
+
+
+def test_horizon_score_is_step_index(parts):
+    for k in (1, 3):
+        out = StopSignal("horizon").score(parts.f, parts.a, k)
+        assert out.shape == parts.f.shape[:1] and out.dtype == jnp.float32
+        np.testing.assert_array_equal(np.asarray(out), np.full(parts.f.shape[0], float(k), np.float32))
+    jitted = jax.jit(lambda sig, f, a, k: sig.score(f, a, k))
+    np.testing.assert_array_equal(np.asarray(jitted(StopSignal("horizon"), parts.f, parts.a, jnp.int32(2))),
+                                  np.full(parts.f.shape[0], 2.0, np.float32))
+    with pytest.raises(ValueError, match="head"):
+        StopSignal("horizon", head=parts.head)
+
+
+def test_horizon_thresholds_mean_tracks_t():
+    u = np.random.default_rng(0).random(100_000)
+    thr = recalib.horizon_thresholds(2.3, u)
+    assert thr.shape == u.shape and thr.dtype == np.float32
+    assert abs(float(thr.mean()) - 2.3) <= 0.01
+    assert set(np.unique(thr)) == {2.0, 3.0}
+    np.testing.assert_array_equal(recalib.horizon_thresholds(4.0, u), np.full_like(thr, 4.0))  # integer t: no jitter
+
+
+def test_horizon_matching_hits_interior_target():
+    H_max = 5
+    u = np.random.default_rng(1).random(4096)
+    len_fn = lambda t: np.minimum(recalib.horizon_thresholds(t, u), H_max)
+    thr, warning = recalib.matched_threshold(len_fn, 2.3, np.full((4096, H_max), 5.0))
+    assert warning is None and abs(len_fn(thr).mean() - 2.3) <= 0.05
+
+
+@pytest.mark.parametrize("target", [0.0, 5.0])
+def test_fixed_arm_target_at_endpoints_falls_back_with_warning(target):
+    """Review Focus 3: at the ends of [0, 1.01 * H_max] matching never raises. Mean length 0 is reached
+    exactly at lo = 0 and H_max at hi = 1.01 * H_max, so these two targets are returned at an endpoint
+    (no warning needed); a target beyond the reachable range falls back to the nearest endpoint with a warning."""
+    H_max = 5
+    u = np.random.default_rng(1).random(4096)
+    len_fn = lambda t: np.minimum(recalib.horizon_thresholds(t, u), H_max)
+    scores = np.full((4096, H_max), float(H_max))
+    thr, warning = recalib.matched_threshold(len_fn, target, scores)
+    assert thr == (0.0 if target == 0.0 else pytest.approx(1.01 * H_max))
+    assert warning is None and abs(len_fn(thr).mean() - target) <= 0.05
+    beyond = -1.0 if target == 0.0 else H_max + 1.0
+    thr, warning = recalib.matched_threshold(len_fn, beyond, scores)
+    assert thr == (0.0 if target == 0.0 else pytest.approx(1.01 * H_max)) and "fell back" in warning
 
 
 @pytest.mark.parametrize("kind, kwargs, missing", [

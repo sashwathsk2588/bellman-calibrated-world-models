@@ -22,9 +22,13 @@ refit on train segments and recalibrated on held-out ones (for every arm), `err_
 `err_threshold_rel * std(real 1-step held-out targets)`, and each arm's gate is rebuilt:
 
     ours / no_support          calibrated_bellman at err_threshold (with / without support)
-    fixed / base               fixed signal at +inf (with / without support)
-    ensemble / pixel / no_calib threshold matched to the mean length the `ours` rule gives on the same
-                               MATCH_BATCH dataset start states (pixel fits its own head + calibrator)
+    base                       fixed signal at +inf (no support): always runs to H_max
+    fixed / ensemble / pixel / no_calib
+                               threshold matched to the mean length the `ours` rule gives on the same
+                               MATCH_BATCH dataset start states (pixel fits its own head + calibrator).
+                               `fixed` (with support) uses the `horizon` signal: each imagined rollout gets
+                               an integer horizon floor(t) + (u < frac(t)) with u ~ U[0, 1) drawn per
+                               rollout, so the mean horizon tracks the matched t continuously
 """
 import logging
 import math
@@ -55,7 +59,7 @@ AGENT_HIDDEN = 256  # architecture constants (not in Config, like bcwm.teacher.i
 AGENT_LAYERS = 2
 LAMBDA_FLOOR = 1e-6  # guards bc_alpha / mean|Q| against an exactly-zero critic
 
-_MATCHED = ("ensemble", "calibrated_pixel", "raw_bellman")
+_MATCHED = ("ensemble", "calibrated_pixel", "raw_bellman", "horizon")
 _KINDS = ("fixed", "calibrated_bellman") + _MATCHED
 
 
@@ -212,7 +216,7 @@ ARMS = {
     "ours": ArmSpec("ours", True, "calibrated_bellman"),
     "ensemble": ArmSpec("ensemble", True, "ensemble"),
     "pixel": ArmSpec("pixel", True, "calibrated_pixel"),
-    "fixed": ArmSpec("fixed", True, "fixed"),
+    "fixed": ArmSpec("fixed", True, "horizon"),
     "no_support": ArmSpec("no_support", False, "calibrated_bellman"),
     "no_calib": ArmSpec("no_calib", True, "raw_bellman"),
 }
@@ -259,6 +263,8 @@ def _refit(cfg: Config, arm: ArmSpec, wm, p: AgentParams, train_eps, heldout_eps
         signal = StopSignal(kind="ensemble", ens=ens)
     elif kind == "raw_bellman":
         signal = StopSignal(kind="raw_bellman", head=head)
+    elif kind == "horizon":
+        signal = StopSignal(kind="horizon")
     else:
         p_head, p_calib = recalib.fit_estimator(cfg, wm, target_value, p, train_segs, held_segs, "pixel", k_pix)
         signal = StopSignal(kind="calibrated_pixel", head=p_head, calib=p_calib)
@@ -270,14 +276,19 @@ def _refit(cfg: Config, arm: ArmSpec, wm, p: AgentParams, train_eps, heldout_eps
     arm_support = support if arm.use_support else None
 
     def lengths(sig, thr, sup):
-        return np.asarray(recalib.rollout_lengths(wm, act, target_value, p, sig, jnp.float32(thr), sup,
-                                                  start, k_roll, cfg))
+        return np.asarray(recalib.rollout_lengths(wm, act, target_value, p, sig, jnp.asarray(thr, jnp.float32),
+                                                  sup, start, k_roll, cfg))
 
+    if kind == "horizon":  # fractional t -> per-rollout integer horizons; u is fixed within this refit
+        u_match = match_rng.random(recalib.MATCH_BATCH)
+        arm_lengths = lambda t: lengths(signal, recalib.horizon_thresholds(t, u_match), arm_support)
+    else:
+        arm_lengths = lambda t: lengths(signal, t, arm_support)
     target = float(lengths(ours, err_thr, support).mean())
     scores = recalib.rollout_scores(wm, act, p, signal, start, k_roll, cfg.H_max)
-    thr, warning = recalib.matched_threshold(lambda t: lengths(signal, t, arm_support), target, scores)
+    thr, warning = recalib.matched_threshold(arm_lengths, target, scores)
     info["target_mean_len"] = target
-    info["matched_mean_len"] = float(lengths(signal, thr, arm_support).mean())
+    info["matched_mean_len"] = float(arm_lengths(thr).mean())
     if warning:
         log.warning("arm %s: %s", arm.name, warning)
         info["warnings"].append(warning)
@@ -316,6 +327,9 @@ def train_agent(cfg: Config, arm: ArmSpec, wm: WMParams, train_eps: list[dict], 
     state = init_train_state(cfg, k_init, train_lat.feat.shape[-1], train_lat.action.shape[-1])
     gate_support = support if arm.use_support else None
     gate: Optional[_Gate] = None
+    # Horizon jitter has its own generator (derived from k_seed, never the shared `rng`), so it cannot
+    # shift the real-batch stream that arms of one seed share.
+    horizon_rng = np.random.default_rng(int(jax.random.randint(jax.random.fold_in(k_seed, 1), (), 0, 2 ** 31 - 1)))
     sums, n_steps, n_img = {}, 0, 0
     for i in range(cfg.agent_steps):
         imagine = i >= cfg.warmup_steps
@@ -325,7 +339,11 @@ def train_agent(cfg: Config, arm: ArmSpec, wm: WMParams, train_eps: list[dict], 
         real = real_batch(train_lat, rng.integers(0, n, cfg.batch_real))
         if imagine:
             start = jax.tree_util.tree_map(jnp.asarray, take(train_lat, rng.integers(0, n, cfg.batch_img)).start)
-            state, m = train_step(state, wm, real, start, gate.signal, jnp.float32(gate.threshold), gate_support,
+            if arm.signal_kind == "horizon":
+                thr = jnp.asarray(recalib.horizon_thresholds(gate.threshold, horizon_rng.random(cfg.batch_img)))
+            else:
+                thr = jnp.float32(gate.threshold)
+            state, m = train_step(state, wm, real, start, gate.signal, thr, gate_support,
                                   jax.random.fold_in(k_loop, i), cfg=cfg, imagine=True)
         else:
             state, m = train_step(state, wm, real, None, None, jnp.float32(0.0), None,

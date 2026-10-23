@@ -75,7 +75,7 @@ def test_arm_presets_are_exactly_the_brief():
         "ours": ArmSpec("ours", True, "calibrated_bellman"),
         "ensemble": ArmSpec("ensemble", True, "ensemble"),
         "pixel": ArmSpec("pixel", True, "calibrated_pixel"),
-        "fixed": ArmSpec("fixed", True, "fixed"),
+        "fixed": ArmSpec("fixed", True, "horizon"),
         "no_support": ArmSpec("no_support", False, "calibrated_bellman"),
         "no_calib": ArmSpec("no_calib", True, "raw_bellman"),
     }
@@ -322,8 +322,10 @@ def test_every_arm_trains_300_steps_with_finite_losses(world, small_calib, name)
         assert isinstance(ctx.head, HeadParams) and isinstance(ctx.calib, ConformalCalibrator)
         assert 0.0 <= ctx.mean_len <= cfg.H_max and 0.0 <= ctx.zero_len_frac <= 1.0
         assert ctx.threshold is not None and not math.isnan(ctx.threshold)
-        if name in ("base", "fixed"):
+        if name == "base":
             assert ctx.threshold == math.inf
+        if name == "fixed":
+            assert 0.0 <= ctx.threshold <= 1.01 * cfg.H_max and "target_mean_len" in ctx.metrics
         if name in ("ours", "no_support"):
             assert ctx.threshold == pytest.approx(ctx.metrics["err_threshold"])
         if name in ("ensemble", "pixel", "no_calib"):
@@ -378,6 +380,67 @@ def test_same_seed_arms_draw_identical_real_batches(world, small_calib, monkeypa
         streams[name] = idx_seen
     assert len(streams["ours"]) == len(streams["ensemble"]) == 300
     for a, b in zip(streams["ours"], streams["ensemble"]):
+        np.testing.assert_array_equal(a, b)
+
+
+def _tiny_cfg(world):
+    return replace(world.cfg, agent_steps=30, warmup_steps=12, refit_every=10, ckpt_every=10)
+
+
+def test_fixed_arm_logs_match_quality(world, small_calib):
+    seen = []
+    train_agent(_tiny_cfg(world), ARMS["fixed"], world.wm, world.train, world.held, world.support, None, KEY(0),
+                lambda s, p, c: seen.append((s, c)), latents=(world.train_lat, world.held_lat))
+    ctx = seen[-1][1]
+    assert "target_mean_len" in ctx.metrics and "matched_mean_len" in ctx.metrics
+    assert ctx.threshold is not None and math.isfinite(ctx.threshold)
+    assert abs(ctx.metrics["matched_mean_len"] - ctx.metrics["target_mean_len"]) <= 0.05 or ctx.metrics["warnings"]
+
+
+def test_fixed_arm_refit_matches_the_ours_mean_length(world, small_calib, monkeypatch):
+    """As for the other matched arms, with err_threshold pinned at the median calibrated score so the
+    target is interior; the horizon threshold is then a continuous t with that mean length."""
+    monkeypatch.setattr(recalib, "MATCH_BATCH", 256)
+    cfg, p = world.cfg, _state(world).params
+    lat = (world.train, world.held, world.train_lat, world.held_lat)
+    ours = td3bc._refit(cfg, ARMS["ours"], world.wm, p, *lat, world.support, world.ens,
+                        np.random.default_rng(0), KEY(3))
+    scores = recalib.rollout_scores(world.wm, act, p, ours.signal, _starts(world, 256), KEY(4), cfg.H_max)
+    monkeypatch.setattr(recalib, "err_threshold", lambda *a: float(np.median(np.asarray(scores))))
+    gate = td3bc._refit(cfg, ARMS["fixed"], world.wm, p, *lat, world.support, world.ens,
+                        np.random.default_rng(0), KEY(3))
+    assert gate.signal.kind == "horizon"
+    target = gate.info["target_mean_len"]
+    assert 0.0 < target < cfg.H_max and gate.info["warnings"] == []
+    assert abs(gate.info["matched_mean_len"] - target) <= 0.05
+    assert 0.0 < gate.threshold < 1.01 * cfg.H_max
+
+
+def test_base_arm_still_runs_full_horizon(world, small_calib):
+    seen = []
+    train_agent(_tiny_cfg(world), ARMS["base"], world.wm, world.train, world.held, world.support, None, KEY(0),
+                lambda s, p, c: seen.append(c), latents=(world.train_lat, world.held_lat))
+    assert ARMS["base"].signal_kind == "fixed" and ARMS["base"].use_support is False
+    ctx = seen[-1]
+    assert ctx.threshold == math.inf and ctx.mean_len == world.cfg.H_max and ctx.zero_len_frac == 0.0
+
+
+def test_horizon_draws_do_not_shift_real_batches(world, small_calib, monkeypatch):
+    """The `fixed` arm draws per-rollout horizon jitter every imagined step and start states at every
+    refit; none of that may touch the shared `rng`, so `fixed` and `ours` see identical real batches."""
+    cfg = _tiny_cfg(world)
+    streams = {}
+    real = td3bc.real_batch
+    for name in ("ours", "fixed"):
+        idx_seen = []
+        with monkeypatch.context() as m:  # a plain undo() would also revert the small_calib patches
+            m.setattr(td3bc, "real_batch",
+                      lambda lat, idx, _s=idx_seen: (_s.append(np.array(idx)), real(lat, idx))[1])
+            train_agent(cfg, ARMS[name], world.wm, world.train, world.held, world.support, world.ens, KEY(0),
+                        lambda *a: None, latents=(world.train_lat, world.held_lat))
+        streams[name] = idx_seen
+    assert len(streams["ours"]) == len(streams["fixed"]) == cfg.agent_steps
+    for a, b in zip(streams["ours"], streams["fixed"]):
         np.testing.assert_array_equal(a, b)
 
 

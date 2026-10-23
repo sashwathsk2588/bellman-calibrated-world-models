@@ -16,7 +16,7 @@ from dataclasses import dataclass, fields, replace
 GROUPS: dict[str, tuple[str, ...]] = {
     "common": ("image", "action_repeat", "gamma", "heldout_frac"),
     "teacher": ("expectile", "iql_temperature", "teacher_steps", "teacher_batch",
-                "teacher_lr", "shift_pad", "teacher_tau"),
+                "teacher_lr", "shift_pad", "teacher_tau", "frame_stack"),
     "world_model": ("deter", "stoch", "classes", "hidden", "wm_batch", "seq_len",
                     "wm_steps", "wm_lr", "kl_balance", "kl_free", "w_image", "w_reward",
                     "w_rank", "n_candidates", "perturb_sigma", "rank_margin", "rank_temp"),
@@ -55,6 +55,7 @@ class Config:
     teacher_lr: float = 3e-4
     shift_pad: int = 4
     teacher_tau: float = 0.005
+    frame_stack: int = 3  # frames per teacher input; one frame carries no velocity
     # world_model
     deter: int = 512
     stoch: int = 32

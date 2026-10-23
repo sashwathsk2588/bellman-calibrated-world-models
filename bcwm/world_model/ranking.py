@@ -11,6 +11,12 @@ Alignment (Dreamer convention, see bcwm.types): the action taken at `image[t]` i
 For t = 0 .. T-2 the state is `image[t]` / `post_feat[t]` and its logged action is `action[t + 1]`;
 the last timestep has no next action and is dropped.
 
+Frame stacking: the teacher scores a stack of the last `cfg.frame_stack` frames (see bcwm.data.frames),
+built from the sequence with `stack_window_frames`. A window usually starts mid-episode, so a state with
+fewer than `frame_stack` frames of history in the window (`full` False) has no trustworthy teacher
+input. Such a state forms no pairs: its candidates are masked out, the always-supported logged action
+included.
+
 The teacher scores and the support mask are constants with respect to the world-model params
 (`stop_gradient`); only `q_wm` (and through it the posterior features) receives gradient.
 """
@@ -19,6 +25,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from bcwm.config import Config
+from bcwm.data.frames import stack_window_frames
 from bcwm.data.vd4rl import all_transitions
 from bcwm.support.knn import KnnSupport, support_key
 from bcwm.teacher.iql import TeacherParams, teacher_feat, teacher_q_from_feat
@@ -52,17 +59,18 @@ def pairwise_rank_loss(q_wm, q_t, mask, margin, temp):
 
 def fit_teacher_support(teacher: TeacherParams, train_eps: list[dict], heldout_eps: list[dict],
                         cfg: Config, chunk: int = FEAT_CHUNK) -> KnnSupport:
-    """kNN support over keys `support_key(teacher_feat(image), action)` of every real transition in
+    """kNN support over keys `support_key(teacher_feat(stacked image), action)` of every real transition in
     `train_eps` (the index) and `heldout_eps` (the threshold), with the action columns weighted by
     `cfg.support_action_weight`. Runs eagerly; teacher features are extracted `chunk` transitions at a
     time, since datasets have 100k-200k frames."""
-    return KnnSupport.fit(_teacher_keys(teacher, train_eps, chunk), _teacher_keys(teacher, heldout_eps, chunk),
+    return KnnSupport.fit(_teacher_keys(teacher, train_eps, chunk, cfg),
+                          _teacher_keys(teacher, heldout_eps, chunk, cfg),
                           cfg.pca_dim, cfg.knn_k, cfg.quantile, action_dim=train_eps[0]["action"].shape[-1],
                           action_weight=cfg.support_action_weight)
 
 
-def _teacher_keys(teacher: TeacherParams, eps: list[dict], chunk: int) -> np.ndarray:
-    tb = all_transitions(eps)
+def _teacher_keys(teacher: TeacherParams, eps: list[dict], chunk: int, cfg: Config) -> np.ndarray:
+    tb = all_transitions(eps, cfg.frame_stack)
     out = []
     for i in range(0, len(tb.action), chunk):
         f = teacher_feat(teacher, jnp.asarray(tb.image[i:i + chunk]))
@@ -77,7 +85,9 @@ def make_rank_fn(teacher: TeacherParams, teacher_support: KnnSupport, cfg: Confi
     sg = jax.lax.stop_gradient
 
     def rank_fn(p, post_feat, batch, key):
-        image = jnp.asarray(batch.image)[:, :-1]                   # state t = 0 .. T-2
+        stacked, full = stack_window_frames(jnp.asarray(batch.image), jnp.asarray(batch.is_first),
+                                            cfg.frame_stack)
+        image = stacked[:, :-1]                                    # state t = 0 .. T-2
         logged = jnp.asarray(batch.action, jnp.float32)[:, 1:]     # action taken at image[t]
         B, T1 = logged.shape[:2]
         A = logged.shape[-1]
@@ -89,6 +99,7 @@ def make_rank_fn(teacher: TeacherParams, teacher_support: KnnSupport, cfg: Confi
         q_t = sg(teacher_q_from_feat(teacher, t_feat, cand_flat))
         in_sup = sg(teacher_support.in_support(support_key(t_feat, cand_flat)))
         mask = in_sup.reshape(B * T1, n_cand).at[:, 0].set(True)   # the logged action is always supported
+        mask = mask & full[:, :-1].reshape(B * T1, 1)              # no full history: no valid pairs
 
         state = post_feat[:, :-1].reshape(B * T1, 1, -1)
         q_wm = q_head(p, jnp.broadcast_to(state, (B * T1, n_cand, state.shape[-1])),

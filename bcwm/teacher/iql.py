@@ -9,7 +9,13 @@ Design choices:
 - Q and V use *separate* conv encoders. V's expectile loss therefore cannot reshape the Q
   encoder whose output (`teacher_feat`) feeds the Phase 1 kNN support check.
 - Targets: Polyak-averaged copy of the Q encoder and both Q heads (`cfg.teacher_tau`).
-- `random_shift` is applied independently to `image` and `next_image` each update.
+- `random_shift` is applied independently to `image` and `next_image` each update. It draws one offset
+  per stack, so the `cfg.frame_stack` frames of an input shift together.
+
+Frame stacking: one frame carries no velocity, so every teacher input is the last `cfg.frame_stack`
+frames of the episode on the channel axis, uint8 [B, 64, 64, 3 * frame_stack] oldest to newest (see
+bcwm.data.frames). `train_teacher` draws stacked transitions, and `teacher_feat` / `teacher_q` expect
+stacked images. The first frame of an episode repeats to fill the stack.
 """
 from functools import partial
 from typing import Any, NamedTuple
@@ -77,7 +83,7 @@ _NET = _TeacherNet()
 
 
 def init_teacher(cfg: Config, key, action_dim: int) -> TeacherState:
-    img = jnp.zeros((1, cfg.image, cfg.image, 3), jnp.uint8)
+    img = jnp.zeros((1, cfg.image, cfg.image, 3 * cfg.frame_stack), jnp.uint8)
     online = _NET.init(key, img, jnp.zeros((1, action_dim)))["params"]
     target = {k: online[k] for k in _Q_KEYS}
     tx = optax.adam(cfg.teacher_lr)
@@ -145,7 +151,8 @@ def train_teacher(cfg: Config, train_eps: list[dict], key, log_path=None) -> Tea
     action_dim = train_eps[0]["action"].shape[-1]
     state = init_teacher(cfg, k_init, action_dim)
     for i in range(cfg.teacher_steps):
-        batch = jax.tree_util.tree_map(jnp.asarray, sample_transitions(train_eps, cfg.teacher_batch, rng))
+        batch = jax.tree_util.tree_map(
+            jnp.asarray, sample_transitions(train_eps, cfg.teacher_batch, rng, cfg.frame_stack))
         state, metrics = teacher_update(state, batch, jax.random.fold_in(k_loop, i), cfg=cfg)
         if train_log.should_log(i + 1, cfg.teacher_steps):
             train_log.log_metrics(log_path, "teacher", i + 1, metrics)
@@ -167,5 +174,6 @@ def teacher_q_from_feat(p: TeacherParams, feat, action):
 
 @jax.jit
 def teacher_feat(p: TeacherParams, image):
-    """Q-encoder output that the Q heads consume: f32 [B, F], F = 32 * ENC_DEPTH."""
+    """Q-encoder output that the Q heads consume: f32 [B, F], F = 32 * ENC_DEPTH. `image` is a stack of
+    `cfg.frame_stack` frames, uint8 [B, 64, 64, 3 * frame_stack]."""
     return _NET.apply({"params": p.online}, image, method=_TeacherNet.feat)

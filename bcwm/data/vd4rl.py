@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
+from bcwm.data.frames import stack_episode_frames
 from bcwm.types import SeqBatch, TransBatch
 
 REQUIRED_KEYS = ("image", "action", "reward", "discount", "is_first", "is_last")
@@ -93,24 +94,27 @@ def sample_sequences(eps: list[dict], batch: int, length: int, rng: np.random.Ge
     return SeqBatch(**{k: np.stack(v) for k, v in cols.items()})
 
 
-def _trans(e: dict, idx) -> TransBatch:
+def _trans(e: dict, idx, frame_stack: int = 1) -> TransBatch:
     return TransBatch(
-        image=e["image"][idx], action=e["action"][idx + 1], reward=e["reward"][idx + 1],
-        discount=e["discount"][idx + 1], next_image=e["image"][idx + 1],
+        image=stack_episode_frames(e["image"], idx, frame_stack), action=e["action"][idx + 1],
+        reward=e["reward"][idx + 1], discount=e["discount"][idx + 1],
+        next_image=stack_episode_frames(e["image"], idx + 1, frame_stack),
     )
 
 
-def sample_transitions(eps: list[dict], batch: int, rng) -> TransBatch:
-    """`batch` transitions drawn uniformly (with replacement) over all real transitions."""
+def sample_transitions(eps: list[dict], batch: int, rng, frame_stack: int = 1) -> TransBatch:
+    """`batch` transitions drawn uniformly (with replacement) over all real transitions. `image` and
+    `next_image` are uint8 [batch, H, W, 3 * frame_stack] (see bcwm.data.frames); 1 is a plain frame."""
     counts = np.array([len(e["action"]) - 1 for e in eps])
     flat = rng.integers(0, counts.sum(), size=batch)
     ep_idx = np.searchsorted(np.cumsum(counts), flat, side="right")
     starts = np.concatenate([[0], np.cumsum(counts)[:-1]])
-    parts = [_trans(eps[i], np.array([f - starts[i]])) for i, f in zip(ep_idx, flat)]
+    parts = [_trans(eps[i], np.array([f - starts[i]]), frame_stack) for i, f in zip(ep_idx, flat)]
     return TransBatch(*(np.concatenate(f) for f in zip(*parts)))
 
 
-def all_transitions(eps: list[dict]) -> TransBatch:
-    """Every real transition, in episode order then time order."""
-    parts = [_trans(e, np.arange(len(e["action"]) - 1)) for e in eps]
+def all_transitions(eps: list[dict], frame_stack: int = 1) -> TransBatch:
+    """Every real transition, in episode order then time order. Images are stacked as in
+    `sample_transitions`, per episode, so a stack never crosses an episode boundary."""
+    parts = [_trans(e, np.arange(len(e["action"]) - 1), frame_stack) for e in eps]
     return TransBatch(*(np.concatenate(f) for f in zip(*parts)))

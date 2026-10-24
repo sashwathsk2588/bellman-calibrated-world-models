@@ -21,8 +21,8 @@ GROUPS: dict[str, tuple[str, ...]] = {
                     "wm_steps", "wm_lr", "kl_balance", "kl_free", "w_image", "w_reward",
                     "w_rank", "n_candidates", "perturb_sigma", "rank_margin", "rank_temp"),
     "support": ("pca_dim", "knn_k", "quantile", "support_action_weight"),
-    "calibration": ("H_max", "burn_in", "alpha", "err_threshold_rel", "refit_every", "warmup_steps",
-                    "head_hidden", "head_steps"),
+    "calibration": ("H_max", "burn_in", "alpha", "err_threshold_rel", "refit_every", "rematch_every",
+                    "warmup_steps", "head_hidden", "head_steps"),
     "ensemble": ("n_heads", "ens_steps"),
     "agent": ("agent_steps", "batch_real", "batch_img", "agent_lr", "agent_tau",
               "bc_alpha", "policy_noise", "noise_clip", "policy_delay"),
@@ -87,6 +87,7 @@ class Config:
     alpha: float = 0.1
     err_threshold_rel: float = 0.1
     refit_every: int = 50_000
+    rematch_every: int = 10_000  # matched arms re-match their threshold this often between refits
     warmup_steps: int = 10_000
     head_hidden: int = 256
     head_steps: int = 5_000
@@ -125,7 +126,7 @@ class Config:
             deter=32, stoch=4, classes=4, hidden=32,
             wm_batch=4, seq_len=10, wm_steps=20,
             pca_dim=8, knn_k=3, burn_in=4,
-            refit_every=10, warmup_steps=5, head_hidden=16, head_steps=20,
+            refit_every=10, rematch_every=5, warmup_steps=5, head_hidden=16, head_steps=20,
             ens_steps=20,
             agent_steps=20, batch_real=8, batch_img=8,
             eval_episodes=1, ckpt_every=10,

@@ -34,7 +34,9 @@ GROUPS: dict[str, tuple[str, ...]] = {
 DEPENDS_ON: dict[str, tuple[str, ...]] = {
     "world_model": ("teacher",),  # ranking needs the teacher
     # heads are fitted on the frozen world model's posterior latents, and
-    # train_dyn_ensemble samples with cfg.wm_batch / cfg.seq_len
+    # train_dyn_ensemble samples with cfg.wm_batch / cfg.seq_len. Defence in depth:
+    # the composed key in pipeline.run.cache_keys already embeds wm_id, so this entry
+    # protects a direct cfg.hash("ensemble") caller, not the current pipeline path.
     "ensemble": ("world_model",),
     "agent": ("world_model", "support", "calibration", "ensemble"),
 }

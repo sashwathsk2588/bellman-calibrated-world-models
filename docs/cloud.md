@@ -228,6 +228,9 @@ If you ran the benchmark without `--ledger`, add the row by hand with `CostLedge
 from the provider's billing page. Also add the cost of Step 1-3 (the box was rented while you built the
 image and fetched data) if you want the ledger to match the invoice.
 
+Plan 2 keeps the Phase 3 latents on the GPU when they fit (`agent_device_latents` = 1.0 in `metrics.jsonl`),
+which changes Phase 3 step time, so rerun the Step 4 timing benchmark on Plan 2 code before trusting its projection.
+
 ### Results (fill in on the GPU box; blank = not yet run)
 
 | Item | Value |

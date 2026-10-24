@@ -51,7 +51,7 @@ import numpy as np
 import optax
 
 from bcwm.agent import recalib
-from bcwm.agent.latents import LatentData, encode_episodes, take
+from bcwm.agent.latents import LatentData, device_budget, device_latents, encode_episodes, take
 from bcwm.agent.rollout import ImaginedBatch, imagine_truncated
 from bcwm.calib.estimator import ConformalCalibrator, HeadParams
 from bcwm.config import Config
@@ -339,16 +339,25 @@ def _validate(arm: ArmSpec, support, ens):
 
 
 # --------------------------------------------------------------------------- training loop
+_AUTO = object()  # sentinel: `device_bytes` defaults to `device_budget()`, which None would not express
+
+
 def train_agent(cfg: Config, arm: ArmSpec, wm: WMParams, train_eps: list[dict], heldout_eps: list[dict],
                 support: Optional[KnnSupport], ens: Optional[EnsParams], key,
                 on_checkpoint: Callable[[int, AgentParams, AgentContext], None],
-                latents: Optional[tuple[LatentData, LatentData]] = None) -> AgentParams:
+                latents: Optional[tuple[LatentData, LatentData]] = None,
+                device_bytes: Any = _AUTO) -> AgentParams:
     """Run `cfg.agent_steps` updates for `arm`; `on_checkpoint(steps_done, params, ctx)` fires every
     `cfg.ckpt_every` steps and after the last step. Returns the final params.
 
     `latents=(train_lat, held_lat)` are the frozen-WM encodings of `train_eps` / `heldout_eps`; when
     given they are used as is (so a caller that already encoded them, e.g. to fit the support index,
-    shares exactly the same latents), otherwise they are encoded here."""
+    shares exactly the same latents), otherwise they are encoded here.
+
+    `device_bytes` caps a device copy of `train_lat` (default `device_budget()`; None keeps it on the
+    host). When the copy fits, the per-step real batch and start states are gathered from it with the
+    same `rng` draws in the same order, so batches are identical to the host path. Refits, re-matches
+    and diagnostics always use the host `LatentData`."""
     _validate(arm, support, ens)
     k_tr, k_ho, k_init, k_loop, k_refit, k_seed = jax.random.split(key, 6)
     if latents is None:
@@ -357,6 +366,9 @@ def train_agent(cfg: Config, arm: ArmSpec, wm: WMParams, train_eps: list[dict], 
         train_lat, held_lat = latents
     rng = np.random.default_rng(int(jax.random.randint(k_seed, (), 0, 2 ** 31 - 1)))
     n = len(train_lat.reward)
+    dev_lat = device_latents(train_lat, device_budget() if device_bytes is _AUTO else device_bytes)
+    src = train_lat if dev_lat is None else dev_lat
+    ix = (lambda a: a) if dev_lat is None else jnp.asarray  # host indices -> device indices
     state = init_train_state(cfg, k_init, train_lat.feat.shape[-1], train_lat.action.shape[-1])
     gate_support = support if arm.use_support else None
     gate: Optional[_Gate] = None
@@ -371,9 +383,9 @@ def train_agent(cfg: Config, arm: ArmSpec, wm: WMParams, train_eps: list[dict], 
                           support, ens, rng, jax.random.fold_in(k_refit, i))
         elif imagine and arm.signal_kind in _MATCHED and (i - cfg.warmup_steps) % cfg.rematch_every == 0:
             gate = _rematch(cfg, arm, wm, state.params, gate, train_lat, support, jax.random.fold_in(k_refit, i))
-        real = real_batch(train_lat, rng.integers(0, n, cfg.batch_real))
+        real = real_batch(src, ix(rng.integers(0, n, cfg.batch_real)))
         if imagine:
-            start = jax.tree_util.tree_map(jnp.asarray, take(train_lat, rng.integers(0, n, cfg.batch_img)).start)
+            start = jax.tree_util.tree_map(jnp.asarray, take(src, ix(rng.integers(0, n, cfg.batch_img))).start)
             if arm.signal_kind == "horizon":
                 thr = jnp.asarray(recalib.horizon_thresholds(gate.threshold, horizon_rng.random(cfg.batch_img)))
             else:
@@ -390,6 +402,7 @@ def train_agent(cfg: Config, arm: ArmSpec, wm: WMParams, train_eps: list[dict], 
             metrics = {k: float(sums[k]) / n_steps for k in ("critic_loss", "actor_loss", "real_td", "img_td", "td_target_mean")}
             if not all(np.isfinite(v) for v in metrics.values()):
                 raise FloatingPointError(f"agent training diverged at step {done}: {metrics}")
+            metrics["device_latents"] = float(dev_lat is not None)
             img_mean = lambda k: float(sums[k]) / n_img if n_img else 0.0
             if gate is not None:
                 metrics.update({**gate.info, "warnings": list(gate.info["warnings"])})

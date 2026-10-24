@@ -515,3 +515,35 @@ def test_rematch_recomputes_the_ours_target_under_the_given_params(world, small_
         assert 0.0 < info["target_mean_len"] < cfg.H_max and info["warnings"] == []
         assert abs(info["matched_mean_len"] - info["target_mean_len"]) <= 0.05
         assert math.isfinite(thr)
+
+
+# --------------------------------------------------------------------------- device-resident latents
+def test_device_latents_respects_budget(world):
+    nbytes = sum(x.nbytes for x in jax.tree_util.tree_leaves(world.train_lat))
+    assert latents_mod.device_latents(world.train_lat, nbytes - 1) is None
+    assert latents_mod.device_latents(world.train_lat, None) is None
+    dev = latents_mod.device_latents(world.train_lat, nbytes)
+    assert all(isinstance(x, jax.Array) for x in jax.tree_util.tree_leaves(dev))
+
+
+def test_device_budget_is_none_without_backend_stats(monkeypatch):
+    fake = SimpleNamespace(memory_stats=lambda: None)
+    monkeypatch.setattr(jax, "devices", lambda *a, **k: [fake])
+    assert latents_mod.device_budget() is None
+    fake.memory_stats = lambda: {"bytes_in_use": 1}
+    assert latents_mod.device_budget() is None
+    fake.memory_stats = lambda: {"bytes_limit": 1000}
+    assert latents_mod.device_budget() == pytest.approx(latents_mod.DEVICE_BUDGET_FRAC * 1000)
+
+
+def test_device_path_gives_identical_batches(world):
+    cfg = replace(world.cfg, agent_steps=12, warmup_steps=4, refit_every=1000, ckpt_every=6)
+    out, seen = {}, {}
+    for name, device_bytes in (("host", None), ("device", 10 ** 12)):
+        seen[name] = []
+        out[name] = train_agent(cfg, ARMS["ours"], world.wm, world.train, world.held, world.support, None, KEY(0),
+                                lambda s, p, c, _s=seen[name]: _s.append(c.metrics["device_latents"]),
+                                latents=(world.train_lat, world.held_lat), device_bytes=device_bytes)
+    assert seen == {"host": [0.0, 0.0], "device": [1.0, 1.0]}
+    for x, y in zip(jax.tree_util.tree_leaves(out["host"]), jax.tree_util.tree_leaves(out["device"])):
+        np.testing.assert_array_equal(np.asarray(x), np.asarray(y))

@@ -35,7 +35,8 @@ ARMS = ("ours", "ensemble", "base")   # order matters: `ensemble` reuses the art
 SEEDS = (0, 1, 2)
 MIN_ROWS = 3                          # spearman_ci / rho_diff_ci need at least this many samples
 GATE_SHUT = 0.9                       # an arm whose mean zero_len_frac exceeds this is flagged
-NORMALIZED = ("oracle_bellman_err", "deploy_bellman_err")  # also reported divided by v_scale
+NORMALIZED = ("oracle_bellman_err", "deploy_bellman_err",          # also reported divided by v_scale
+              "oracle_td_residual", "deploy_td_residual")
 DIAG_DIFF_MIN = 0.2                   # diag_win: point estimate must exceed this ...
                                       # ... and the CI's lower end must exceed 0
 
@@ -230,9 +231,9 @@ def _length_table(runs) -> list[str]:
 
 
 def _diag_table(pooled) -> list[str]:
-    """One row per diagnostic metric, then the Bellman errors divided by the row's `v_scale` (the std of
-    real 1-step targets under the checkpoint's value function), so that a value function that grows
-    over training does not by itself drive the correlation. Informational only: the verdict uses the
+    """One row per diagnostic metric, then the Bellman errors and TD residuals divided by the row's
+    `v_scale` (the std of real 1-step targets under the checkpoint's value function), so that a value
+    function that grows over training does not by itself drive the correlation. Informational only: the verdict uses the
     raw `oracle_bellman_err`."""
     pct = int(round(100 * CI_LEVEL))
     lines = [f"| metric | ρ vs gap | {pct}% CI | rows used | rows dropped |", "|---|---|---|---|---|"]

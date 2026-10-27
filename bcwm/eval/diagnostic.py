@@ -15,6 +15,16 @@ warm-up frames, like the rollout start states):
 the same windows. The three errors share one `observe` pass and one imagined step. `deploy_pred_err`
 and `ens_disagreement` are measured at start states filtered over whole held-out episodes (as Phase 3
 imagination starts), under the policy's actions.
+
+`{oracle,deploy}_td_residual` is the critic's own TD residual (Fujimoto et al. 2022's "Bellman error"):
+the mean over real transitions of |min_i Q_i(f, a) - (r + gamma * d * V_targ(f'))|, with the same target
+the critic trains on minus its smoothing noise. It differs from `bellman_err` in what is held fixed and
+what moves: the TD residual evaluates the critic against the real next latent, so it measures how well
+the critic fits the data and does not involve the world model; `bellman_err` holds V fixed and measures
+how far the imagined next latent moves the target r + gamma * d * V(f'), so it is the model-induced
+target error. Logging both lets the paper test whether the critic's residual predicts the gap as well as
+ours does. Oracle: the policy's own evaluation episodes (at the policy's real actions); deploy: the whole
+held-out set (at the logged actions).
 """
 from functools import partial
 
@@ -24,8 +34,8 @@ import numpy as np
 from scipy import stats
 
 from bcwm.agent import recalib
-from bcwm.agent.latents import encode_episodes, take
-from bcwm.agent.td3bc import act, target_value
+from bcwm.agent.latents import LatentData, encode_episodes, take
+from bcwm.agent.td3bc import act, q_min, target_value
 from bcwm.calib.errors import ErrInputs, open_loop_errors_all
 from bcwm.calib.estimator import predict_error
 from bcwm.config import Config
@@ -37,11 +47,12 @@ from bcwm.world_model.rssm import feat
 N_SEGMENTS = 2048    # K = 1 windows per population (drawn with replacement)
 N_START_EPS = 16     # held-out episodes filtered for imagination start states
 N_STARTS = 1024      # start states for deploy_pred_err / ens_disagreement
+TD_CHUNK = 8192      # transitions per eager critic call in `td_residual` (bounds device memory)
 CI_LEVEL = 0.90
 
 KEYS = ("oracle_pixel_err", "oracle_latent_err", "oracle_bellman_err", "oracle_pred_err",
         "deploy_pixel_err", "deploy_latent_err", "deploy_bellman_err", "deploy_pred_err",
-        "ens_disagreement")
+        "ens_disagreement", "oracle_td_residual", "deploy_td_residual")
 
 
 @partial(jax.jit, static_argnames=("burn_in",))
@@ -68,13 +79,33 @@ def _one_step_metrics(cfg: Config, wm, agent, ctx, eps: list[dict], rng, key) ->
     return out
 
 
+def td_residual(agent, lat: LatentData, gamma: float) -> float:
+    """Mean over the transitions of `lat` of |min_i Q_i(f, a) - (r + gamma * discount * V_targ(f'))|, the
+    critic's TD residual on real transitions (no smoothing noise, no world model). `lat` is processed in
+    chunks of `TD_CHUNK`; the mean is over all transitions."""
+    n = len(lat.reward)
+    if n == 0:
+        raise ValueError("td_residual needs at least one transition")
+    total = 0.0
+    for s in range(0, n, TD_CHUNK):
+        sl = slice(s, s + TD_CHUNK)
+        f, a = jnp.asarray(lat.feat[sl]), jnp.asarray(lat.action[sl])
+        y = jnp.asarray(lat.reward[sl]) + gamma * jnp.asarray(lat.discount[sl]) * target_value(
+            agent, jnp.asarray(lat.next_feat[sl]))
+        total += float(jnp.abs(q_min(agent, f, a) - y).sum())
+    return total / n
+
+
 def checkpoint_metrics(cfg: Config, wm, agent, ctx, ens, eval_result: EvalResult, heldout_eps: list[dict],
-                       key) -> dict[str, float]:
+                       key, held_lat: LatentData | None = None) -> dict[str, float]:
     """The diagnostic row for one checkpoint (see the module docstring); exactly the keys in `KEYS`.
 
     `oracle_pred_err` / `deploy_pred_err` (mean calibrated upper bound, the latter over k = 1..H_max
     along imagined policy rollouts) are NaN while `ctx.head` is None, `ens_disagreement` is NaN when
-    `ens` is None. `ctx.head` / `ctx.calib` are the Bellman pair.
+    `ens` is None. `ctx.head` / `ctx.calib` are the Bellman pair. `deploy_td_residual` uses `held_lat`
+    (the encoded held-out set) when given and otherwise encodes `heldout_eps` under its own key split;
+    `oracle_td_residual` encodes `eval_result.episodes`. Those two key splits are appended (`fold_in`) so
+    every other metric is unchanged by them.
     """
     if not eval_result.episodes:
         raise ValueError("eval_result has no episodes")
@@ -88,6 +119,12 @@ def checkpoint_metrics(cfg: Config, wm, agent, ctx, ens, eval_result: EvalResult
     out.update({f"deploy_{k}": v for k, v in deploy.items()})
     out["ens_disagreement"] = float("nan")
     out["deploy_pred_err"] = float("nan")
+    k_enc_oracle, k_enc_held = jax.random.fold_in(key, 5), jax.random.fold_in(key, 6)
+    if held_lat is None:
+        held_lat = encode_episodes(wm, heldout_eps, k_enc_held)
+    out["oracle_td_residual"] = td_residual(agent, encode_episodes(wm, eval_result.episodes, k_enc_oracle),
+                                            cfg.gamma)
+    out["deploy_td_residual"] = td_residual(agent, held_lat, cfg.gamma)
     if ens is None and ctx.head is None:
         return {k: out[k] for k in KEYS}
 

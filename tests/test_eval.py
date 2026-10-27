@@ -205,7 +205,7 @@ def _ctx(head=None, calib=None):
 
 EXPECTED_KEYS = {"oracle_pixel_err", "oracle_latent_err", "oracle_bellman_err", "oracle_pred_err",
                  "deploy_pixel_err", "deploy_latent_err", "deploy_bellman_err", "deploy_pred_err",
-                 "ens_disagreement"}
+                 "ens_disagreement", "oracle_td_residual", "deploy_td_residual"}
 
 
 def test_checkpoint_metrics_returns_exactly_the_key_set_and_finite_values(cfg, wm, agent, world, small_sets):
@@ -213,9 +213,7 @@ def test_checkpoint_metrics_returns_exactly_the_key_set_and_finite_values(cfg, w
                              world.held, KEY(7))
     assert set(out) == EXPECTED_KEYS
     assert all(isinstance(v, float) and np.isfinite(v) for v in out.values()), out
-    for k in ("oracle_pixel_err", "oracle_latent_err", "oracle_bellman_err", "oracle_pred_err",
-              "deploy_pixel_err", "deploy_latent_err", "deploy_bellman_err", "deploy_pred_err",
-              "ens_disagreement"):
+    for k in EXPECTED_KEYS:
         assert out[k] > 0, k
     again = checkpoint_metrics(cfg, wm, agent, _ctx(world.head, world.calib), world.ens, world.result,
                                world.held, KEY(7))
@@ -234,6 +232,66 @@ def test_unavailable_metrics_are_nan_but_keys_are_kept(cfg, wm, agent, world, sm
     assert np.isnan(no_ens["ens_disagreement"]) and np.isfinite(no_ens["deploy_pred_err"])
     no_head = checkpoint_metrics(cfg, wm, agent, _ctx(), world.ens, world.result, world.held, KEY(7))
     assert np.isnan(no_head["deploy_pred_err"]) and np.isfinite(no_head["ens_disagreement"])
+
+
+def _fake_lat(n=5, gamma_d=1.0):
+    from bcwm.agent.latents import LatentData
+    return LatentData(None, np.zeros((n, 3), np.float32), np.zeros((n, ACTION_DIM), np.float32),
+                      np.full(n, 0.25, np.float32), np.full(n, gamma_d, np.float32), np.zeros((n, 3), np.float32))
+
+
+def test_td_residual_is_zero_for_a_consistent_critic(monkeypatch):
+    """Q = r + gamma * d * V exactly, so the critic's own TD residual vanishes."""
+    gamma = 0.9
+    rng = np.random.default_rng(0)
+    lat = _fake_lat(7)._replace(reward=rng.normal(size=7).astype(np.float32),
+                                discount=np.array([1, 1, 0, 1, 0, 1, 1], np.float32),
+                                next_feat=rng.normal(size=(7, 3)).astype(np.float32))
+    v = lambda p, f: jnp.sum(f, axis=-1)
+    monkeypatch.setattr(diagnostic, "target_value", v)
+    # Q(f, a) is looked up by row: the fake critic returns r + gamma * d * V(f')
+    q = jnp.asarray(lat.reward + gamma * lat.discount * np.asarray(v(None, lat.next_feat)))
+    monkeypatch.setattr(diagnostic, "q_min", lambda p, f, a: q)
+    assert diagnostic.td_residual(None, lat, gamma) == 0.0
+
+
+def test_td_residual_known_value(monkeypatch):
+    """Q = 1, V = 0, r = 0.25 -> |1 - 0.25| = 0.75 on every transition."""
+    monkeypatch.setattr(diagnostic, "q_min", lambda p, f, a: jnp.ones(f.shape[0]))
+    monkeypatch.setattr(diagnostic, "target_value", lambda p, f: jnp.zeros(f.shape[0]))
+    assert diagnostic.td_residual(None, _fake_lat(), 0.99) == pytest.approx(0.75)
+
+
+def test_td_residual_chunks_do_not_change_the_mean(monkeypatch):
+    """Chunking is a memory bound only: the mean is over all transitions, not a mean of chunk means."""
+    monkeypatch.setattr(diagnostic, "q_min", lambda p, f, a: jnp.ones(f.shape[0]))
+    monkeypatch.setattr(diagnostic, "target_value", lambda p, f: jnp.zeros(f.shape[0]))
+    lat = _fake_lat(10)._replace(reward=np.arange(10, dtype=np.float32) / 10)
+    expect = np.abs(1 - lat.reward).mean()
+    monkeypatch.setattr(diagnostic, "TD_CHUNK", 4)
+    assert diagnostic.td_residual(None, lat, 0.99) == pytest.approx(float(expect))
+
+
+def test_td_residual_uses_the_real_critic(cfg, wm, agent, world):
+    """End to end on a real agent: finite, positive, and equal to the formula on the whole latent set."""
+    from bcwm.agent.td3bc import q_min, target_value
+    lat = encode_episodes(wm, world.held[:2], KEY(9))
+    got = diagnostic.td_residual(agent, lat, cfg.gamma)
+    f, a = jnp.asarray(lat.feat), jnp.asarray(lat.action)
+    y = jnp.asarray(lat.reward) + cfg.gamma * jnp.asarray(lat.discount) * target_value(agent, jnp.asarray(lat.next_feat))
+    assert got == pytest.approx(float(jnp.abs(q_min(agent, f, a) - y).mean()), rel=1e-5) and got > 0
+
+
+def test_checkpoint_metrics_reuses_passed_held_latents_and_leaves_other_metrics_unchanged(
+        cfg, wm, agent, world, small_sets):
+    base = checkpoint_metrics(cfg, wm, agent, _ctx(world.head, world.calib), world.ens, world.result,
+                              world.held, KEY(7))
+    held_lat = encode_episodes(wm, world.held, KEY(11))
+    out = checkpoint_metrics(cfg, wm, agent, _ctx(world.head, world.calib), world.ens, world.result,
+                             world.held, KEY(7), held_lat=held_lat)
+    assert out["deploy_td_residual"] == pytest.approx(diagnostic.td_residual(agent, held_lat, cfg.gamma))
+    others = set(EXPECTED_KEYS) - {"deploy_td_residual"}
+    assert {k: out[k] for k in others} == {k: base[k] for k in others}  # new key splits are appended
 
 
 def test_oracle_pixel_error_matches_a_direct_open_loop_computation(cfg, wm, agent, world, small_sets, monkeypatch):

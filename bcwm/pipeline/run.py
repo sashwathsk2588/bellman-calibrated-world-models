@@ -228,7 +228,7 @@ def run_arm(cfg: Config, arm: str, task: str, dataset: str, seed: int, data_root
             result = evaluate(cfg, task, wm, agent, seed * 1000 + step // cfg.ckpt_every, cfg.eval_episodes,
                               env_factory)
             diag = checkpoint_metrics(cfg, wm, agent, ctx, ens, result, held_eps,
-                                      jax.random.fold_in(_key(seed, "checkpoint"), step))
+                                      jax.random.fold_in(_key(seed, "checkpoint"), step), held_lat=held_lat)
             row = {"arm": arm, "task": task, "dataset": dataset, "seed": seed, "step": step,
                    "score": result.score, "gap": result.gap, "start_q": result.start_q,
                    "v_scale": recalib.value_scale(cfg, target_value, agent, held_lat), "mean_len": ctx.mean_len,

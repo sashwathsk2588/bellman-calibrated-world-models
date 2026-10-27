@@ -275,6 +275,20 @@ def runs(tmp_path_factory):
 
 
 @pytest.mark.slow
+def test_checkpoint_rows_carry_td_residual(runs):
+    """The critic's own TD residual (Fujimoto comparison) is logged, finite and non-negative, on every row."""
+    from bcwm.eval.diagnostic import KEYS
+    assert {"oracle_td_residual", "deploy_td_residual"} <= set(KEYS)
+    out, *_ = runs
+    summary = out["ours"][0]
+    rows = [json.loads(l) for l in (summary.out_dir / "metrics.jsonl").read_text().splitlines()]
+    assert rows
+    for row in rows:
+        for k in ("oracle_td_residual", "deploy_td_residual"):
+            assert isinstance(row[k], float) and math.isfinite(row[k]) and row[k] >= 0, (k, row[k])
+
+
+@pytest.mark.slow
 def test_ours_runs_all_phases_fast_and_logs_checkpoints(runs):
     out, tmp, _, cfg = runs
     summary, built, seconds = out["ours"]

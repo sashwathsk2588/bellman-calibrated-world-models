@@ -161,6 +161,22 @@ def test_report_adds_v_scale_normalized_bellman_correlations_but_decides_on_the_
     assert "ρ(oracle_bellman_err, gap) − ρ(oracle_latent_err, gap)" in text
 
 
+def test_pilot_report_lists_td_residual(tmp_path):
+    """Both TD-residual keys get a raw row and a v_scale-normalized row; the decision statistic is unchanged."""
+    from bcwm.eval.diagnostic import spearman_ci
+    assert {"oracle_td_residual", "deploy_td_residual"} <= set(KEYS) and {
+        "oracle_td_residual", "deploy_td_residual"} <= set(pilot.NORMALIZED)
+    text = make_report(tmp_path)
+    runs = pilot.load_runs(tmp_path / "runs")
+    rows = [r for arm in ARMS for seed in range(3) for r in runs[(arm, seed)]]
+    for k in ("oracle_td_residual", "deploy_td_residual"):
+        assert any(l.startswith(f"| {k} |") for l in text.splitlines()), k
+        line = next(l for l in text.splitlines() if l.startswith(f"| {k} / v_scale |"))
+        rho = spearman_ci([r[k] / r["v_scale"] for r in rows], [r["gap"] for r in rows])[0]
+        assert f"| {rho:.3f} |" in line
+    assert "ρ(oracle_bellman_err, gap) − ρ(oracle_latent_err, gap)" in text
+
+
 def test_report_normalized_rows_drop_rows_without_a_positive_v_scale(tmp_path):
     text = make_report(tmp_path, ours={"v_scale": None}, base={"v_scale": 0.0})
     line = next(l for l in text.splitlines() if l.startswith("| oracle_bellman_err / v_scale |"))

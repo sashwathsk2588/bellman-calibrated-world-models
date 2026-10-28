@@ -39,6 +39,22 @@ def test_teacher_update_runs_and_outputs_have_documented_shapes(synthetic_datase
                                                         jax.tree_util.tree_leaves(new_state.params.online)))
 
 
+def test_teacher_update_folds_unfolded_stacks_on_device():
+    """An unfolded [B, k, H, W, 3] batch (what train_teacher feeds) gives bit-identical updates to the
+    host-folded [B, H, W, 3k] batch."""
+    cfg = replace(Config.tiny(), frame_stack=3)
+    folded = _batch(cfg, n=8)
+    unfolded = folded._replace(**{f: jnp.moveaxis(getattr(folded, f).reshape(8, 64, 64, 3, 3), 3, 1)
+                                  for f in ("image", "next_image")})
+    assert unfolded.image.shape == (8, 3, 64, 64, 3)
+    state = init_teacher(cfg, jax.random.PRNGKey(0), action_dim=2)
+    s1, m1 = teacher_update(state, folded, jax.random.PRNGKey(1), cfg=cfg)
+    s2, m2 = teacher_update(state, unfolded, jax.random.PRNGKey(1), cfg=cfg)
+    for a, b in zip(jax.tree_util.tree_leaves(s1.params), jax.tree_util.tree_leaves(s2.params)):
+        np.testing.assert_array_equal(a, b)
+    assert {k: float(v) for k, v in m1.items()} == {k: float(v) for k, v in m2.items()}
+
+
 def test_target_is_polyak_average_of_new_online():
     cfg = replace(Config.tiny(), teacher_tau=0.25)
     batch = _batch(cfg)

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from bcwm.data.frames import stack_episode_frames
+from bcwm.data.frames import gather_episode_frames, stack_episode_frames
 from bcwm.types import SeqBatch, TransBatch
 
 REQUIRED_KEYS = ("image", "action", "reward", "discount", "is_first", "is_last")
@@ -94,23 +94,36 @@ def sample_sequences(eps: list[dict], batch: int, length: int, rng: np.random.Ge
     return SeqBatch(**{k: np.stack(v) for k, v in cols.items()})
 
 
-def _trans(e: dict, idx, frame_stack: int = 1) -> TransBatch:
+def _trans(e: dict, idx, frame_stack: int = 1, fold: bool = True) -> TransBatch:
+    stack = stack_episode_frames if fold else gather_episode_frames
     return TransBatch(
-        image=stack_episode_frames(e["image"], idx, frame_stack), action=e["action"][idx + 1],
+        image=stack(e["image"], idx, frame_stack), action=e["action"][idx + 1],
         reward=e["reward"][idx + 1], discount=e["discount"][idx + 1],
-        next_image=stack_episode_frames(e["image"], idx + 1, frame_stack),
+        next_image=stack(e["image"], idx + 1, frame_stack),
     )
 
 
-def sample_transitions(eps: list[dict], batch: int, rng, frame_stack: int = 1) -> TransBatch:
+def sample_transitions(eps: list[dict], batch: int, rng, frame_stack: int = 1, fold: bool = True) -> TransBatch:
     """`batch` transitions drawn uniformly (with replacement) over all real transitions. `image` and
-    `next_image` are uint8 [batch, H, W, 3 * frame_stack] (see bcwm.data.frames); 1 is a plain frame."""
+    `next_image` are uint8 [batch, H, W, 3 * frame_stack] (see bcwm.data.frames); 1 is a plain frame.
+
+    `fold=False` skips the host-side channel interleave and returns the gathered frames as uint8
+    [batch, frame_stack, H, W, 3] (oldest first) for the caller to fold on the device with
+    `bcwm.data.frames.fold_frames`; the same draws, and the folded result is bit-identical to `fold=True`.
+    The interleave dominates host sampling time at frame_stack > 1, so the teacher's loop uses this."""
     counts = np.array([len(e["action"]) - 1 for e in eps])
     flat = rng.integers(0, counts.sum(), size=batch)
     ep_idx = np.searchsorted(np.cumsum(counts), flat, side="right")
-    starts = np.concatenate([[0], np.cumsum(counts)[:-1]])
-    parts = [_trans(eps[i], np.array([f - starts[i]]), frame_stack) for i, f in zip(ep_idx, flat)]
-    return TransBatch(*(np.concatenate(f) for f in zip(*parts)))
+    local = flat - np.concatenate([[0], np.cumsum(counts)[:-1]])[ep_idx]    # time index inside its episode
+    out = None
+    for i in np.unique(ep_idx):                       # one vectorized gather per episode; rows keep draw order
+        pos = np.flatnonzero(ep_idx == i)
+        part = _trans(eps[i], local[pos], frame_stack, fold)
+        if out is None:
+            out = [np.empty((batch,) + f.shape[1:], f.dtype) for f in part]
+        for o, f in zip(out, part):
+            o[pos] = f
+    return TransBatch(*out)
 
 
 def all_transitions(eps: list[dict], frame_stack: int = 1) -> TransBatch:

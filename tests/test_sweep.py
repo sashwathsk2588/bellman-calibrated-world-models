@@ -328,12 +328,6 @@ def test_cli_tiny_launch_does_not_reuse_the_real_pilot_runs(tmp_path, fake_run_a
     assert seen["pilot_root"] is None and seen["tiny"] is True
 
 
-def test_cli_report_is_not_implemented_yet(capsys):
-    script = _load_script()
-    assert script.main(["report", "--sweep", "main"]) == 2
-    assert "Task 9" in capsys.readouterr().err
-
-
 # --------------------------------------------------------------------------- end to end
 @pytest.mark.slow
 def test_tiny_launch_end_to_end(tmp_path, monkeypatch):

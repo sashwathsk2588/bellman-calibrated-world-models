@@ -148,6 +148,64 @@ class Config:
         return hashlib.sha1(blob.encode()).hexdigest()[:10]
 
 
+#: Fields a recovery tool may lower to fit a run into less GPU memory. Every one of them is in a hash
+#: group, so overriding any of them changes the affected phase hashes: an overridden run is a *different*
+#: artifact, not a resumption of the original (see `apply_overrides`).
+BATCH_FIELDS: tuple[str, ...] = ("teacher_batch", "wm_batch", "batch_real", "batch_img", "seq_len")
+
+
+def _coerce(name: str, ann: str, raw: str):
+    """Coerce the string `raw` to the type named by the annotation `ann` of field `name`."""
+    if "bool" in ann:
+        if raw.lower() not in ("true", "false"):
+            raise ValueError(f"override {name}={raw!r} must be true or false")
+        return raw.lower() == "true"
+    if "int" in ann and "float" not in ann:
+        return int(raw)
+    if "float" in ann:
+        try:
+            return float(raw)
+        except ValueError:
+            if "str" in ann:  # e.g. support_action_weight: float | str ("balanced")
+                return raw
+            raise
+    return raw
+
+
+def parse_overrides(items) -> dict:
+    """Parse `["wm_batch=8", "batch_real=64"]` into `{"wm_batch": 8, "batch_real": 64}`.
+
+    Each value is coerced with the annotated type of the `Config` field, so ints stay ints and a hash
+    payload does not drift between a CLI override and a literal `replace`. Raises `KeyError` for an
+    unknown field and `ValueError` for a malformed item or an uncoercible value.
+    """
+    types = {f.name: f.type for f in fields(Config)}
+    out: dict = {}
+    for item in items:
+        name, sep, raw = str(item).partition("=")
+        name, raw = name.strip(), raw.strip()
+        if not sep or not name or not raw:
+            raise ValueError(f"malformed override {item!r}; expected FIELD=VALUE")
+        if name not in types:
+            raise KeyError(f"unknown Config field {name!r}; known: {sorted(types)}")
+        ann = types[name]
+        out[name] = _coerce(name, ann if isinstance(ann, str) else getattr(ann, "__name__", str(ann)), raw)
+    return out
+
+
+def apply_overrides(cfg: Config, overrides: dict) -> Config:
+    """`replace(cfg, **overrides)` with a positivity check on the sizing fields.
+
+    This lets an operator or a recovery tool lower batch sizes without editing source. It is
+    deliberately *not* a resume: the overridden fields are hashed, so the run writes to new cache keys
+    and its results are not comparable with runs at the original sizes.
+    """
+    for name, value in overrides.items():
+        if name in BATCH_FIELDS and (not isinstance(value, int) or isinstance(value, bool) or value < 1):
+            raise ValueError(f"{name} must be a positive int, got {value!r}")
+    return replace(cfg, **overrides)
+
+
 def _canonical(value):
     """Numerically equal values (1, 1.0, np.int64(1)) hash identically."""
     if isinstance(value, numbers.Real):

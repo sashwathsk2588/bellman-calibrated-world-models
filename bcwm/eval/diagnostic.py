@@ -4,6 +4,9 @@ The paper asks whether Bellman-target error predicts policy failure (the overest
 pixel or latent next-state error. `checkpoint_metrics` is the raw data for that: for one checkpoint it
 returns the three error kinds on two populations plus the estimator's own prediction and the ensemble
 disagreement, and `spearman_ci` / `rho_diff_ci` do the correlation analysis across checkpoints.
+`spearman_ci_clustered` / `rho_diff_ci_clustered` are the same statistics with a bootstrap over whole runs:
+checkpoints pooled from one run are correlated, so resampling rows gives CIs that are too tight. The pilot
+verdict keeps its pre-registered row bootstrap; the clustered CIs are reported alongside it.
 
 Populations (all 1-step errors come from K = 1 windows of length `cfg.burn_in + 2`, evaluated with
 `open_loop_errors_all(burn_in=cfg.burn_in)`, so the start state is a posterior filtered over `burn_in`
@@ -192,5 +195,53 @@ def rho_diff_ci(x1, x2, y, n_boot: int = 2000, seed: int = 0) -> tuple[float, fl
     draws = np.empty(n_boot)
     for b in range(n_boot):
         idx = rng.integers(0, n, n)
+        draws[b] = _rank_corr(x1[idx], y[idx]) - _rank_corr(x2[idx], y[idx])
+    return (_rank_corr(x1, y) - _rank_corr(x2, y), *_percentile_ci(draws))
+
+
+def _cluster_rows(groups, n: int) -> list[np.ndarray]:
+    """Row indices of each unique label in `groups` (any hashable labels, length `n`), in first-seen order."""
+    labels = list(np.asarray(groups, dtype=object).reshape(-1))
+    if len(labels) != n:
+        raise ValueError(f"groups must have the same length as the data, got {len(labels)} labels for {n} rows")
+    rows: dict = {}
+    for i, g in enumerate(labels):
+        rows.setdefault(g, []).append(i)
+    if len(rows) < 2:
+        raise ValueError(f"need at least 2 groups to resample runs, got {len(rows)}")
+    return [np.asarray(v) for v in rows.values()]
+
+
+def _cluster_draws(rng: np.random.Generator, clusters: list[np.ndarray]) -> np.ndarray:
+    """Row indices of one cluster resample: len(clusters) clusters drawn with replacement, rows concatenated
+    (a cluster drawn twice contributes its rows twice)."""
+    picks = rng.integers(0, len(clusters), len(clusters))
+    return np.concatenate([clusters[k] for k in picks])
+
+
+def spearman_ci_clustered(x, y, groups, n_boot: int = 2000, seed: int = 0) -> tuple[float, float, float]:
+    """(rho, lo, hi): like `spearman_ci`, but the bootstrap resamples whole runs. `groups` labels each row's
+    run (any hashable labels, one per row); each draw picks as many runs as there are unique labels, with
+    replacement, and keeps every picked run's rows together. Checkpoints from one run are correlated, so a
+    row bootstrap's CI is too tight. The point estimate is the plain rank correlation on all rows."""
+    x, y = _as_samples(x, y)
+    clusters = _cluster_rows(groups, x.size)
+    rng = np.random.default_rng(seed)
+    draws = np.empty(n_boot)
+    for b in range(n_boot):
+        idx = _cluster_draws(rng, clusters)
+        draws[b] = _rank_corr(x[idx], y[idx])
+    return (_rank_corr(x, y), *_percentile_ci(draws))
+
+
+def rho_diff_ci_clustered(x1, x2, y, groups, n_boot: int = 2000, seed: int = 0) -> tuple[float, float, float]:
+    """(diff, lo, hi) for rho(x1, y) - rho(x2, y): `rho_diff_ci` with the run-level resampling of
+    `spearman_ci_clustered`; each draw's run selection is shared by x1, x2 and y."""
+    x1, x2, y = _as_samples(x1, x2, y)
+    clusters = _cluster_rows(groups, y.size)
+    rng = np.random.default_rng(seed)
+    draws = np.empty(n_boot)
+    for b in range(n_boot):
+        idx = _cluster_draws(rng, clusters)
         draws[b] = _rank_corr(x1[idx], y[idx]) - _rank_corr(x2[idx], y[idx])
     return (_rank_corr(x1, y) - _rank_corr(x2, y), *_percentile_ci(draws))

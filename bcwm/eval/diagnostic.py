@@ -23,9 +23,9 @@ imagination starts), under the policy's actions.
 the mean over real transitions of |min_i Q_i(f, a) - (r + gamma * d * V_targ(f'))|, with the same target
 the critic trains on minus its smoothing noise. It differs from `bellman_err` in what is held fixed and
 what moves: the TD residual evaluates the critic against the real next latent, so it measures how well
-the critic fits the data and does not involve the world model; `bellman_err` holds V fixed and measures
-how far the imagined next latent moves the target r + gamma * d * V(f'), so it is the model-induced
-target error. Logging both lets the paper test whether the critic's residual predicts the gap as well as
+the critic fits the data. It uses the world model's posterior latents (the encoder) but no imagined step;
+`bellman_err` holds V fixed and measures how far the imagined next latent moves the target
+r + gamma * d * V(f'), so it is the model-induced target error. Logging both lets the paper test whether the critic's residual predicts the gap as well as
 ours does. Oracle: the policy's own evaluation episodes (at the policy's real actions); deploy: the whole
 held-out set (at the logged actions).
 """
@@ -84,7 +84,7 @@ def _one_step_metrics(cfg: Config, wm, agent, ctx, eps: list[dict], rng, key) ->
 
 def td_residual(agent, lat: LatentData, gamma: float) -> float:
     """Mean over the transitions of `lat` of |min_i Q_i(f, a) - (r + gamma * discount * V_targ(f'))|, the
-    critic's TD residual on real transitions (no smoothing noise, no world model). `lat` is processed in
+    critic's TD residual on real transitions (no smoothing noise, no imagined step). `lat` is processed in
     chunks of `TD_CHUNK`; the mean is over all transitions."""
     n = len(lat.reward)
     if n == 0:

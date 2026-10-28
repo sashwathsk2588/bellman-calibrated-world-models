@@ -17,7 +17,8 @@ from bcwm.calib.estimator import ConformalCalibrator, fit_error_head
 from bcwm.config import Config
 from bcwm.data.vd4rl import load_episodes, split_episodes
 from bcwm.envs.dmc import normalized_score
-from bcwm.eval.diagnostic import checkpoint_metrics, rho_diff_ci, spearman_ci
+from bcwm.eval.diagnostic import (checkpoint_metrics, rho_diff_ci, rho_diff_ci_clustered, spearman_ci,
+                                  spearman_ci_clustered)
 from bcwm.eval.evaluate import EvalResult, evaluate
 from bcwm.stopping import train_dyn_ensemble
 from bcwm.types import SeqBatch
@@ -71,6 +72,62 @@ def test_rho_diff_ci_is_zero_for_identical_predictors():
     x, y = rng.normal(size=80), rng.normal(size=80)
     diff, lo, hi = rho_diff_ci(x, x, y, n_boot=200)
     assert diff == 0.0 and lo == 0.0 and hi == 0.0
+
+
+def _runs(n_runs=6, per_run=5, seed=5):
+    """Checkpoints pooled from `n_runs` runs: x, y and string run labels like the study's."""
+    rng = np.random.default_rng(seed)
+    groups = np.repeat([f"ours/cheetah_run/medium/{i}" for i in range(n_runs)], per_run)
+    return rng.normal(size=n_runs * per_run), rng.normal(size=n_runs * per_run), groups
+
+
+def test_clustered_point_estimate_equals_row_estimate():
+    x, y, groups = _runs()
+    assert spearman_ci_clustered(x, y, groups, n_boot=100)[0] == spearman_ci(x, y, n_boot=100)[0]
+
+
+def test_clustered_ci_is_wider_when_rows_are_duplicated_within_runs():
+    rng = np.random.default_rng(6)
+    x6, y6 = rng.normal(size=6), rng.normal(size=6)
+    x, y, groups = np.repeat(x6, 10), np.repeat(y6, 10), np.repeat(np.arange(6), 10)
+    _, lo_r, hi_r = spearman_ci(x, y, n_boot=500)
+    _, lo_c, hi_c = spearman_ci_clustered(x, y, groups, n_boot=500)
+    assert hi_c - lo_c > hi_r - lo_r
+
+
+def test_clustered_needs_two_groups():
+    x, y, _ = _runs()
+    with pytest.raises(ValueError, match="2 groups"):
+        spearman_ci_clustered(x, y, np.zeros(x.size, int))
+    with pytest.raises(ValueError, match="2 groups"):
+        rho_diff_ci_clustered(x, x, y, ["only"] * x.size)
+
+
+def test_clustered_rejects_bad_inputs():
+    x, y, groups = _runs()
+    with pytest.raises(ValueError, match="length"):
+        spearman_ci_clustered(x, y, groups[:-1])
+    with pytest.raises(ValueError, match="NaN"):
+        spearman_ci_clustered(np.where(np.arange(x.size) == 0, np.nan, x), y, groups)
+
+
+def test_clustered_ci_is_deterministic_in_seed_and_brackets_rho():
+    x, y, groups = _runs(seed=7)
+    a = spearman_ci_clustered(x, y, groups, 200, seed=4)
+    assert a == spearman_ci_clustered(x, y, groups, 200, seed=4)
+    assert a != spearman_ci_clustered(x, y, groups, 200, seed=5)
+    assert a[1] <= a[2]
+
+
+def test_clustered_diff_uses_paired_draws():
+    x, y, groups = _runs(seed=8)
+    assert rho_diff_ci_clustered(x, x, y, groups, n_boot=200) == (0.0, 0.0, 0.0)
+
+
+def test_clustered_diff_point_estimate_equals_row_estimate():
+    rng = np.random.default_rng(9)
+    x1, x2, y, groups = *(rng.normal(size=(3, 30))), np.repeat(np.arange(6), 5)
+    assert rho_diff_ci_clustered(x1, x2, y, groups, n_boot=50)[0] == rho_diff_ci(x1, x2, y, n_boot=50)[0]
 
 
 # --------------------------------------------------------------------------- fake environment

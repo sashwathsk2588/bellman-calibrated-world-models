@@ -7,7 +7,7 @@ import pytest
 
 from bcwm.config import Config
 from bcwm.data.vd4rl import all_transitions, load_episodes
-from bcwm.teacher.iql import (expectile_loss, init_teacher, q_loss_fn, td_target, teacher_feat,
+from bcwm.teacher.iql import (ENC_DEPTH, expectile_loss, init_teacher, q_loss_fn, td_target, teacher_feat,
                               teacher_q, teacher_q_from_feat, teacher_update, train_teacher, v_loss_fn)
 
 
@@ -20,23 +20,39 @@ def _batch(cfg, n=None, seed=0):
     n = n or cfg.teacher_batch
     rng = np.random.default_rng(seed)
     return TransBatch(
-        image=jnp.asarray(rng.integers(0, 256, (n, 64, 64, 3), dtype=np.uint8)),
+        image=jnp.asarray(rng.integers(0, 256, (n, 64, 64, 3 * cfg.frame_stack), dtype=np.uint8)),
         action=jnp.asarray(rng.uniform(-1, 1, (n, 2)), jnp.float32),
         reward=jnp.asarray(rng.normal(size=n), jnp.float32), discount=jnp.ones((n,), jnp.float32),
-        next_image=jnp.asarray(rng.integers(0, 256, (n, 64, 64, 3), dtype=np.uint8)),
+        next_image=jnp.asarray(rng.integers(0, 256, (n, 64, 64, 3 * cfg.frame_stack), dtype=np.uint8)),
     )
 
 
 def test_teacher_update_runs_and_outputs_have_documented_shapes(synthetic_dataset):
     cfg = Config.tiny()
     eps = _eps(synthetic_dataset)
-    batch = all_transitions(eps)
+    batch = all_transitions(eps, cfg.frame_stack)
     batch = type(batch)(*(jnp.asarray(f[:cfg.teacher_batch]) for f in batch))
     state = init_teacher(cfg, jax.random.PRNGKey(0), action_dim=2)
     new_state, metrics = teacher_update(state, batch, jax.random.PRNGKey(1), cfg=cfg)
     assert all(np.isfinite(float(v)) for v in metrics.values())
     assert any(not np.array_equal(a, b) for a, b in zip(jax.tree_util.tree_leaves(state.params.online),
                                                         jax.tree_util.tree_leaves(new_state.params.online)))
+
+
+def test_teacher_update_folds_unfolded_stacks_on_device():
+    """An unfolded [B, k, H, W, 3] batch (what train_teacher feeds) gives bit-identical updates to the
+    host-folded [B, H, W, 3k] batch."""
+    cfg = replace(Config.tiny(), frame_stack=3)
+    folded = _batch(cfg, n=8)
+    unfolded = folded._replace(**{f: jnp.moveaxis(getattr(folded, f).reshape(8, 64, 64, 3, 3), 3, 1)
+                                  for f in ("image", "next_image")})
+    assert unfolded.image.shape == (8, 3, 64, 64, 3)
+    state = init_teacher(cfg, jax.random.PRNGKey(0), action_dim=2)
+    s1, m1 = teacher_update(state, folded, jax.random.PRNGKey(1), cfg=cfg)
+    s2, m2 = teacher_update(state, unfolded, jax.random.PRNGKey(1), cfg=cfg)
+    for a, b in zip(jax.tree_util.tree_leaves(s1.params), jax.tree_util.tree_leaves(s2.params)):
+        np.testing.assert_array_equal(a, b)
+    assert {k: float(v) for k, v in m1.items()} == {k: float(v) for k, v in m2.items()}
 
 
 def test_target_is_polyak_average_of_new_online():
@@ -62,17 +78,27 @@ def test_target_is_polyak_average_of_new_online():
 def test_teacher_accessors_shapes(synthetic_dataset):
     cfg = Config.tiny()
     p = init_teacher(cfg, jax.random.PRNGKey(0), action_dim=2).params
-    img = all_transitions(_eps(synthetic_dataset)).image[:5]
+    img = all_transitions(_eps(synthetic_dataset), cfg.frame_stack).image[:5]
     q = teacher_q(p, img, jnp.zeros((5, 2)))
     f = teacher_feat(p, img)
     assert q.shape == (5,) and q.dtype == jnp.float32
     assert f.ndim == 2 and f.shape[0] == 5 and f.dtype == jnp.float32
 
 
+def test_teacher_feat_accepts_stacked_images():
+    cfg = Config.tiny()
+    assert cfg.frame_stack == 3
+    p = init_teacher(cfg, jax.random.PRNGKey(0), action_dim=2).params
+    img = np.random.default_rng(0).integers(0, 256, (4, 64, 64, 9), dtype=np.uint8)
+    f = teacher_feat(p, img)
+    assert f.shape == (4, 32 * ENC_DEPTH) and f.dtype == jnp.float32
+    assert teacher_q(p, img, jnp.zeros((4, 2))).shape == (4,)
+
+
 def test_teacher_q_from_feat_equals_teacher_q(synthetic_dataset):
     cfg = Config.tiny()
     p = init_teacher(cfg, jax.random.PRNGKey(3), action_dim=2).params
-    img = all_transitions(_eps(synthetic_dataset)).image[:6]
+    img = all_transitions(_eps(synthetic_dataset), cfg.frame_stack).image[:6]
     a = jnp.asarray(np.random.default_rng(0).uniform(-1, 1, (6, 2)), jnp.float32)
     np.testing.assert_array_equal(np.asarray(teacher_q_from_feat(p, teacher_feat(p, img), a)),
                                   np.asarray(teacher_q(p, img, a)))
@@ -151,10 +177,10 @@ def test_q_fits_constant_reward_on_terminal_batch():
     from bcwm.types import TransBatch
     n = 16
     batch = TransBatch(
-        image=jnp.asarray(rng.integers(0, 256, (n, 64, 64, 3), dtype=np.uint8)),
+        image=jnp.asarray(rng.integers(0, 256, (n, 64, 64, 3 * cfg.frame_stack), dtype=np.uint8)),
         action=jnp.asarray(rng.uniform(-1, 1, (n, 2)), jnp.float32),
         reward=jnp.full((n,), 3.0), discount=jnp.zeros((n,)),
-        next_image=jnp.asarray(rng.integers(0, 256, (n, 64, 64, 3), dtype=np.uint8)),
+        next_image=jnp.asarray(rng.integers(0, 256, (n, 64, 64, 3 * cfg.frame_stack), dtype=np.uint8)),
     )
     state = init_teacher(cfg, jax.random.PRNGKey(0), action_dim=2)
     first = None
@@ -167,8 +193,9 @@ def test_q_fits_constant_reward_on_terminal_batch():
 @pytest.mark.slow
 def test_teacher_ranks_by_synthetic_reward(synthetic_dataset):
     eps = load_episodes(synthetic_dataset, 2, expected_len=None)
-    p = train_teacher(Config.tiny(), eps, jax.random.PRNGKey(0))
-    img = all_transitions(eps).image[:64]
+    cfg = Config.tiny()
+    p = train_teacher(cfg, eps, jax.random.PRNGKey(0))
+    img = all_transitions(eps, cfg.frame_stack).image[:64]
     q_near = teacher_q(p, img, jnp.full((64, 2), 0.5))
     q_far = teacher_q(p, img, jnp.full((64, 2), -0.9))
     assert (q_near > q_far).mean() > 0.8
@@ -180,7 +207,7 @@ def test_teacher_ranking_is_robust_with_more_steps(synthetic_dataset):
     the ranking is reliable, so this guards against the learning signal silently breaking."""
     eps = _eps(synthetic_dataset)
     cfg = replace(Config.tiny(), teacher_steps=200)
-    img = all_transitions(eps).image[:64]
+    img = all_transitions(eps, cfg.frame_stack).image[:64]
     for seed in (1, 2):
         p = train_teacher(cfg, eps, jax.random.PRNGKey(seed))
         q_near = teacher_q(p, img, jnp.full((64, 2), 0.5))

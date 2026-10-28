@@ -22,9 +22,22 @@ refit on train segments and recalibrated on held-out ones (for every arm), `err_
 `err_threshold_rel * std(real 1-step held-out targets)`, and each arm's gate is rebuilt:
 
     ours / no_support          calibrated_bellman at err_threshold (with / without support)
-    fixed / base               fixed signal at +inf (with / without support)
-    ensemble / pixel / no_calib threshold matched to the mean length the `ours` rule gives on the same
-                               MATCH_BATCH dataset start states (pixel fits its own head + calibrator)
+    no_rank                    the `ours` gate (calibrated_bellman, with support) on the unranked world model
+                               that `base` trains (`ArmSpec.ranked = False`)
+    base                       fixed signal at +inf (no support): always runs to H_max
+    fixed / ensemble / pixel / no_calib
+                               threshold matched to the mean length the `ours` rule gives on the same
+                               MATCH_BATCH dataset start states (pixel fits its own head + calibrator).
+                               `fixed` (with support) uses the `horizon` signal: each imagined rollout gets
+                               an integer horizon floor(t) + (u < frac(t)) with u ~ U[0, 1) drawn per
+                               rollout, so the mean horizon tracks the matched t continuously
+
+Re-matching: the policy drifts between refits, so the matched arms (the four above) also re-match their
+threshold every `rematch_every` steps counted from `warmup_steps`, on steps that are not refit steps. A
+re-match recomputes the `ours` target length under the current params with the gate's current head,
+calibrator and `err_threshold` (all unchanged until the next refit), then searches the arm's threshold
+against it again (`_match`, shared with the refit); `info["rematches"]` counts them since the last
+refit. Its keys come from `fold_in(k_refit, step)` and it never draws from the shared `rng`.
 """
 import logging
 import math
@@ -40,7 +53,7 @@ import numpy as np
 import optax
 
 from bcwm.agent import recalib
-from bcwm.agent.latents import LatentData, encode_episodes, take
+from bcwm.agent.latents import LatentData, device_budget, device_latents, encode_episodes, take
 from bcwm.agent.rollout import ImaginedBatch, imagine_truncated
 from bcwm.calib.estimator import ConformalCalibrator, HeadParams
 from bcwm.config import Config
@@ -55,7 +68,7 @@ AGENT_HIDDEN = 256  # architecture constants (not in Config, like bcwm.teacher.i
 AGENT_LAYERS = 2
 LAMBDA_FLOOR = 1e-6  # guards bc_alpha / mean|Q| against an exactly-zero critic
 
-_MATCHED = ("ensemble", "calibrated_pixel", "raw_bellman")
+_MATCHED = ("ensemble", "calibrated_pixel", "raw_bellman", "horizon")
 _KINDS = ("fixed", "calibrated_bellman") + _MATCHED
 
 
@@ -205,16 +218,18 @@ class ArmSpec:
     name: str
     use_support: bool
     signal_kind: str
+    ranked: bool = True  # False: the arm trains on the world model made with `w_rank = 0` (see `run.cache_keys`)
 
 
 ARMS = {
-    "base": ArmSpec("base", False, "fixed"),
+    "base": ArmSpec("base", False, "fixed", ranked=False),
     "ours": ArmSpec("ours", True, "calibrated_bellman"),
     "ensemble": ArmSpec("ensemble", True, "ensemble"),
     "pixel": ArmSpec("pixel", True, "calibrated_pixel"),
-    "fixed": ArmSpec("fixed", True, "fixed"),
+    "fixed": ArmSpec("fixed", True, "horizon"),
     "no_support": ArmSpec("no_support", False, "calibrated_bellman"),
     "no_calib": ArmSpec("no_calib", True, "raw_bellman"),
+    "no_rank": ArmSpec("no_rank", True, "calibrated_bellman", ranked=False),
 }
 
 
@@ -243,12 +258,12 @@ class _Gate(NamedTuple):
 
 def _refit(cfg: Config, arm: ArmSpec, wm, p: AgentParams, train_eps, heldout_eps, train_lat: LatentData,
            held_lat: LatentData, support, ens, rng: np.random.Generator, key) -> _Gate:
-    k_bell, k_pix, k_roll, k_match = jax.random.split(key, 4)
+    k_bell, k_pix, k_match = jax.random.split(key, 3)
     train_segs = recalib.sample_segments(train_eps, recalib.N_SEGMENTS_TRAIN, cfg.H_max, rng, cfg.burn_in)
     held_segs = recalib.sample_segments(heldout_eps, recalib.N_SEGMENTS_HELDOUT, cfg.H_max, rng, cfg.burn_in)
     head, calib = recalib.fit_estimator(cfg, wm, target_value, p, train_segs, held_segs, "bellman", k_bell)
     err_thr = recalib.err_threshold(cfg, target_value, p, held_lat)
-    info = {"err_threshold": err_thr, "warnings": []}
+    info = {"err_threshold": err_thr, "warnings": [], "rematches": 0}
     ours = StopSignal(kind="calibrated_bellman", head=head, calib=calib)
     kind = arm.signal_kind
     if kind == "fixed":
@@ -259,29 +274,62 @@ def _refit(cfg: Config, arm: ArmSpec, wm, p: AgentParams, train_eps, heldout_eps
         signal = StopSignal(kind="ensemble", ens=ens)
     elif kind == "raw_bellman":
         signal = StopSignal(kind="raw_bellman", head=head)
+    elif kind == "horizon":
+        signal = StopSignal(kind="horizon")
     else:
         p_head, p_calib = recalib.fit_estimator(cfg, wm, target_value, p, train_segs, held_segs, "pixel", k_pix)
         signal = StopSignal(kind="calibrated_pixel", head=p_head, calib=p_calib)
-    # Matching start states come from their own generator (derived from this refit's key), not the
-    # shared `rng`: only the matched arms draw them, so drawing from `rng` would desynchronise the
-    # real-batch stream of arms that share a seed.
+    thr, match_info = _match(cfg, arm, wm, p, ours, err_thr, signal, train_lat, support, k_match)
+    info.update(match_info)
+    return _Gate(signal, thr, head, calib, info)
+
+
+def _match(cfg: Config, arm: ArmSpec, wm, p: AgentParams, ours_signal: StopSignal, err_thr: float,
+           signal: StopSignal, train_lat: LatentData, support, key) -> tuple[float, dict]:
+    """Threshold for the matched arm's `signal` whose mean imagined length on MATCH_BATCH dataset start
+    states equals what the `ours` rule (`ours_signal` at `err_thr`, with support) gives under `p`.
+    Returns `(threshold, info)`, info = target_mean_len, matched_mean_len, warnings (this match only).
+
+    Shared by `_refit` and the between-refit re-match, which pass the gate's current head / calibrator
+    inside the signals. For the `horizon` arm the per-rollout uniforms are drawn here from `key`, so the
+    len_fn is a function of `key` alone. Start states (and those uniforms) come from a generator seeded
+    from `key`, never the shared `rng`: only matched arms draw them, so drawing from `rng` would
+    desynchronise the real-batch stream of arms that share a seed."""
+    k_roll, k_match = jax.random.split(key)
     match_rng = np.random.default_rng(int(jax.random.randint(k_match, (), 0, 2 ** 31 - 1)))
     start = take(train_lat, match_rng.integers(0, len(train_lat.reward), recalib.MATCH_BATCH)).start
     arm_support = support if arm.use_support else None
 
     def lengths(sig, thr, sup):
-        return np.asarray(recalib.rollout_lengths(wm, act, target_value, p, sig, jnp.float32(thr), sup,
-                                                  start, k_roll, cfg))
+        return np.asarray(recalib.rollout_lengths(wm, act, target_value, p, sig, jnp.asarray(thr, jnp.float32),
+                                                  sup, start, k_roll, cfg))
 
-    target = float(lengths(ours, err_thr, support).mean())
+    if arm.signal_kind == "horizon":  # fractional t -> per-rollout integer horizons; u fixed within this match
+        u_match = match_rng.random(recalib.MATCH_BATCH)
+        arm_lengths = lambda t: lengths(signal, recalib.horizon_thresholds(t, u_match), arm_support)
+    else:
+        arm_lengths = lambda t: lengths(signal, t, arm_support)
+    target = float(lengths(ours_signal, err_thr, support).mean())
     scores = recalib.rollout_scores(wm, act, p, signal, start, k_roll, cfg.H_max)
-    thr, warning = recalib.matched_threshold(lambda t: lengths(signal, t, arm_support), target, scores)
-    info["target_mean_len"] = target
-    info["matched_mean_len"] = float(lengths(signal, thr, arm_support).mean())
+    thr, warning = recalib.matched_threshold(arm_lengths, target, scores)
+    info = {"target_mean_len": target, "matched_mean_len": float(arm_lengths(thr).mean()), "warnings": []}
     if warning:
         log.warning("arm %s: %s", arm.name, warning)
         info["warnings"].append(warning)
-    return _Gate(signal, thr, head, calib, info)
+    return thr, info
+
+
+def _rematch(cfg: Config, arm: ArmSpec, wm, p: AgentParams, gate: _Gate, train_lat: LatentData, support,
+             key) -> _Gate:
+    """Between-refit re-match: the policy has drifted since the refit, so recompute the `ours` target length
+    under the current params `p` and re-match the arm's threshold to it. The gate's head, calibrator,
+    arm signal (incl. the pixel head / calibrator) and `err_threshold` are the refit's and stay as is.
+    `info["rematches"]` counts re-matches since the refit; the new match's warnings are appended."""
+    ours = StopSignal(kind="calibrated_bellman", head=gate.head, calib=gate.calib)
+    thr, match_info = _match(cfg, arm, wm, p, ours, gate.info["err_threshold"], gate.signal, train_lat, support, key)
+    info = {**gate.info, **match_info, "warnings": gate.info["warnings"] + match_info["warnings"],
+            "rematches": gate.info["rematches"] + 1}
+    return gate._replace(threshold=thr, info=info)
 
 
 def _validate(arm: ArmSpec, support, ens):
@@ -295,16 +343,25 @@ def _validate(arm: ArmSpec, support, ens):
 
 
 # --------------------------------------------------------------------------- training loop
+_AUTO = object()  # sentinel: `device_bytes` defaults to `device_budget()`, which None would not express
+
+
 def train_agent(cfg: Config, arm: ArmSpec, wm: WMParams, train_eps: list[dict], heldout_eps: list[dict],
                 support: Optional[KnnSupport], ens: Optional[EnsParams], key,
                 on_checkpoint: Callable[[int, AgentParams, AgentContext], None],
-                latents: Optional[tuple[LatentData, LatentData]] = None) -> AgentParams:
+                latents: Optional[tuple[LatentData, LatentData]] = None,
+                device_bytes: Any = _AUTO) -> AgentParams:
     """Run `cfg.agent_steps` updates for `arm`; `on_checkpoint(steps_done, params, ctx)` fires every
     `cfg.ckpt_every` steps and after the last step. Returns the final params.
 
     `latents=(train_lat, held_lat)` are the frozen-WM encodings of `train_eps` / `heldout_eps`; when
     given they are used as is (so a caller that already encoded them, e.g. to fit the support index,
-    shares exactly the same latents), otherwise they are encoded here."""
+    shares exactly the same latents), otherwise they are encoded here.
+
+    `device_bytes` caps a device copy of `train_lat` (default `device_budget()`; None keeps it on the
+    host). When the copy fits, the per-step real batch and start states are gathered from it with the
+    same `rng` draws in the same order, so batches are identical to the host path. Refits, re-matches
+    and diagnostics always use the host `LatentData`."""
     _validate(arm, support, ens)
     k_tr, k_ho, k_init, k_loop, k_refit, k_seed = jax.random.split(key, 6)
     if latents is None:
@@ -313,19 +370,31 @@ def train_agent(cfg: Config, arm: ArmSpec, wm: WMParams, train_eps: list[dict], 
         train_lat, held_lat = latents
     rng = np.random.default_rng(int(jax.random.randint(k_seed, (), 0, 2 ** 31 - 1)))
     n = len(train_lat.reward)
+    dev_lat = device_latents(train_lat, device_budget() if device_bytes is _AUTO else device_bytes)
+    src = train_lat if dev_lat is None else dev_lat
+    ix = (lambda a: a) if dev_lat is None else jnp.asarray  # host indices -> device indices
     state = init_train_state(cfg, k_init, train_lat.feat.shape[-1], train_lat.action.shape[-1])
     gate_support = support if arm.use_support else None
     gate: Optional[_Gate] = None
+    # Horizon jitter has its own generator (derived from k_seed, never the shared `rng`), so it cannot
+    # shift the real-batch stream that arms of one seed share.
+    horizon_rng = np.random.default_rng(int(jax.random.randint(jax.random.fold_in(k_seed, 1), (), 0, 2 ** 31 - 1)))
     sums, n_steps, n_img = {}, 0, 0
     for i in range(cfg.agent_steps):
         imagine = i >= cfg.warmup_steps
         if imagine and (i - cfg.warmup_steps) % cfg.refit_every == 0:
             gate = _refit(cfg, arm, wm, state.params, train_eps, heldout_eps, train_lat, held_lat,
                           support, ens, rng, jax.random.fold_in(k_refit, i))
-        real = real_batch(train_lat, rng.integers(0, n, cfg.batch_real))
+        elif imagine and arm.signal_kind in _MATCHED and (i - cfg.warmup_steps) % cfg.rematch_every == 0:
+            gate = _rematch(cfg, arm, wm, state.params, gate, train_lat, support, jax.random.fold_in(k_refit, i))
+        real = real_batch(src, ix(rng.integers(0, n, cfg.batch_real)))
         if imagine:
-            start = jax.tree_util.tree_map(jnp.asarray, take(train_lat, rng.integers(0, n, cfg.batch_img)).start)
-            state, m = train_step(state, wm, real, start, gate.signal, jnp.float32(gate.threshold), gate_support,
+            start = jax.tree_util.tree_map(jnp.asarray, take(src, ix(rng.integers(0, n, cfg.batch_img))).start)
+            if arm.signal_kind == "horizon":
+                thr = jnp.asarray(recalib.horizon_thresholds(gate.threshold, horizon_rng.random(cfg.batch_img)))
+            else:
+                thr = jnp.float32(gate.threshold)
+            state, m = train_step(state, wm, real, start, gate.signal, thr, gate_support,
                                   jax.random.fold_in(k_loop, i), cfg=cfg, imagine=True)
         else:
             state, m = train_step(state, wm, real, None, None, jnp.float32(0.0), None,
@@ -337,6 +406,7 @@ def train_agent(cfg: Config, arm: ArmSpec, wm: WMParams, train_eps: list[dict], 
             metrics = {k: float(sums[k]) / n_steps for k in ("critic_loss", "actor_loss", "real_td", "img_td", "td_target_mean")}
             if not all(np.isfinite(v) for v in metrics.values()):
                 raise FloatingPointError(f"agent training diverged at step {done}: {metrics}")
+            metrics["device_latents"] = float(dev_lat is not None)
             img_mean = lambda k: float(sums[k]) / n_img if n_img else 0.0
             if gate is not None:
                 metrics.update({**gate.info, "warnings": list(gate.info["warnings"])})

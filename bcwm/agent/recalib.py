@@ -118,6 +118,14 @@ def rollout_lengths(wm: WMParams, policy_fn: AgentFn, value_fn: AgentFn, params,
     return out.length
 
 
+def horizon_thresholds(t: float, u: np.ndarray) -> np.ndarray:
+    """Per-rollout integer horizons whose mean is `t`: floor(t) + (u < frac(t)), f32 [B], for uniforms `u`
+    in [0, 1). Paired with the `horizon` signal (score = k, pass iff k <= threshold) a rollout is cut after
+    that many steps, so mean length tracks `t` continuously and bisection converges."""
+    base = np.floor(t)
+    return (base + (np.asarray(u) < t - base)).astype(np.float32)
+
+
 def matched_threshold(len_fn: Callable[[float], Any], target_mean_len: float,
                       scores) -> tuple[float, Optional[str]]:
     """Threshold whose mean rollout length matches `target_mean_len`, searched on

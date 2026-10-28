@@ -13,7 +13,7 @@ import numpy as np
 from bcwm.calib.estimator import ConformalCalibrator, HeadParams, predict_error
 from bcwm.stopping.ensemble import EnsParams, ens_disagreement
 
-Kind = Literal["calibrated_bellman", "calibrated_pixel", "raw_bellman", "ensemble", "fixed"]
+Kind = Literal["calibrated_bellman", "calibrated_pixel", "raw_bellman", "ensemble", "fixed", "horizon"]
 
 # kind -> the fields it needs; every other field must be left out
 _REQUIRED: dict[str, tuple[str, ...]] = {
@@ -22,6 +22,7 @@ _REQUIRED: dict[str, tuple[str, ...]] = {
     "raw_bellman": ("head",),
     "ensemble": ("ens",),
     "fixed": (),
+    "horizon": (),  # score = step index k; the threshold is the (possibly fractional, per-rollout) horizon
 }
 
 
@@ -47,13 +48,15 @@ class StopSignal:
 
     def score(self, f, a, k):
         """f32 [B]; higher = less trustworthy. `k` is the 1-based imagination step (int or int array,
-        1..H_max); the `ensemble` and `fixed` kinds ignore it. jit-safe."""
+        1..H_max); the `ensemble` and `fixed` kinds ignore it and `horizon` returns it. jit-safe."""
         if self.kind in ("calibrated_bellman", "calibrated_pixel"):
             return self.calib.upper(predict_error(self.head, f, a, k), k)
         if self.kind == "raw_bellman":
             return predict_error(self.head, f, a, k)
         if self.kind == "ensemble":
             return ens_disagreement(self.ens, f, a)
+        if self.kind == "horizon":  # a rollout passes step k iff k <= threshold
+            return jnp.broadcast_to(jnp.asarray(k, jnp.float32), jnp.shape(f)[:-1])
         return jnp.zeros(jnp.shape(f)[:-1], jnp.float32)  # fixed
 
 

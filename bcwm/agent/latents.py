@@ -7,7 +7,8 @@ order then time order. Dreamer convention (see bcwm.types): transition t is
 (post_t, action[t+1], reward[t+1], discount[t+1], post_{t+1}).
 
 Real TD batches and imagination start states are sampled from `LatentData`; the Phase-2 support index
-is fit on `support_key(feat, action)` of it. Arrays are host NumPy.
+is fit on `support_key(feat, action)` of it. Arrays are host NumPy; `device_latents` makes an optional
+device copy for the per-step gathers when it fits in `DEVICE_BUDGET_FRAC` of device memory.
 """
 from typing import NamedTuple
 
@@ -18,6 +19,7 @@ from bcwm.types import RSSMState, SeqBatch
 from bcwm.world_model.rssm import WMParams, feat, observe
 
 ENCODE_CHUNK = 16  # episodes per observe call (episodes of equal length are batched together)
+DEVICE_BUDGET_FRAC = 0.3  # the most of the device's bytes_limit a device copy of the latents may use
 
 
 class LatentData(NamedTuple):
@@ -66,3 +68,22 @@ def encode_episodes(wm: WMParams, eps: list[dict], key) -> LatentData:
 def take(lat: LatentData, idx) -> LatentData:
     """The transitions at integer indices `idx` (NumPy fancy indexing on every leaf)."""
     return jax.tree_util.tree_map(lambda x: x[idx], lat)
+
+
+def device_budget() -> int | None:
+    """Bytes a device copy of the latents may use: `DEVICE_BUDGET_FRAC` of the first device's
+    `bytes_limit`, or None when the backend reports no memory stats (CPU)."""
+    stats = jax.devices()[0].memory_stats()
+    if not stats or "bytes_limit" not in stats:
+        return None
+    return int(DEVICE_BUDGET_FRAC * stats["bytes_limit"])
+
+
+def device_latents(lat: LatentData, max_bytes: int | None) -> LatentData | None:
+    """`jax.device_put(lat)` when its total size is at most `max_bytes`; None (stay on host) when it
+    is larger or `max_bytes` is None."""
+    if max_bytes is None:
+        return None
+    if sum(x.nbytes for x in jax.tree_util.tree_leaves(lat)) > max_bytes:
+        return None
+    return jax.device_put(lat)

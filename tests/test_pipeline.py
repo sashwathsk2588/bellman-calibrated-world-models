@@ -19,7 +19,7 @@ import bcwm.pipeline.run as run_mod
 from bcwm.config import Config
 from bcwm.pipeline.artifacts import ArtifactCache
 from bcwm.pipeline.costlog import BudgetExceeded, CostLedger
-from bcwm.pipeline.run import RunSummary, cache_keys, run_arm
+from bcwm.pipeline.run import RunSummary, cache_keys, run_arm, run_stamp
 from bcwm.stopping.ensemble import EnsParams, ens_predict, init_ensemble
 from bcwm.support.knn import KnnSupport
 from bcwm.teacher.iql import init_teacher, teacher_feat, teacher_q
@@ -174,6 +174,49 @@ def test_unranked_world_model_key_ignores_the_support_settings_and_is_shared():
     assert _keys(ranked, "base")["world_model"] != _keys(ranked)["world_model"]
 
 
+def test_no_rank_shares_base_world_model():
+    cfg = replace(Config.tiny(), w_rank=1.0)
+    base, no_rank, ours = _keys(cfg, "base"), _keys(cfg, "no_rank"), _keys(cfg, "ours")
+    assert no_rank["world_model"] == base["world_model"] and no_rank["support"] == base["support"]
+    assert no_rank["world_model"] != ours["world_model"] and no_rank["support"] != ours["support"]
+    assert no_rank["teacher"] == base["teacher"]
+    # the ablation is the same arm as `ours` on an unranked config
+    unranked = replace(cfg, w_rank=0.0)
+    assert no_rank["world_model"] == _keys(unranked, "ours")["world_model"]
+
+
+def test_existing_arms_keep_their_cache_keys():
+    """Choosing the world-model config from `ARMS[arm].ranked` must not move any existing arm's keys."""
+    from bcwm.agent.td3bc import ARMS
+    cfg = replace(Config.tiny(), w_rank=1.0)
+    for arm in ARMS:
+        if arm == "no_rank":
+            continue
+        wm_cfg = replace(cfg, w_rank=0.0) if arm == "base" else cfg
+        ranked = wm_cfg.w_rank > 0
+        wm_id = (wm_cfg.hash("world_model") + (f"-{wm_cfg.hash('support')}" if ranked else "") + "-"
+                 + run_mod._version_tag("world_model", *(("teacher", "support") if ranked else ())))
+        expect = {"teacher": f"{TASK}-{DATASET}-s0-{wm_cfg.hash('teacher')}-{run_mod._version_tag('teacher')}",
+                  "world_model": f"{TASK}-{DATASET}-s0-{wm_id}",
+                  "support": f"{TASK}-{DATASET}-s0-{wm_id}-{cfg.hash('support')}-{run_mod._version_tag('support')}",
+                  "ensemble": f"{TASK}-{DATASET}-s0-{wm_id}-{cfg.hash('ensemble')}-{cfg.hash('calibration')}"
+                              f"-{run_mod._version_tag('ensemble')}"}
+        assert _keys(cfg, arm) == expect, arm
+
+
+def test_run_stamp_covers_the_agent_and_eval_settings_and_the_artifact_versions(monkeypatch):
+    cfg = Config.tiny()
+    stamp = run_stamp(cfg)
+    assert stamp == f"{cfg.hash('agent')}-{cfg.hash('eval')}-{run_mod._version_tag(*run_mod.ARTIFACT_VERSION)}"
+    for change in ({"agent_steps": cfg.agent_steps + 1}, {"ckpt_every": cfg.ckpt_every + 1},
+                   {"eval_episodes": cfg.eval_episodes + 1}, {"knn_k": cfg.knn_k + 1}):   # agent / eval / dependencies
+        assert run_stamp(replace(cfg, **change)) != stamp, change
+    monkeypatch.setitem(run_mod.ARTIFACT_VERSION, "ensemble", run_mod.ARTIFACT_VERSION["ensemble"] + 1)
+    assert run_stamp(cfg) != stamp
+    # the stamp is written into rows only: no cache key depends on it
+    assert all(stamp not in k for k in _keys(cfg).values())
+
+
 def test_ensemble_key_depends_on_head_hidden_and_the_ensemble_fields():
     cfg = Config.tiny()
     for change in ({"head_hidden": cfg.head_hidden + 1}, {"n_heads": cfg.n_heads + 1}, {"ens_steps": cfg.ens_steps + 1}):
@@ -215,7 +258,7 @@ def test_cache_round_trips_teacher_and_ensemble_params_under_jit(tmp_path):
     cache.get_or_build("ensemble", "k", lambda: ens)
     t2 = ArtifactCache(tmp_path).get_or_build("teacher", "k", lambda: pytest.fail("rebuilt"))
     e2 = ArtifactCache(tmp_path).get_or_build("ensemble", "k", lambda: pytest.fail("rebuilt"))
-    image = np.random.default_rng(0).integers(0, 256, (3, 64, 64, 3), dtype=np.uint8)
+    image = np.random.default_rng(0).integers(0, 256, (3, 64, 64, 3 * cfg.frame_stack), dtype=np.uint8)
     action = np.zeros((3, 2), np.float32)
     np.testing.assert_array_equal(teacher_q(t2, image, action), teacher_q(teacher, image, action))
     np.testing.assert_array_equal(teacher_feat(t2, image), teacher_feat(teacher, image))
@@ -231,7 +274,7 @@ def test_run_arm_rejects_an_unknown_arm(tmp_path):
                 env_factory=fake_env_factory, expected_len=None)
 
 
-# One shared set of runs: ours -> ensemble -> base -> (ablation 2) ours with w_rank = 0.
+# One shared set of runs: ours -> ensemble -> base -> no_rank -> (ablation 2) ours with w_rank = 0.
 @pytest.fixture(scope="module")
 def runs(tmp_path_factory):
     tmp = tmp_path_factory.mktemp("pipe")
@@ -268,10 +311,28 @@ def runs(tmp_path_factory):
     go("ours", cfg, "ours")
     go("ensemble", cfg, "ensemble")
     go("base", cfg, "base")
+    go("no_rank", cfg, "no_rank")
     go("ablation2", replace(cfg, w_rank=0.0), "ours")
     mp.undo()
     return out, tmp, ledger, cfg
 
+
+
+@pytest.mark.slow
+def test_checkpoint_rows_carry_td_residual(runs):
+    """The critic's own TD residual (Fujimoto comparison) is logged, finite and non-negative, on every row."""
+    from bcwm.eval.diagnostic import KEYS
+    assert {"oracle_td_residual", "deploy_td_residual"} <= set(KEYS)
+    out, _, _, cfg = runs
+    summary = out["ours"][0]
+    rows = [json.loads(l) for l in (summary.out_dir / "metrics.jsonl").read_text().splitlines()]
+    assert rows
+    for name in ("ours", "ensemble", "base"):      # every arm's rows carry the run's stamp (final review I3)
+        arm_rows = [json.loads(l) for l in (out[name][0].out_dir / "metrics.jsonl").read_text().splitlines()]
+        assert {r["config_stamp"] for r in arm_rows} == {run_stamp(cfg)}
+    for row in rows:
+        for k in ("oracle_td_residual", "deploy_td_residual"):
+            assert isinstance(row[k], float) and math.isfinite(row[k]) and row[k] >= 0, (k, row[k])
 
 
 @pytest.mark.slow
@@ -327,6 +388,20 @@ def test_ablation_2_reuses_the_base_world_model(runs):
     assert built == {"teacher": 0, "world_model": 0, "support": 0, "ensemble": 0}
 
 @pytest.mark.slow
+def test_no_rank_reuses_the_base_world_model_and_support(runs):
+    _, built, _ = runs[0]["no_rank"]
+    assert built == {"teacher": 0, "world_model": 0, "support": 0, "ensemble": 0}
+
+@pytest.mark.slow
+def test_no_rank_gates_like_ours(runs):
+    summary = runs[0]["no_rank"][0]
+    rows = [json.loads(l) for l in (summary.out_dir / "metrics.jsonl").read_text().splitlines()]
+    assert rows[0]["arm"] == "no_rank" and rows[0]["threshold"] is None  # warmup: no gate yet
+    row = rows[1]  # first post-warmup checkpoint (refit at step 15)
+    assert isinstance(row["threshold"], float) and math.isfinite(row["threshold"])
+    assert row["agent_err_threshold"] == row["threshold"]
+
+@pytest.mark.slow
 def test_cache_layout_and_keys(runs):
     _, tmp, _, cfg = runs
     keys = cache_keys(cfg, "ours", TASK, DATASET, 3)
@@ -360,7 +435,7 @@ def test_training_logs_sit_next_to_the_cached_artifacts(runs):
 def test_ledger_has_every_phase_of_every_run(runs):
     _, tmp, ledger, cfg = runs
     rows = (tmp / "ledger.csv").read_text().splitlines()[1:]
-    assert len(rows) == 4 * 4 and ledger.total_usd() >= 0.0
+    assert len(rows) == 5 * 4 and ledger.total_usd() >= 0.0
     assert {r.split(",")[2] for r in rows} == {"phase0_teacher", "phase1_world_model", "phase2_support",
                                                "phase3_agent"}
 

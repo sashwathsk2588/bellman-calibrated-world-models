@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from bcwm.config import Config
+from bcwm.data.frames import stack_window_frames
 from bcwm.data.vd4rl import all_transitions, load_episodes
 from bcwm.support.knn import KnnSupport
 from bcwm.teacher.iql import init_teacher, teacher_feat
@@ -54,7 +55,8 @@ def wm(cfg):
 def support(cfg, teacher):
     """Support over teacher keys of one synthetic batch (every key has the right width)."""
     b = _batch(cfg, seed=3)
-    img = jnp.asarray(b.image.reshape(-1, 64, 64, 3))
+    stacked, _ = stack_window_frames(jnp.asarray(b.image), jnp.asarray(b.is_first), cfg.frame_stack)
+    img = stacked.reshape(-1, 64, 64, 3 * cfg.frame_stack)
     keys = np.concatenate([np.asarray(teacher_feat(teacher, img)), b.action.reshape(-1, ACTION_DIM)], -1)
     return KnnSupport.fit(keys[::2], keys[1::2], cfg.pca_dim, cfg.knn_k, cfg.quantile)
 
@@ -181,9 +183,9 @@ def test_alignment_logged_action_for_state_t_is_action_t_plus_1(cfg, wm, teacher
         seen["q_feat"], seen["q_action"] = np.asarray(f), np.asarray(action)
         return jnp.zeros(f.shape[0])
 
-    def spy_feat(p, image):  # three identifying pixels per image, so the Q input can be traced back
+    def spy_feat(p, image):  # three identifying values per image (its newest frame's last pixel)
         seen["feat_image"] = np.asarray(image)
-        return jnp.asarray(image.reshape(image.shape[0], -1)[:, :3], jnp.float32)
+        return jnp.asarray(image.reshape(image.shape[0], -1)[:, -3:], jnp.float32)
 
     class SpySupport:
         def in_support(self, x):
@@ -208,10 +210,13 @@ def test_alignment_logged_action_for_state_t_is_action_t_plus_1(cfg, wm, teacher
     np.testing.assert_array_equal(seen["key"].reshape(B, T - 1, N, -1)[..., 3:], cand)  # support key tail
     # the state side: image[t], t = 0..T-2, and posterior feat at t (last step dropped)
     imgs = batch.image[:, :-1]
-    np.testing.assert_array_equal(seen["feat_image"].reshape(B, T - 1, 64, 64, 3), imgs)
+    stacked = seen["feat_image"].reshape(B, T - 1, 64, 64, cfg.frame_stack, 3)  # oldest .. newest
+    np.testing.assert_array_equal(stacked[..., -1, :], imgs)                    # newest frame is image[t]
+    np.testing.assert_array_equal(stacked[:, 1:, ..., -2, :], imgs[:, :-1])     # then image[t - 1]
+    np.testing.assert_array_equal(stacked[:, 0, ..., -2, :], imgs[:, 0])        # is_first at t = 0: repeated
     # the teacher Q reuses the state features (no re-encoding per candidate): candidate k of state t
     # gets the features of image[t]
-    img_feat = imgs.reshape(B, T - 1, -1)[..., :3].astype(np.float32)
+    img_feat = imgs.reshape(B, T - 1, -1)[..., -3:].astype(np.float32)
     for k in range(N):
         np.testing.assert_array_equal(seen["q_feat"].reshape(B, T - 1, N, 3)[:, :, k], img_feat)
     np.testing.assert_allclose(seen["wm_feat"].reshape(B, T - 1, N, -1)[:, :, 5], np.asarray(f[:, :-1]))
@@ -223,7 +228,7 @@ def test_fit_teacher_support_uses_teacher_features_of_transitions(cfg, teacher, 
     eps = _eps(synthetic_dataset)
     train, held = eps[:5], eps[5:]
     sup = fit_teacher_support(teacher, train, held, cfg)
-    tb = all_transitions(train)
+    tb = all_transitions(train, cfg.frame_stack)
     f_dim = teacher_feat(teacher, jnp.asarray(tb.image[:2])).shape[-1]
     assert isinstance(sup, KnnSupport)
     assert sup.train_proj.shape[0] == len(tb.action)
@@ -237,6 +242,48 @@ def test_fit_teacher_support_uses_teacher_features_of_transitions(cfg, teacher, 
     # a train key is in support of itself
     key = jnp.concatenate([teacher_feat(teacher, jnp.asarray(tb.image[:8])), jnp.asarray(tb.action[:8])], -1)
     assert bool(sup.in_support(key).all())
+
+
+@pytest.mark.parametrize("k", [1, 3])
+def test_teacher_keys_equal_the_all_transitions_computation(k):
+    """Per-episode keys (stacked `image` only) are exactly what `all_transitions` + chunked features give."""
+    from bcwm.world_model.ranking import _teacher_keys
+    from bcwm.support.knn import support_key
+    cfg_k = replace(Config.tiny(), frame_stack=k)
+    teacher_k = init_teacher(cfg_k, jax.random.PRNGKey(10), ACTION_DIM).params
+    rng = np.random.default_rng(k)
+    eps = [{"image": rng.integers(0, 256, (n, 64, 64, 3), dtype=np.uint8),
+            "action": rng.uniform(-1, 1, (n, ACTION_DIM)).astype(np.float32),
+            "reward": np.zeros(n, np.float32), "discount": np.ones(n, np.float32)} for n in (9, 6, 12)]
+    tb = all_transitions(eps, k)                                  # the old, whole-split computation
+    feat_of = lambda lo, hi: np.asarray(teacher_feat(teacher_k, jnp.asarray(tb.image[lo:hi])))
+    act = np.asarray(jnp.asarray(tb.action, jnp.float32))
+    bounds = [(0, 8), (8, 13), (13, 24)]                          # one forward pass per episode
+    want = np.asarray(support_key(jnp.asarray(np.concatenate([feat_of(*b) for b in bounds])), jnp.asarray(act)))
+    got = _teacher_keys(teacher_k, eps, 2048, cfg_k)              # same batch composition: bit-identical
+    assert got.shape == want.shape == (24, want.shape[1]) and want.shape[1] > ACTION_DIM
+    np.testing.assert_array_equal(got, want)
+    # other chunkings change only float rounding of the conv (batch-size dependent), never the inputs
+    small = _teacher_keys(teacher_k, eps, 4, cfg_k)
+    np.testing.assert_allclose(small, want, rtol=1e-4, atol=1e-5)
+    np.testing.assert_array_equal(small[:, -ACTION_DIM:], act)
+
+
+def test_teacher_keys_never_materialize_the_whole_stacked_split():
+    import tracemalloc
+    from bcwm.world_model.ranking import _teacher_keys
+    cfg3 = replace(Config.tiny(), frame_stack=3)
+    teacher3 = init_teacher(cfg3, jax.random.PRNGKey(10), ACTION_DIM).params
+    rng = np.random.default_rng(0)
+    eps = [{"image": rng.integers(0, 256, (201, 64, 64, 3), dtype=np.uint8),
+            "action": np.zeros((201, ACTION_DIM), np.float32)} for _ in range(4)]
+    _teacher_keys(teacher3, eps[:1], 64, cfg3)                    # compile outside the measurement
+    tracemalloc.start()
+    _teacher_keys(teacher3, eps, 64, cfg3)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    one_stacked_split = 4 * 200 * 64 * 64 * 9                     # image alone, stacked, whole split
+    assert peak < one_stacked_split / 4, (peak, one_stacked_split)
 
 
 def test_fit_teacher_support_is_independent_of_feature_chunk_size(cfg, teacher, synthetic_dataset):
@@ -280,6 +327,51 @@ def test_rank_fn_with_nothing_supported_except_logged_gives_zero(cfg, wm, teache
     post, _ = observe(wm, batch, jax.random.PRNGKey(1))
     r = make_rank_fn(teacher, NoneSupported(), cfg)(wm, feat(post), batch, jax.random.PRNGKey(2))
     assert float(r) == 0.0  # a single supported candidate forms no pair
+
+
+def test_rank_loss_ignores_states_without_full_history(cfg, wm, teacher):
+    """Mid-episode windows (no is_first) have no full k-frame history at t < k - 1. Those states must
+    contribute no pairs: the loss equals pairwise_rank_loss over the t >= k - 1 rows only."""
+    B, T, N = cfg.wm_batch, cfg.seq_len, cfg.n_candidates + 1
+    n_partial = cfg.frame_stack - 1
+    seen = {}
+
+    def teacher_q_of(action):    # a fixed function of the candidate, so q_t is known from outside
+        return action[..., 0] + 0.5 * action[..., 1]
+
+    def spy_q(p, f, action):
+        seen["action"] = action
+        return teacher_q_of(action)
+
+    def wm_q_of(action):         # disagrees with the teacher on some pairs, so the loss is not ~0
+        return -action[..., 0] + action[..., 1]
+
+    class AllSupported:
+        def in_support(self, x):
+            return jnp.ones(x.shape[0], bool)
+
+    batch = _batch(cfg)._replace(is_first=np.zeros((B, T), bool))  # windows start mid-episode
+    post, _ = observe(wm, batch, jax.random.PRNGKey(1))
+    args = (wm, feat(post), batch, jax.random.PRNGKey(2))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(ranking, "teacher_q_from_feat", spy_q)
+        mp.setattr(ranking, "q_head", lambda p, f, a: wm_q_of(a))
+        got = make_rank_fn(teacher, AllSupported(), cfg)(*args)
+        # a window that starts an episode at t = 0 has full history everywhere
+        got_all = make_rank_fn(teacher, AllSupported(), cfg)(
+            wm, args[1], batch._replace(is_first=_batch(cfg).is_first), args[3])
+
+    cand = seen["action"].reshape(B, T - 1, N, -1)
+    q_t, q_wm = teacher_q_of(cand), wm_q_of(cand)
+
+    def over(rows):
+        return pairwise_rank_loss(q_wm[:, rows].reshape(-1, N), q_t[:, rows].reshape(-1, N),
+                                  jnp.ones((q_t[:, rows].size // N, N), bool), cfg.rank_margin, cfg.rank_temp)
+
+    full_rows, all_rows = slice(n_partial, None), slice(None)
+    np.testing.assert_allclose(float(got), float(over(full_rows)), rtol=1e-5)
+    np.testing.assert_allclose(float(got_all), float(over(all_rows)), rtol=1e-5)
+    assert abs(float(over(full_rows)) - float(over(all_rows))) > 1e-4  # the excluded rows would matter
 
 
 def test_train_world_model_runs_with_ranking(cfg, teacher, synthetic_dataset):

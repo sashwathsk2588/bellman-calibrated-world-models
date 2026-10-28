@@ -27,7 +27,7 @@ from bcwm.config import Config
 from bcwm.data.vd4rl import _AUTO
 from bcwm.eval.diagnostic import CI_LEVEL, KEYS, rho_diff_ci, spearman_ci
 from bcwm.pipeline.costlog import BudgetExceeded, CostLedger
-from bcwm.pipeline.run import METRICS_FILE, run_arm
+from bcwm.pipeline.run import METRICS_FILE, run_arm, run_stamp
 from bcwm.published import PUBLISHED
 
 TASK, DATASET = "cheetah_run", "medium"
@@ -35,7 +35,8 @@ ARMS = ("ours", "ensemble", "base")   # order matters: `ensemble` reuses the art
 SEEDS = (0, 1, 2)
 MIN_ROWS = 3                          # spearman_ci / rho_diff_ci need at least this many samples
 GATE_SHUT = 0.9                       # an arm whose mean zero_len_frac exceeds this is flagged
-NORMALIZED = ("oracle_bellman_err", "deploy_bellman_err")  # also reported divided by v_scale
+NORMALIZED = ("oracle_bellman_err", "deploy_bellman_err",          # also reported divided by v_scale
+              "oracle_td_residual", "deploy_td_residual")
 DIAG_DIFF_MIN = 0.2                   # diag_win: point estimate must exceed this ...
                                       # ... and the CI's lower end must exceed 0
 
@@ -91,12 +92,33 @@ def is_complete(out_dir: Path, agent_steps: int) -> bool:
         return False
 
 
+def run_stamp_of(out_dir: Path) -> str | None:
+    """The `config_stamp` (see `bcwm.pipeline.run.run_stamp`) on the last row of `out_dir/metrics.jsonl`, or
+    None if the file is missing, empty or torn, or the row has no stamp (a run written before stamping)."""
+    path = Path(out_dir) / METRICS_FILE
+    if not path.is_file():
+        return None
+    lines = [l for l in path.read_text().splitlines() if l.strip()]
+    try:
+        stamp = json.loads(lines[-1]).get("config_stamp") if lines else None
+    except (json.JSONDecodeError, AttributeError):
+        return None
+    return stamp if isinstance(stamp, str) else None
+
+
+def is_stale(out_dir: Path, agent_steps: int, stamp: str) -> bool:
+    """True if `out_dir` holds a *complete* run (see `is_complete`) whose stamp is not `stamp` (including a run
+    with no stamp). Such a run was produced by another config or code version."""
+    return is_complete(out_dir, agent_steps) and run_stamp_of(out_dir) != stamp
+
+
 @dataclass
 class LaunchResult:
     ran: list = field(default_factory=list)           # [(arm, seed)] runs started and finished
     already_done: list = field(default_factory=list)  # [(arm, seed)] runs skipped because they were complete
     skipped: list = field(default_factory=list)       # [(arm, seed)] runs not launched because the budget stopped us
-    exit_code: int = 0
+    stale: list = field(default_factory=list)         # [(arm, seed)] complete runs of another stamp: nothing was launched
+    exit_code: int = 0                                # 1: stopped by the budget guard; 2: refused, stale runs
 
 
 def _name(arm: str, seed: int) -> str:
@@ -111,7 +133,11 @@ def launch(cfg: Config, data_root, cache_root, out_root, ledger: CostLedger, tin
     `ours` seed 0 alone first and inspects it before fanning out.
 
     A run whose metrics file already ends with its final checkpoint is skipped (resume; note that an
-    interrupted run restarts from scratch, but its cached phase artifacts are reused). Before each run that
+    interrupted run restarts from scratch, but its cached phase artifacts are reused). "Final" includes the run's
+    `config_stamp`: before launching anything, every complete run in the plan whose stamp differs from
+    `run_stamp(cfg)` (or has none) is listed, nothing is launched, `exit_code` is 2 and `stale` names them. Such
+    runs are never overwritten or deleted; the author moves them aside (or reruns with the config that made
+    them). Before each run that
     will actually start, `ledger.check_can_launch` is called with the per-run cap `max_gpu_hours_per_run`
     (conservative: most runs use less). On `BudgetExceeded` nothing more is launched, the unlaunched runs are
     listed, and `exit_code` is 1. Any other exception from a run propagates (its cost is already in the ledger).
@@ -122,6 +148,17 @@ def launch(cfg: Config, data_root, cache_root, out_root, ledger: CostLedger, tin
                          f"seeds={tuple(seeds)}")
     plan = [(arm, seed) for arm in ARMS if arm in arms for seed in SEEDS if seed in seeds]
     result = LaunchResult()
+    stamp = run_stamp(cfg)
+    stale = [(arm, seed) for arm, seed in plan if is_stale(run_dir(out_root, arm, seed), cfg.agent_steps, stamp)]
+    if stale:
+        result.stale, result.exit_code = stale, 2
+        print(f"[pilot] REFUSING to launch: {len(stale)} complete run(s) came from another config or code version "
+              f"(current stamp {stamp}); nothing was launched or changed:")
+        for arm, seed in stale:
+            d = run_dir(out_root, arm, seed)
+            print(f"[pilot]   {_name(arm, seed)}: {d} (stamp {run_stamp_of(d)})")
+        print("[pilot] move those directories aside, or rerun with the config that produced them.")
+        return result
     for i, (arm, seed) in enumerate(plan):
         out_dir = run_dir(out_root, arm, seed)
         if is_complete(out_dir, cfg.agent_steps):
@@ -230,9 +267,9 @@ def _length_table(runs) -> list[str]:
 
 
 def _diag_table(pooled) -> list[str]:
-    """One row per diagnostic metric, then the Bellman errors divided by the row's `v_scale` (the std of
-    real 1-step targets under the checkpoint's value function), so that a value function that grows
-    over training does not by itself drive the correlation. Informational only: the verdict uses the
+    """One row per diagnostic metric, then the Bellman errors and TD residuals divided by the row's
+    `v_scale` (the std of real 1-step targets under the checkpoint's value function), so that a value
+    function that grows over training does not by itself drive the correlation. Informational only: the verdict uses the
     raw `oracle_bellman_err`."""
     pct = int(round(100 * CI_LEVEL))
     lines = [f"| metric | ρ vs gap | {pct}% CI | rows used | rows dropped |", "|---|---|---|---|---|"]

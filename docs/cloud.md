@@ -301,11 +301,13 @@ measures:
 - Rows log `oracle_td_residual` and `deploy_td_residual`, and there is a new `no_rank` arm (ablation only; the
   pilot's arms are unchanged).
 
-**Stale pilot runs.** `scripts/sweep.py` (Step 8) and its reports reuse any *complete* pilot run (last metrics row
-at `agent_steps`) for cheetah_run / medium x ours / ensemble / base, and do not check which code produced it. If
-`runs/pilot` holds runs from before Plan 2, move or delete it (your call; nothing here removes it for you) and
-rerun the pilot on Plan 2 code before launching any sweep. Otherwise old results silently enter the sweep reports.
-The launcher skips complete runs too, so a stale `runs/pilot` would also make 6a/6d skip them.
+**Stale pilot runs.** Every metrics row now carries a `config_stamp` (the `agent` and `eval` config hashes plus the
+`ARTIFACT_VERSION` digest), and a *complete* run (last row at `agent_steps`) is only reused when its stamp equals the
+current one. A complete run with another stamp, or with none (runs written before Plan 2), is **stale**:
+`scripts/pilot.py launch` and `scripts/sweep.py launch` list the stale runs, launch **nothing** and exit **2**;
+`sweep.py plan` shows them as `stale`. Nothing is overwritten or deleted. If `runs/pilot` holds runs from before
+Plan 2, move it aside (your call; nothing here removes it for you) and rerun the pilot on Plan 2 code before
+launching any sweep. The reports do not drop stale runs, they warn (Step 8c).
 
 Do not launch all nine runs blind. Launch `ours` seed 0 alone, check that its gate opens and that its
 support check responds to the action, and only then launch the rest.
@@ -383,8 +385,10 @@ Notes for every launch:
   `gpu_usd_per_hour`), which is conservative: most runs cost less. If the ledger plus that estimate would pass
   `budget - reserve` ($350) it stops, prints `skipped runs (N): ...`, and exits **1**. It never touches the $150
   reserve unless you pass `--allow-reserve`; do not, for the pilot.
-- **Resume.** A run whose `metrics.jsonl` already ends with its final checkpoint (`step == agent_steps`) is
-  skipped, so after a crash or a spot-instance loss just rerun the same command. An interrupted run restarts its
+- **Resume.** A run whose `metrics.jsonl` already ends with its final checkpoint (`step == agent_steps`) and
+  carries the current `config_stamp` is skipped. If any complete run in the plan has another stamp (or none) the
+  launch refuses before starting anything: it prints those runs, exits **2**, and leaves every file as it was.
+  After a crash or a spot-instance loss just rerun the same command. An interrupted run restarts its
   Phase 3 from scratch (`run_arm` truncates its metrics file), but the cached Phase 0-2 artifacts under `/cache`
   are reused. The cost of the lost attempt is already in the ledger.
 - Pass the same `--out-root` and `--cache-root` on a resume. Do not change `Config.default()` between
@@ -459,8 +463,10 @@ Step 6). `scripts/sweep.py` has three sweeps: `main` (6 settings x `ours`, `base
 runs) and `pivot` (walker_walk / medium_expert x `ours`, `ensemble`, `base` x 3 seeds, 9 runs). Defaults:
 `--out-root runs/sweeps`, `--ledger runs/ledger.csv`, `--pilot-root runs/pilot`, `--results-dir results`.
 
-**8a. Plan first.** `plan` only reads. It prints one row per run (`done` / `todo`), the estimated dollars, and the
-cumulative total against `budget_usd - reserve_usd`.
+**8a. Plan first.** `plan` only reads. It prints one row per run (`done` / `todo` / `stale`), the estimated dollars,
+and the cumulative total against `budget_usd - reserve_usd`. A `stale` row is a complete run of another config or
+code version (see the stale-runs note in Step 6); it is costed like a run to redo, and `launch` refuses until it is
+moved aside.
 
 ```bash
 bcwm python scripts/sweep.py plan --sweep main
@@ -468,11 +474,22 @@ bcwm python scripts/sweep.py plan --sweep main
 
 Check the projected cost against the remaining budget before launching. Until three runs are in the ledger the
 estimate is the per-run cap (8 h); after that it is 1.25 x the largest measured run, so re-plan after the first runs
-land. If the last cumulative figure is over `budget - reserve`, `launch` will stop at that run and exit 1.
+land. If any row is marked OVER, `launch` will stop before finishing and exit 1 (the guard checks real spend plus one
+estimate before each run).
+
+How to read the plan:
+
+- The estimate is never above the per-run cap (`max_gpu_hours_per_run`).
+- `plan` always compares against `budget - reserve`. `plan --sweep pivot` may therefore show OVER although
+  `launch --sweep pivot --allow-reserve` would pass.
+- The estimate counts every run in the ledger, failed ones included, so it errs on the high side.
+- `medium_expert` runs may exceed early estimates (larger N); the guard re-checks real spend before each run.
 
 **8b. Launch, per the verdict.** `launch` checks the budget before every run, skips runs that already finished
 (rerun the same command after an interruption), and reuses complete pilot runs in place: cheetah_run / medium x
-`ours`, `ensemble`, `base` are neither repeated nor charged twice. It exits nonzero if the budget guard stopped it.
+`ours`, `ensemble`, `base` are neither repeated nor charged twice. It exits 1 if the budget guard stopped it, and
+exits **2**, having launched nothing, if a complete run (in `runs/sweeps` or `runs/pilot`) carries another
+`config_stamp` or none: move those directories aside (or rerun with the config that made them) and launch again.
 
 - **CONTINUE:** `main`, then `ablation`.
 
@@ -496,7 +513,9 @@ only (it uses `Config.tiny()` and skips the episode-length check); `launch --tin
 
 **8c. Report.** `report` only reads the metrics files and writes `main.md`, `ablation.md`, `diagnostic.md` and
 `diagnostic_rows.csv` into `results/`. A run counts only if its last row is at `agent_steps`; incomplete runs are shown
-as incomplete and never used as results.
+as incomplete and never used as results. If the loaded runs do not all share one `config_stamp` (or any has none),
+each report opens with a `**Warning:** runs from N different configs/code versions are mixed: <stamp: count, ...>`
+line. Nothing is dropped; check that line before you quote a number, and rerun or move aside the odd runs.
 
 ```bash
 bcwm python scripts/sweep.py report
@@ -507,8 +526,9 @@ single `--sweep` still rewrites `results/main.md` and the other files, but from 
 that need other sweeps are incomplete. It needs no GPU and runs on the laptop after copying `runs/sweeps`,
 `runs/pilot` and `runs/ledger.csv` over (use `.venv/bin/python scripts/sweep.py report` there).
 
-**Override runs stay out of sweeps.** Runs started with `run_arm.py --override` must go in their own `--out-root`, never `runs/sweeps` or `runs/pilot`. The sweep launcher and reports
-only read `--out-root` and `--pilot-root`, so an override run kept elsewhere is excluded; one placed under either root
+**Override runs stay out of sweeps.** Runs started with `run_arm.py --override` must go in their own output
+directory (`--out`), outside `runs/sweeps` and `runs/pilot`. The sweep launcher and reports only read
+`--out-root` and `--pilot-root`, so an override run kept elsewhere is excluded; one placed under either root
 would be mistaken for a default-config result.
 
 Commit the reports:

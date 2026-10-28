@@ -184,19 +184,46 @@ def _ablation_runs(tmp_path):
 
 
 def test_ablation_table_reports_length_match_error(tmp_path):
-    lines = report.ablation_table(_ablation_runs(tmp_path))
+    lines = report.ablation_table(_ablation_runs(tmp_path), STEPS)
     by_arm = {l.split("|")[1].strip(): l for l in lines if l.startswith("| ") and "---" not in l}
-    assert set(by_arm) == {"arm", "ours", "ensemble", "fixed"}        # ARM_ORDER; no pixel (other setting)
+    arms = ["ours", "ensemble", "pixel", "fixed", "no_support", "no_calib", "no_rank"]   # every ablation arm
+    assert set(by_arm) == {"arm", *arms}                                # none vanishes; no base (not loaded)
     assert "61.0 ± 1.0 (n=3)" in by_arm["ours"]
     assert by_arm["ours"].split("|")[-2].strip() == "0.50"             # |5.5 - 5| averaged over checkpoints
     assert by_arm["fixed"].split("|")[-2].strip() == "0.00"
     assert by_arm["ensemble"].split("|")[-2].strip() == "—"            # no matched columns on this arm
-    assert [l.split("|")[1].strip() for l in lines[2:]] == ["ours", "ensemble", "fixed"]
+    assert [l.split("|")[1].strip() for l in lines[2:]] == arms
+
+
+def test_ablation_table_shows_an_arm_with_no_runs_as_zero_of_zero(tmp_path):
+    lines = report.ablation_table(_ablation_runs(tmp_path), STEPS)     # the only pixel run is of another setting
+    pixel = next(l for l in lines if l.startswith("| pixel "))
+    cells = [c.strip() for c in pixel.split("|")[1:-1]]
+    assert cells[1] == "0/0" and cells[2] == "—" and cells[3] == "n/a"
+    assert not any(l.startswith("| base ") for l in lines)
+
+
+def test_ablation_table_keeps_a_loaded_arm_outside_the_ablation_sweep(tmp_path):
+    """`base` is not an ablation arm, but the pilot's `base` runs in this setting are a reference row."""
+    runs = _ablation_runs(tmp_path)
+    for seed in SEEDS:
+        run = Run(*sweep.ABLATION_SETTING, "base", seed)
+        runs[run] = _make(tmp_path, run, 10.0)
+    lines = report.ablation_table(runs, STEPS)
+    assert "3/3" in next(l for l in lines if l.startswith("| base "))
+
+
+def test_table_functions_require_agent_steps(tmp_path):
+    runs = _ablation_runs(tmp_path)
+    with pytest.raises(TypeError):
+        report.ablation_table(runs)
+    with pytest.raises(TypeError):
+        report.diagnostic_tables(runs)
 
 
 def test_ablation_table_final_gap_and_length_columns(tmp_path):
     runs = _ablation_runs(tmp_path)
-    lines = report.ablation_table(runs)
+    lines = report.ablation_table(runs, STEPS)
     ours = next(l for l in lines if l.startswith("| ours "))
     final_gaps = [runs[Run(*sweep.ABLATION_SETTING, "ours", s)][-1]["gap"] for s in SEEDS]
     cells = [c.strip() for c in ours.split("|")]
@@ -237,7 +264,7 @@ def _table_row(lines, *prefix):
 
 def test_diagnostic_drops_null_rows_and_reports_count(tmp_path):
     runs = _diag_runs(tmp_path, null_oracle_pixel_in=3)
-    lines = report.diagnostic_tables(runs, n_boot=40)
+    lines = report.diagnostic_tables(runs, STEPS, n_boot=40)
     pooled_start = lines.index("### Pooled")
     pooled = lines[pooled_start:lines.index("### Per setting")]
     row = _table_row(pooled, "oracle_pixel_err | ")
@@ -248,7 +275,7 @@ def test_diagnostic_drops_null_rows_and_reports_count(tmp_path):
 
 
 def test_diagnostic_tables_have_pooled_per_setting_and_contrast_sections(tmp_path):
-    lines = report.diagnostic_tables(_diag_runs(tmp_path), n_boot=40)
+    lines = report.diagnostic_tables(_diag_runs(tmp_path), STEPS, n_boot=40)
     text = "\n".join(lines)
     for k in KEYS:
         assert f"| {k} | " in text
@@ -276,7 +303,7 @@ def test_diagnostic_marks_too_few_rows_as_insufficient(tmp_path):
     run_a, run_b = Run("walker_walk", "mixed", "ours", 0), Run("walker_walk", "mixed", "ours", 1)
     rng = np.random.default_rng(0)
     runs = {run_a: [_row(run_a, STEPS, 1.0, rng)], run_b: [_row(run_b, STEPS, 1.0, rng)]}
-    lines = report.diagnostic_tables(runs, n_boot=20)
+    lines = report.diagnostic_tables(runs, STEPS, n_boot=20)
     assert "insufficient data" in _table_row(lines, "oracle_pixel_err | ")
 
 

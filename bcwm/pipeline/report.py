@@ -24,7 +24,9 @@ beat our own base" is made concrete as the returns rule).
 Ablation table (`ablation_table`): one row per arm of the ablation setting (cheetah_run / medium), over complete
 runs: final score, final-checkpoint `gap` (mean over seeds), mean `mean_len`, mean `zero_len_frac`, and the mean over
 checkpoint rows of `|agent_matched_mean_len - agent_target_mean_len|` (length-match error; "—" for arms that do not
-log the pair). Nulls are excluded from each mean.
+log the pair). Nulls are excluded from each mean. Every arm of the ablation sweep has a row; one with no loaded run
+reads `0/0`, so a missing arm cannot vanish from the table. `agent_steps` is required: there is no "treat every
+run as complete" mode.
 
 Diagnostic tables (`diagnostic_tables`): the checkpoint rows of every complete run, pooled, with the run label
 `arm/task/dataset/seed` as the bootstrap cluster (a bootstrap over whole runs, `diagnostic.*_clustered`). Pooled and
@@ -212,18 +214,20 @@ def _length_match_error(rows: list[dict]) -> list[float]:
             if _ok(r.get("agent_matched_mean_len")) and _ok(r.get("agent_target_mean_len"))]
 
 
-def ablation_table(runs, agent_steps: int | None = None) -> list[str]:
-    """Markdown lines, one row per arm of the ablation setting in `sweep.ARM_ORDER`, over complete runs: runs
-    (complete/loaded), final score, final `gap`, mean `mean_len`, mean `zero_len_frac`, and the mean
-    length-match error. `agent_steps=None` treats every loaded run as complete."""
+def ablation_table(runs, agent_steps: int) -> list[str]:
+    """Markdown lines, one row per arm of the ablation sweep (and any other arm loaded for the ablation setting,
+    e.g. the pilot's `base`) in `sweep.ARM_ORDER`, over complete runs: runs (complete/loaded), final score, final
+    `gap`, mean `mean_len`, mean `zero_len_frac`, and the mean length-match error. An ablation arm with no loaded
+    run still has its row, `0/0` with empty cells, so a missing arm is visible."""
     task, dataset = sweep.ABLATION_SETTING
     lines = ["| arm | runs complete | score (mean ± std) | final gap | mean_len | zero_len_frac | "
              "\\|matched − target\\| len |", "|---|---|---|---|---|---|---|"]
+    ablation_arms = sweep.SWEEPS["ablation"][1]
     for arm in sweep.ARM_ORDER:
         loaded = {r: rows for r, rows in runs.items() if (r.task, r.dataset, r.arm) == (task, dataset, arm)}
-        if not loaded:
+        if not loaded and arm not in ablation_arms:
             continue
-        done = loaded if agent_steps is None else _complete(loaded, agent_steps)
+        done = _complete(loaded, agent_steps)
         rows = list(done.values())
         scores = [float(r[-1]["score"]) for r in rows if _ok(r[-1].get("score"))]
         gaps = [r[-1]["gap"] for r in rows if _ok(r[-1].get("gap"))]
@@ -239,12 +243,11 @@ def group_label(run: Run) -> str:
     return f"{run.arm}/{run.task}/{run.dataset}/{run.seed}"
 
 
-def _pool(runs, agent_steps: int | None) -> list[dict]:
+def _pool(runs, agent_steps: int) -> list[dict]:
     """Every row of every complete run, in run order, each with its run label as `_group` and its
     `(task, dataset)` as `_setting`."""
-    done = runs if agent_steps is None else _complete(runs, agent_steps)
     return [{**row, "_group": group_label(run), "_setting": (run.task, run.dataset)}
-            for run, rows in done.items() for row in rows]
+            for run, rows in _complete(runs, agent_steps).items() for row in rows]
 
 
 def _stats():
@@ -287,9 +290,9 @@ def _contrast_cells(pool, other: str, n_boot: int, seed: int) -> str:
     return f"{_f(diff, 3)} | {_ci(lo, hi)} | {len(kept)} | {dropped}"
 
 
-def diagnostic_tables(runs, agent_steps: int | None = None, n_boot: int = N_BOOT, seed: int = BOOT_SEED) -> list[str]:
+def diagnostic_tables(runs, agent_steps: int, n_boot: int = N_BOOT, seed: int = BOOT_SEED) -> list[str]:
     """Markdown lines: a preamble, then the `### Pooled`, `### Per setting` and `### Contrasts` tables (see the
-    module docstring). `agent_steps=None` treats every run as complete."""
+    module docstring), over the runs complete at `agent_steps`."""
     pool = _pool(runs, agent_steps)
     n_runs = len({r["_group"] for r in pool})
     pct = int(round(100 * CI_LEVEL))

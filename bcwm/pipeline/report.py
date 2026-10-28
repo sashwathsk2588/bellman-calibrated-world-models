@@ -35,6 +35,12 @@ model-induced target error). Before every statistic, rows with a null in any inv
 count is reported; fewer than `MIN_ROWS` rows or fewer than two runs left means "insufficient data". Unlike the
 pilot verdict (a pre-registered row bootstrap), these CIs resample whole runs.
 
+Run stamps. Each run's rows carry a `config_stamp` (`run.run_stamp`: the config and code version that produced it).
+`load_sweep` reads runs of any stamp (a complete pilot run is found in place whatever its stamp), and every report
+that `write_reports` writes opens with a `**Warning:**` line when the loaded runs do not share one stamp, or any
+run has none (written before stamping): it counts the runs per stamp. Nothing is dropped; the author decides.
+The launchers (`sweep.launch`, `pilot.launch`) refuse to reuse such runs.
+
 The pilot's helpers (`_ok`, `_complete_rows`, `_f`, `_ci`, `returns_win`) are used in place from `pilot`.
 """
 import csv
@@ -77,14 +83,35 @@ def _read_run(path: Path) -> list[dict] | None:
 
 def load_sweep(name: str, out_root, pilot_root, agent_steps: int) -> dict[Run, list[dict]]:
     """{Run: checkpoint rows} for the runs of sweep `name` that have a readable metrics file at
-    `sweep.locate(run, out_root, pilot_root, agent_steps)`. Missing, empty and torn files leave the run out; runs
-    that have not reached `agent_steps` are loaded (see `run_complete`)."""
+    `sweep.locate(run, out_root, pilot_root, agent_steps, None)` (any run stamp: see `mixed_stamp_warning`).
+    Missing, empty and torn files leave the run out; runs that have not reached `agent_steps` are loaded (see
+    `run_complete`)."""
     runs = {}
     for run in sweep.runs_for(name):
-        rows = _read_run(sweep.locate(run, out_root, pilot_root, agent_steps))
+        rows = _read_run(sweep.locate(run, out_root, pilot_root, agent_steps, None))
         if rows is not None:
             runs[run] = rows
     return runs
+
+
+UNSTAMPED = "unstamped"
+
+
+def mixed_stamp_warning(runs) -> str | None:
+    """A `**Warning:** ...` line when the loaded runs do not all share one `config_stamp` (the last row's) or
+    any has none, listing `stamp: number of runs` for each, else None."""
+    counts: dict[str, int] = {}
+    for rows in runs.values():
+        stamp = rows[-1].get("config_stamp")
+        label = stamp if isinstance(stamp, str) and stamp else UNSTAMPED
+        counts[label] = counts.get(label, 0) + 1
+    listing = ", ".join(f"{k}: {v}" for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+    if len(counts) > 1:
+        return f"**Warning:** runs from {len(counts)} different configs/code versions are mixed: {listing}"
+    if UNSTAMPED in counts:
+        return ("**Warning:** no run carries a config stamp (they predate stamping), so the config and code that "
+                f"produced them cannot be checked: {listing}")
+    return None
 
 
 def run_complete(rows: list[dict], agent_steps: int) -> bool:
@@ -320,14 +347,16 @@ def write_reports(sweeps, out_root, pilot_root, results_dir, agent_steps: int, n
     n_done = sum(run_complete(rows, agent_steps) for rows in runs.values())
     status = (f"{len(runs)} runs loaded from sweeps {', '.join(sweeps)}, {n_done} complete "
               f"(final checkpoint step {agent_steps}); incomplete runs are not used.")
+    warn = mixed_stamp_warning(runs)
+    warn = [warn, ""] if warn else []
     docs = {
-        "main.md": ["# Main results", "", status, "",
+        "main.md": ["# Main results", ""] + warn + [status, "",
                     "Final-checkpoint normalized return, mean ± sample std over seeds. `beats base` is the pilot's "
                     "returns rule (mean gap above the pooled std of the six scores); `≥ best` compares the mean with "
                     "the best published score.", ""] + main_table(runs, agent_steps),
-        "ablation.md": ["# Ablation: {} / {}".format(*sweep.ABLATION_SETTING), "", status, ""]
+        "ablation.md": ["# Ablation: {} / {}".format(*sweep.ABLATION_SETTING), ""] + warn + [status, ""]
                        + ablation_table(runs, agent_steps),
-        "diagnostic.md": ["# Diagnostic: error metrics against the overestimation gap", "", status, ""]
+        "diagnostic.md": ["# Diagnostic: error metrics against the overestimation gap", ""] + warn + [status, ""]
                          + diagnostic_tables(runs, agent_steps, n_boot),
     }
     paths = []

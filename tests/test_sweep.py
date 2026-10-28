@@ -15,17 +15,22 @@ import bcwm.pipeline.sweep as sweep
 from bcwm.agent.td3bc import ARMS
 from bcwm.config import Config
 from bcwm.pipeline.costlog import CostLedger
+from bcwm.pipeline.run import run_stamp
 from bcwm.pipeline.sweep import Run
 from bcwm.published import PUBLISHED
 
 CFG = replace(Config.tiny(), agent_steps=20, ckpt_every=10)
+STAMP = run_stamp(CFG)
 
 
-def _finish(out_dir: Path, cfg: Config = CFG) -> None:
-    """Write a metrics file that ends with the final checkpoint, as a finished run would."""
+def _finish(out_dir: Path, cfg: Config = CFG, stamp="current") -> None:
+    """Write a metrics file that ends with the final checkpoint, as a finished run would, stamped with
+    `run_stamp(cfg)` (`stamp=None`: an old run with no `config_stamp`; another string: that stamp)."""
+    stamp = run_stamp(cfg) if stamp == "current" else stamp
+    extra = {} if stamp is None else {"config_stamp": stamp}
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "metrics.jsonl").write_text(
-        json.dumps({"step": cfg.agent_steps // 2}) + "\n" + json.dumps({"step": cfg.agent_steps}) + "\n")
+        json.dumps({"step": cfg.agent_steps // 2, **extra}) + "\n" + json.dumps({"step": cfg.agent_steps, **extra}) + "\n")
 
 
 def _record_runs(ledger: CostLedger, hours: list[float]) -> None:
@@ -90,15 +95,25 @@ def test_run_dir_layout(tmp_path):
 def test_locate_reuses_complete_pilot_runs(tmp_path):
     out, pil = tmp_path / "sweeps", tmp_path / "pilot"
     run = Run(pilot.TASK, pilot.DATASET, "ours", 0)
-    assert sweep.locate(run, out, pil, CFG.agent_steps) == sweep.run_dir(out, run)   # no pilot dir at all
+    assert sweep.locate(run, out, pil, CFG.agent_steps, STAMP) == sweep.run_dir(out, run)   # no pilot dir at all
     (pil / "ours" / "s0").mkdir(parents=True)
     (pil / "ours" / "s0" / "metrics.jsonl").write_text(json.dumps({"step": 10}) + "\n")
-    assert sweep.locate(run, out, pil, CFG.agent_steps) == sweep.run_dir(out, run)   # incomplete: fall back
+    assert sweep.locate(run, out, pil, CFG.agent_steps, STAMP) == sweep.run_dir(out, run)   # incomplete: fall back
     _finish(pil / "ours" / "s0")
-    assert sweep.locate(run, out, pil, CFG.agent_steps) == pil / "ours" / "s0"
-    assert sweep.locate(run, out, None, CFG.agent_steps) == sweep.run_dir(out, run)  # no pilot root given
+    assert sweep.locate(run, out, pil, CFG.agent_steps, STAMP) == pil / "ours" / "s0"
+    assert sweep.locate(run, out, None, CFG.agent_steps, STAMP) == sweep.run_dir(out, run)  # no pilot root given
     # a checkpoint of another config (step != agent_steps) is not a completed run
-    assert sweep.locate(run, out, pil, 5000) == sweep.run_dir(out, run)
+    assert sweep.locate(run, out, pil, 5000, STAMP) == sweep.run_dir(out, run)
+
+
+@pytest.mark.parametrize("stamp", ["another-config", None])
+def test_locate_does_not_reuse_a_complete_pilot_run_with_another_stamp(tmp_path, stamp):
+    out, pil = tmp_path / "sweeps", tmp_path / "pilot"
+    run = Run(pilot.TASK, pilot.DATASET, "ours", 0)
+    _finish(pil / "ours" / "s0", stamp=stamp)
+    assert pilot.is_complete(pil / "ours" / "s0", CFG.agent_steps)
+    assert sweep.locate(run, out, pil, CFG.agent_steps, STAMP) == sweep.run_dir(out, run)
+    assert sweep.locate(run, out, pil, CFG.agent_steps, None) == pil / "ours" / "s0"   # None: any stamp (reports)
 
 
 def test_locate_ignores_complete_pilot_runs_of_other_settings_and_arms(tmp_path):
@@ -107,8 +122,8 @@ def test_locate_ignores_complete_pilot_runs_of_other_settings_and_arms(tmp_path)
         _finish(pil / arm / "s0")
     other_setting = Run(*sweep.PIVOT_SETTING, "ours", 0)
     not_a_pilot_arm = Run(pilot.TASK, pilot.DATASET, "pixel", 0)
-    assert sweep.locate(other_setting, out, pil, CFG.agent_steps) == sweep.run_dir(out, other_setting)
-    assert sweep.locate(not_a_pilot_arm, out, pil, CFG.agent_steps) == sweep.run_dir(out, not_a_pilot_arm)
+    assert sweep.locate(other_setting, out, pil, CFG.agent_steps, STAMP) == sweep.run_dir(out, other_setting)
+    assert sweep.locate(not_a_pilot_arm, out, pil, CFG.agent_steps, STAMP) == sweep.run_dir(out, not_a_pilot_arm)
 
 
 # --------------------------------------------------------------------------- cost estimate
@@ -215,6 +230,34 @@ def test_launch_skips_complete_runs_without_a_budget_check_and_reuses_the_pilot(
     assert ens0["out_dir"] == tmp_path / "out" / "cheetah_run-medium" / "ensemble" / "s0"   # redone in the sweep dir
 
 
+def test_launch_refuses_when_a_complete_run_has_another_stamp_and_touches_nothing(tmp_path, fake_run_arm, capsys):
+    pil, out = tmp_path / "pilot", tmp_path / "out"
+    _finish(pil / "ours" / "s0")                                                    # current: fine
+    stale_pilot = pil / "ensemble" / "s1"
+    _finish(stale_pilot, stamp="another")
+    stale_sweep = sweep.run_dir(out, Run(pilot.TASK, pilot.DATASET, "pixel", 2))
+    _finish(stale_sweep, stamp=None)
+    files = lambda: sorted((p, p.read_bytes()) for p in tmp_path.rglob("*") if p.is_file())
+    before = files()
+    ledger = CostLedger(tmp_path / "l.csv")
+    result = _launch(tmp_path, ledger, pilot_root=pil)
+    assert result.exit_code == 2 and fake_run_arm == [] and result.ran == [] and result.skipped == []
+    assert result.stale == [Run(pilot.TASK, pilot.DATASET, "ensemble", 1), Run(pilot.TASK, pilot.DATASET, "pixel", 2)]
+    assert files() == before and not ledger.path.exists()
+    text = capsys.readouterr().out
+    assert "cheetah_run/medium/ensemble/s1" in text and str(stale_pilot) in text and str(stale_sweep) in text
+    assert "cheetah_run/medium/ours/s0" not in text
+
+
+def test_launch_does_not_call_a_run_stale_when_a_current_one_exists_elsewhere(tmp_path, fake_run_arm):
+    pil = tmp_path / "pilot"
+    run = Run(pilot.TASK, pilot.DATASET, "ours", 0)
+    _finish(pil / "ours" / "s0", stamp="another")                       # stale pilot copy ...
+    _finish(sweep.run_dir(tmp_path / "out", run))                       # ... but a current sweep-dir run
+    result = _launch(tmp_path, CostLedger(tmp_path / "l.csv"), pilot_root=pil)
+    assert result.exit_code == 0 and result.stale == [] and run in result.already_done
+
+
 def test_launch_tiny_skips_the_episode_length_check(tmp_path, fake_run_arm):
     _launch(tmp_path, CostLedger(tmp_path / "l.csv"), tiny=True)
     assert all(c["expected_len"] is None for c in fake_run_arm)
@@ -259,6 +302,21 @@ def test_plan_marks_done_and_todo_and_totals_cost(tmp_path):
     assert "OVER" in rows[-1][3] and "OVER" not in first_todo[3]    # 162 > 80, 18 <= 80
     assert (tmp_path / "l.csv").read_text() == before    # read only: the ledger is untouched
     assert sorted(tmp_path.rglob("*")) == files          # ... and so is the file tree
+
+
+def test_plan_marks_complete_runs_of_another_stamp_stale_and_counts_them_in_the_cost(tmp_path):
+    cfg = replace(CFG, budget_usd=100.0, reserve_usd=0.0, gpu_usd_per_hour=1.0, max_gpu_hours_per_run=2.0)
+    out, pil = tmp_path / "out", tmp_path / "pilot"
+    _finish(pil / "ours" / "s0")                                                       # current: done
+    _finish(pil / "ensemble" / "s0", stamp="another")                                  # stale pilot run
+    _finish(sweep.run_dir(out, Run(pilot.TASK, pilot.DATASET, "pixel", 0)), stamp=None)  # stale sweep run
+    text = sweep.plan(cfg, "ablation", out, CostLedger(tmp_path / "l.csv"), pil)
+    status = {l.split("|")[1].strip(): l.split("|")[2].strip() for l in text.splitlines()
+              if l.startswith("| cheetah_run/medium/")}
+    assert status["cheetah_run/medium/ours/s0"] == "done"
+    assert status["cheetah_run/medium/ensemble/s0"] == "stale" and status["cheetah_run/medium/pixel/s0"] == "stale"
+    assert sum(s == "todo" for s in status.values()) == 18
+    assert "1 done" in text and "2 stale" in text and "18 to do" in text
 
 
 def test_plan_within_budget_says_so(tmp_path):

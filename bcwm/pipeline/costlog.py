@@ -34,6 +34,17 @@ class CostLedger:
             # skip a repeated header row (e.g. two ledgers concatenated)
             return sum(float(row["usd"]) for row in csv.DictReader(f) if row["usd"] != "usd")
 
+    def run_hours(self) -> dict[str, float]:
+        """Total GPU-hours per `run_id` (the sum over its phase rows); `{}` if there is no ledger yet."""
+        hours: dict[str, float] = {}
+        if not self.path.is_file():
+            return hours
+        with open(self.path, newline="") as f:
+            for row in csv.DictReader(f):
+                if row["run_id"] != "run_id":   # skip a repeated header row, as `total_usd` does
+                    hours[row["run_id"]] = hours.get(row["run_id"], 0.0) + float(row["gpu_hours"])
+        return hours
+
     def check_can_launch(self, est_hours: float, cfg: Config, allow_reserve: bool = False) -> None:
         """Raise `BudgetExceeded` if `total + est_hours * cfg.gpu_usd_per_hour` would exceed
         `budget_usd - reserve_usd`. With `allow_reserve` the reserve may be spent, but never more than

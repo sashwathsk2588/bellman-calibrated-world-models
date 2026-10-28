@@ -244,6 +244,48 @@ def test_fit_teacher_support_uses_teacher_features_of_transitions(cfg, teacher, 
     assert bool(sup.in_support(key).all())
 
 
+@pytest.mark.parametrize("k", [1, 3])
+def test_teacher_keys_equal_the_all_transitions_computation(k):
+    """Per-episode keys (stacked `image` only) are exactly what `all_transitions` + chunked features give."""
+    from bcwm.world_model.ranking import _teacher_keys
+    from bcwm.support.knn import support_key
+    cfg_k = replace(Config.tiny(), frame_stack=k)
+    teacher_k = init_teacher(cfg_k, jax.random.PRNGKey(10), ACTION_DIM).params
+    rng = np.random.default_rng(k)
+    eps = [{"image": rng.integers(0, 256, (n, 64, 64, 3), dtype=np.uint8),
+            "action": rng.uniform(-1, 1, (n, ACTION_DIM)).astype(np.float32),
+            "reward": np.zeros(n, np.float32), "discount": np.ones(n, np.float32)} for n in (9, 6, 12)]
+    tb = all_transitions(eps, k)                                  # the old, whole-split computation
+    feat_of = lambda lo, hi: np.asarray(teacher_feat(teacher_k, jnp.asarray(tb.image[lo:hi])))
+    act = np.asarray(jnp.asarray(tb.action, jnp.float32))
+    bounds = [(0, 8), (8, 13), (13, 24)]                          # one forward pass per episode
+    want = np.asarray(support_key(jnp.asarray(np.concatenate([feat_of(*b) for b in bounds])), jnp.asarray(act)))
+    got = _teacher_keys(teacher_k, eps, 2048, cfg_k)              # same batch composition: bit-identical
+    assert got.shape == want.shape == (24, want.shape[1]) and want.shape[1] > ACTION_DIM
+    np.testing.assert_array_equal(got, want)
+    # other chunkings change only float rounding of the conv (batch-size dependent), never the inputs
+    small = _teacher_keys(teacher_k, eps, 4, cfg_k)
+    np.testing.assert_allclose(small, want, rtol=1e-4, atol=1e-5)
+    np.testing.assert_array_equal(small[:, -ACTION_DIM:], act)
+
+
+def test_teacher_keys_never_materialize_the_whole_stacked_split():
+    import tracemalloc
+    from bcwm.world_model.ranking import _teacher_keys
+    cfg3 = replace(Config.tiny(), frame_stack=3)
+    teacher3 = init_teacher(cfg3, jax.random.PRNGKey(10), ACTION_DIM).params
+    rng = np.random.default_rng(0)
+    eps = [{"image": rng.integers(0, 256, (201, 64, 64, 3), dtype=np.uint8),
+            "action": np.zeros((201, ACTION_DIM), np.float32)} for _ in range(4)]
+    _teacher_keys(teacher3, eps[:1], 64, cfg3)                    # compile outside the measurement
+    tracemalloc.start()
+    _teacher_keys(teacher3, eps, 64, cfg3)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    one_stacked_split = 4 * 200 * 64 * 64 * 9                     # image alone, stacked, whole split
+    assert peak < one_stacked_split / 4, (peak, one_stacked_split)
+
+
 def test_fit_teacher_support_is_independent_of_feature_chunk_size(cfg, teacher, synthetic_dataset):
     eps = _eps(synthetic_dataset)
     a = fit_teacher_support(teacher, eps[:5], eps[5:], cfg, chunk=7)  # 7 does not divide 100

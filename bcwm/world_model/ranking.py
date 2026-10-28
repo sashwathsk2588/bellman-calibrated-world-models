@@ -25,8 +25,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from bcwm.config import Config
-from bcwm.data.frames import stack_window_frames
-from bcwm.data.vd4rl import all_transitions
+from bcwm.data.frames import fold_frames, gather_episode_frames, stack_window_frames
 from bcwm.support.knn import KnnSupport, support_key
 from bcwm.teacher.iql import TeacherParams, teacher_feat, teacher_q_from_feat
 from bcwm.world_model.rssm import q_head
@@ -62,7 +61,7 @@ def fit_teacher_support(teacher: TeacherParams, train_eps: list[dict], heldout_e
     """kNN support over keys `support_key(teacher_feat(stacked image), action)` of every real transition in
     `train_eps` (the index) and `heldout_eps` (the threshold), with the action columns weighted by
     `cfg.support_action_weight`. Runs eagerly; teacher features are extracted `chunk` transitions at a
-    time, since datasets have 100k-200k frames."""
+    time, since datasets have 100k-200k frames (see `_teacher_keys` for the memory bound)."""
     return KnnSupport.fit(_teacher_keys(teacher, train_eps, chunk, cfg),
                           _teacher_keys(teacher, heldout_eps, chunk, cfg),
                           cfg.pca_dim, cfg.knn_k, cfg.quantile, action_dim=train_eps[0]["action"].shape[-1],
@@ -70,11 +69,18 @@ def fit_teacher_support(teacher: TeacherParams, train_eps: list[dict], heldout_e
 
 
 def _teacher_keys(teacher: TeacherParams, eps: list[dict], chunk: int, cfg: Config) -> np.ndarray:
-    tb = all_transitions(eps, cfg.frame_stack)
+    """f32 [N, F + A]: `support_key(teacher_feat(stacked image[t]), action[t + 1])` for every real transition
+    t of every episode, in episode then time order. Built per episode and at most `chunk` transitions at a
+    time (stacks never cross episodes, the first frame repeats at an episode start). Only `image` is
+    stacked, and never more than a chunk of it exists at once: the whole split stacked would be ~13 GB
+    for 90k transitions at `frame_stack` 3, and `next_image` is not needed here."""
     out = []
-    for i in range(0, len(tb.action), chunk):
-        f = teacher_feat(teacher, jnp.asarray(tb.image[i:i + chunk]))
-        out.append(np.asarray(support_key(f, jnp.asarray(tb.action[i:i + chunk], jnp.float32))))
+    for e in eps:
+        for lo in range(0, len(e["action"]) - 1, chunk):
+            idx = np.arange(lo, min(lo + chunk, len(e["action"]) - 1))
+            image = fold_frames(jnp.asarray(gather_episode_frames(e["image"], idx, cfg.frame_stack)))
+            out.append(np.asarray(support_key(teacher_feat(teacher, image),
+                                              jnp.asarray(e["action"][idx + 1], jnp.float32))))
     return np.concatenate(out)
 
 

@@ -71,13 +71,14 @@ def _starts(world, n=8, seed=1):
 # --------------------------------------------------------------------------- presets
 def test_arm_presets_are_exactly_the_brief():
     assert ARMS == {
-        "base": ArmSpec("base", False, "fixed"),
+        "base": ArmSpec("base", False, "fixed", ranked=False),
         "ours": ArmSpec("ours", True, "calibrated_bellman"),
         "ensemble": ArmSpec("ensemble", True, "ensemble"),
         "pixel": ArmSpec("pixel", True, "calibrated_pixel"),
         "fixed": ArmSpec("fixed", True, "horizon"),
         "no_support": ArmSpec("no_support", False, "calibrated_bellman"),
         "no_calib": ArmSpec("no_calib", True, "raw_bellman"),
+        "no_rank": ArmSpec("no_rank", True, "calibrated_bellman", ranked=False),
     }
 
 

@@ -10,9 +10,10 @@ Cache keys are `{task}-{dataset}-s{seed}-{cfg.hash(group)}-v{tag}` (see `cache_k
 ensemble keys also carry the world-model id, since they are built on its latents. The `v{tag}` part is a
 digest of the `ARTIFACT_VERSION` entries the artifact depends on: bump a group's version when its code
 changes what it builds, and that group and everything built on it are rebuilt. The train / held-out split
-depends on the run seed only, so the seed in the key pins the split. `base` trains its world model with
+depends on the run seed only, so the seed in the key pins the split. The arms with
+`ARMS[arm].ranked == False` (`base` and the no-ranking ablation `no_rank`) train their world model with
 `replace(cfg, w_rank=0.0)`, which hashes differently from the ranked one and therefore gets its own
-entry; the no-ranking ablation is `run_arm(replace(cfg, w_rank=0.0), "ours", ...)`, which reuses it.
+entry, shared by those two arms (`run_arm(replace(cfg, w_rank=0.0), "ours", ...)` reuses it too).
 Each trained artifact (teacher, world model, ensemble) gets a training log `{key}.log.jsonl` next to its
 pickle (see `bcwm.train_log`). Latents are re-encoded on every run (never cached). All arms of one seed
 share the same RNG keys, so they see the same real-batch stream.
@@ -128,10 +129,10 @@ def cache_keys(cfg: Config, arm: str, task: str, dataset: str, seed: int) -> dic
 
     The world-model key also carries the `support` hash (and the teacher and support versions) when the
     model is ranked, because the ranking mask comes from a teacher-feature kNN support fit with the
-    support fields; an unranked model ignores them, so `base` and the no-ranking ablation keep sharing
-    one entry. The support and ensemble keys carry that same world-model id, and the ensemble key also
-    carries the `calibration` hash because its MLPs are sized by `head_hidden`."""
-    wm_cfg = replace(cfg, w_rank=0.0) if arm == "base" else cfg
+    support fields; an unranked model ignores them, so `base` and `no_rank` (the `ARMS[arm].ranked ==
+    False` arms) keep sharing one entry. The support and ensemble keys carry that same world-model id, and the
+    ensemble key also carries the `calibration` hash because its MLPs are sized by `head_hidden`."""
+    wm_cfg = cfg if ARMS[arm].ranked else replace(cfg, w_rank=0.0)
     base = f"{task}-{dataset}-s{seed}"
     ranked = wm_cfg.w_rank > 0
     wm_id = (wm_cfg.hash("world_model") + (f"-{wm_cfg.hash('support')}" if ranked else "")
@@ -191,7 +192,7 @@ def run_arm(cfg: Config, arm: str, task: str, dataset: str, seed: int, data_root
     train_eps, held_eps = split_episodes(eps, cfg.heldout_frac, seed)
 
     cache = ArtifactCache(Path(cache_root))
-    wm_cfg = replace(cfg, w_rank=0.0) if arm == "base" else cfg  # `base`: an unranked world model
+    wm_cfg = cfg if ARMS[arm].ranked else replace(cfg, w_rank=0.0)  # `base`, `no_rank`: an unranked world model
     base = f"{task}-{dataset}-s{seed}"
     keys = cache_keys(cfg, arm, task, dataset, seed)
     clock = _PhaseClock()

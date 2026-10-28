@@ -16,6 +16,12 @@ Frame stacking: one frame carries no velocity, so every teacher input is the las
 frames of the episode on the channel axis, uint8 [B, 64, 64, 3 * frame_stack] oldest to newest (see
 bcwm.data.frames). `train_teacher` draws stacked transitions, and `teacher_feat` / `teacher_q` expect
 stacked images. The first frame of an episode repeats to fill the stack.
+
+Host cost: interleaving the frames into channels on the host made batch sampling ~8x slower at
+`frame_stack` 3 than at 1 (36 ms vs 4 ms for 256 transitions). `train_teacher` therefore samples with
+`fold=False`, which returns uint8 [B, k, H, W, 3], and `teacher_update` folds that to [B, H, W, 3k] on the
+device (`fold_frames`, bit-identical to the host fold). `teacher_update` also accepts an already-folded
+[B, H, W, 3k] batch.
 """
 from functools import partial
 from typing import Any, NamedTuple
@@ -28,6 +34,7 @@ import optax
 
 from bcwm import train_log
 from bcwm.config import Config
+from bcwm.data.frames import fold_frames
 from bcwm.data.vd4rl import sample_transitions
 from bcwm.nets import MLP, ConvEncoder, random_shift
 
@@ -118,10 +125,12 @@ def q_loss_fn(online, td, image, action):
 
 @partial(jax.jit, static_argnames="cfg")
 def teacher_update(state: TeacherState, batch, key, *, cfg: Config):
-    """One IQL step on a TransBatch of jnp arrays. Returns (new_state, metrics)."""
+    """One IQL step on a TransBatch of jnp arrays. Returns (new_state, metrics). `image` / `next_image` are
+    uint8 [B, H, W, 3k] or, unfolded, [B, k, H, W, 3] (folded here on the device)."""
     k_img, k_next = jax.random.split(key)
-    image = random_shift(k_img, batch.image, cfg.shift_pad)
-    next_image = random_shift(k_next, batch.next_image, cfg.shift_pad)
+    image, next_image = (fold_frames(x) if x.ndim == 5 else x for x in (batch.image, batch.next_image))
+    image = random_shift(k_img, image, cfg.shift_pad)
+    next_image = random_shift(k_next, next_image, cfg.shift_pad)
     action = batch.action.astype(jnp.float32)
     params = state.params
 
@@ -152,7 +161,7 @@ def train_teacher(cfg: Config, train_eps: list[dict], key, log_path=None) -> Tea
     state = init_teacher(cfg, k_init, action_dim)
     for i in range(cfg.teacher_steps):
         batch = jax.tree_util.tree_map(
-            jnp.asarray, sample_transitions(train_eps, cfg.teacher_batch, rng, cfg.frame_stack))
+            jnp.asarray, sample_transitions(train_eps, cfg.teacher_batch, rng, cfg.frame_stack, fold=False))
         state, metrics = teacher_update(state, batch, jax.random.fold_in(k_loop, i), cfg=cfg)
         if train_log.should_log(i + 1, cfg.teacher_steps):
             train_log.log_metrics(log_path, "teacher", i + 1, metrics)

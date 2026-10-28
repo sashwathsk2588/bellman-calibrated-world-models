@@ -1,7 +1,7 @@
 import jax.numpy as jnp
 import numpy as np
 
-from bcwm.data.frames import stack_episode_frames, stack_window_frames
+from bcwm.data.frames import fold_frames, gather_episode_frames, stack_episode_frames, stack_window_frames
 from bcwm.data.vd4rl import all_transitions, sample_transitions
 
 
@@ -80,3 +80,36 @@ def test_sampled_stacked_transitions_are_rows_of_all_transitions():
     assert b.image.shape == (16, 4, 4, 9) and b.next_image.shape == (16, 4, 4, 9)
     rows = {(x.tobytes(), y.tobytes()) for x, y in zip(allt.image, allt.next_image)}
     assert all((x.tobytes(), y.tobytes()) in rows for x, y in zip(b.image, b.next_image))
+
+
+def test_fold_frames_on_device_equals_the_host_stack():
+    rng = np.random.default_rng(3)
+    image = rng.integers(0, 256, (9, 5, 4, 3), dtype=np.uint8)
+    idx = np.array([0, 1, 2, 8, 5, 5])                            # includes episode-start clamping and a repeat
+    for k in (1, 2, 3):
+        gathered = gather_episode_frames(image, idx, k)
+        assert gathered.shape == (6, k, 5, 4, 3) and gathered.dtype == np.uint8
+        folded = fold_frames(jnp.asarray(gathered))
+        assert folded.shape == (6, 5, 4, 3 * k) and folded.dtype == jnp.uint8
+        np.testing.assert_array_equal(np.asarray(folded), stack_episode_frames(image, idx, k))
+
+
+def test_fold_frames_keeps_leading_axes():
+    x = np.random.default_rng(4).integers(0, 256, (2, 3, 3, 4, 4, 3), dtype=np.uint8)   # [B, T, k, H, W, 3]
+    want = np.stack([np.stack([stack_episode_frames(x[b, t], np.array([2]), 3)[0] for t in range(3)])
+                     for b in range(2)])
+    np.testing.assert_array_equal(np.asarray(fold_frames(jnp.asarray(x))), want)
+
+
+def test_unfolded_samples_fold_to_the_folded_samples():
+    eps = [_episode(1), _episode(2)]
+    eps[0]["image"] = np.random.default_rng(1).integers(0, 256, (8, 4, 4, 3), dtype=np.uint8)
+    eps[1]["image"] = np.random.default_rng(2).integers(0, 256, (8, 4, 4, 3), dtype=np.uint8)
+    for k in (1, 3):
+        raw = sample_transitions(eps, 16, np.random.default_rng(0), frame_stack=k, fold=False)
+        ref = sample_transitions(eps, 16, np.random.default_rng(0), frame_stack=k)
+        assert raw.image.shape == (16, k, 4, 4, 3) and raw.next_image.shape == (16, k, 4, 4, 3)
+        np.testing.assert_array_equal(np.asarray(fold_frames(jnp.asarray(raw.image))), ref.image)
+        np.testing.assert_array_equal(np.asarray(fold_frames(jnp.asarray(raw.next_image))), ref.next_image)
+        for a, b in zip(raw[1:4], ref[1:4]):
+            np.testing.assert_array_equal(a, b)

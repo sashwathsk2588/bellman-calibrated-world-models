@@ -14,6 +14,7 @@ from bcwm.data.vd4rl import _AUTO
 from bcwm.eval.diagnostic import KEYS
 from bcwm.pipeline.costlog import BudgetExceeded, CostLedger
 from bcwm.pipeline.pilot import decide_pilot, pooled_std
+from bcwm.pipeline.run import run_stamp
 
 CFG = replace(Config.tiny(), agent_steps=20, ckpt_every=10)
 
@@ -161,6 +162,22 @@ def test_report_adds_v_scale_normalized_bellman_correlations_but_decides_on_the_
     assert "ρ(oracle_bellman_err, gap) − ρ(oracle_latent_err, gap)" in text
 
 
+def test_pilot_report_lists_td_residual(tmp_path):
+    """Both TD-residual keys get a raw row and a v_scale-normalized row; the decision statistic is unchanged."""
+    from bcwm.eval.diagnostic import spearman_ci
+    assert {"oracle_td_residual", "deploy_td_residual"} <= set(KEYS) and {
+        "oracle_td_residual", "deploy_td_residual"} <= set(pilot.NORMALIZED)
+    text = make_report(tmp_path)
+    runs = pilot.load_runs(tmp_path / "runs")
+    rows = [r for arm in ARMS for seed in range(3) for r in runs[(arm, seed)]]
+    for k in ("oracle_td_residual", "deploy_td_residual"):
+        assert any(l.startswith(f"| {k} |") for l in text.splitlines()), k
+        line = next(l for l in text.splitlines() if l.startswith(f"| {k} / v_scale |"))
+        rho = spearman_ci([r[k] / r["v_scale"] for r in rows], [r["gap"] for r in rows])[0]
+        assert f"| {rho:.3f} |" in line
+    assert "ρ(oracle_bellman_err, gap) − ρ(oracle_latent_err, gap)" in text
+
+
 def test_report_normalized_rows_drop_rows_without_a_positive_v_scale(tmp_path):
     text = make_report(tmp_path, ours={"v_scale": None}, base={"v_scale": 0.0})
     line = next(l for l in text.splitlines() if l.startswith("| oracle_bellman_err / v_scale |"))
@@ -272,6 +289,16 @@ class FakeLedger:
             raise BudgetExceeded("over budget")
 
 
+def _write_final(out_dir: Path, cfg: Config = CFG, stamp="current") -> None:
+    """A metrics file ending with the final checkpoint, stamped like `run_arm` stamps it (`stamp=None`: an old
+    run with no `config_stamp`)."""
+    stamp = run_stamp(cfg) if stamp == "current" else stamp
+    extra = {} if stamp is None else {"config_stamp": stamp}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "metrics.jsonl").write_text(
+        json.dumps({"step": cfg.agent_steps // 2, **extra}) + "\n" + json.dumps({"step": cfg.agent_steps, **extra}) + "\n")
+
+
 @pytest.fixture
 def fake_run_arm(monkeypatch):
     calls = []
@@ -282,8 +309,7 @@ def fake_run_arm(monkeypatch):
                           cache_root=cache_root, out_dir=Path(out_dir), expected_len=expected_len,
                           ledger=ledger))
         Path(out_dir).mkdir(parents=True, exist_ok=True)
-        (Path(out_dir) / "metrics.jsonl").write_text(
-            json.dumps({"step": cfg.agent_steps // 2}) + "\n" + json.dumps({"step": cfg.agent_steps}) + "\n")
+        _write_final(Path(out_dir), cfg)
 
     monkeypatch.setattr(pilot, "run_arm", fake)
     return calls
@@ -335,8 +361,7 @@ def test_launch_stops_on_budget_exceeded_and_names_skipped_runs(tmp_path, fake_r
 
 def test_launch_resumes_by_skipping_runs_with_a_final_checkpoint(tmp_path, fake_run_arm):
     done = tmp_path / "out" / "ours" / "s0"
-    done.mkdir(parents=True)
-    (done / "metrics.jsonl").write_text(json.dumps({"step": 10}) + "\n" + json.dumps({"step": 20}) + "\n")
+    _write_final(done)
     partial = tmp_path / "out" / "ours" / "s1"
     partial.mkdir(parents=True)
     (partial / "metrics.jsonl").write_text(json.dumps({"step": 10}) + "\n")
@@ -370,6 +395,49 @@ def test_launch_with_real_ledger_stops_when_budget_is_spent(tmp_path, fake_run_a
     ledger.record("earlier", "phase1", 95.0, 1.0)      # 95 + 8 > 100
     result = launch(tmp_path, ledger, cfg=cfg)
     assert fake_run_arm == [] and result.exit_code != 0 and len(result.skipped) == 9
+
+
+# --------------------------------------------------------------------------- run stamps (final review I3)
+def test_run_stamp_of_reads_the_last_row_and_is_none_for_old_or_missing_files(tmp_path):
+    _write_final(tmp_path / "a", stamp="S1")
+    assert pilot.run_stamp_of(tmp_path / "a") == "S1"
+    _write_final(tmp_path / "old", stamp=None)
+    assert pilot.run_stamp_of(tmp_path / "old") is None
+    assert pilot.run_stamp_of(tmp_path / "missing") is None
+    (tmp_path / "torn").mkdir()
+    (tmp_path / "torn" / "metrics.jsonl").write_text(json.dumps({"step": 1, "config_stamp": "S"}) + "\n" + '{"st')
+    assert pilot.run_stamp_of(tmp_path / "torn") is None
+
+
+@pytest.mark.parametrize("stamp", ["another-config", None])
+def test_launch_refuses_when_a_complete_run_has_another_stamp_and_touches_nothing(tmp_path, fake_run_arm, capsys,
+                                                                                  stamp):
+    _write_final(tmp_path / "out" / "ours" / "s0")                          # fine
+    stale = tmp_path / "out" / "ensemble" / "s1"
+    _write_final(stale, stamp=stamp)
+    before = sorted((p, p.read_bytes()) for p in (tmp_path / "out").rglob("*") if p.is_file())
+    ledger = FakeLedger()
+    result = launch(tmp_path, ledger)
+    assert result.exit_code == 2 and result.stale == [("ensemble", 1)]
+    assert fake_run_arm == [] and ledger.calls == [] and result.ran == [] and result.skipped == []
+    assert sorted((p, p.read_bytes()) for p in (tmp_path / "out").rglob("*") if p.is_file()) == before
+    out = capsys.readouterr().out
+    assert "ensemble/s1" in out and "ours/s0" not in out and str(stale) in out
+
+
+def test_launch_skips_complete_runs_with_the_current_stamp(tmp_path, fake_run_arm):
+    _write_final(tmp_path / "out" / "ours" / "s0")
+    result = launch(tmp_path, FakeLedger())
+    assert result.exit_code == 0 and result.stale == [] and result.already_done == [("ours", 0)]
+    assert ("ours", 0) not in [(c["arm"], c["seed"]) for c in fake_run_arm]
+
+
+def test_launch_ignores_the_stamp_of_incomplete_runs(tmp_path, fake_run_arm):
+    d = tmp_path / "out" / "ours" / "s0"
+    d.mkdir(parents=True)
+    (d / "metrics.jsonl").write_text(json.dumps({"step": 10, "config_stamp": "another"}) + "\n")
+    assert launch(tmp_path, FakeLedger()).exit_code == 0
+    assert ("ours", 0) in [(c["arm"], c["seed"]) for c in fake_run_arm]
 
 
 # --------------------------------------------------------------------------- CLI

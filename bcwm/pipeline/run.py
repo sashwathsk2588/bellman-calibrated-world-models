@@ -10,12 +10,19 @@ Cache keys are `{task}-{dataset}-s{seed}-{cfg.hash(group)}-v{tag}` (see `cache_k
 ensemble keys also carry the world-model id, since they are built on its latents. The `v{tag}` part is a
 digest of the `ARTIFACT_VERSION` entries the artifact depends on: bump a group's version when its code
 changes what it builds, and that group and everything built on it are rebuilt. The train / held-out split
-depends on the run seed only, so the seed in the key pins the split. `base` trains its world model with
+depends on the run seed only, so the seed in the key pins the split. The arms with
+`ARMS[arm].ranked == False` (`base` and the no-ranking ablation `no_rank`) train their world model with
 `replace(cfg, w_rank=0.0)`, which hashes differently from the ranked one and therefore gets its own
-entry; the no-ranking ablation is `run_arm(replace(cfg, w_rank=0.0), "ours", ...)`, which reuses it.
+entry, shared by those two arms (`run_arm(replace(cfg, w_rank=0.0), "ours", ...)` reuses it too).
 Each trained artifact (teacher, world model, ensemble) gets a training log `{key}.log.jsonl` next to its
 pickle (see `bcwm.train_log`). Latents are re-encoded on every run (never cached). All arms of one seed
 share the same RNG keys, so they see the same real-batch stream.
+
+Run stamp. Every metrics row carries `config_stamp = run_stamp(cfg)`: the `agent` and `eval` hashes (the
+`agent` hash folds in the world-model, support, calibration and ensemble ones) plus the digest of all
+`ARTIFACT_VERSION` entries. It identifies which config and code produced a run, so the launchers can refuse
+to reuse (and the reports can flag) runs that another config or code version wrote. It is written into
+rows only: it is not part of any cache key.
 """
 import hashlib
 import json
@@ -109,6 +116,14 @@ def _version_tag(*groups: str) -> str:
     return "v" + hashlib.sha1(blob.encode()).hexdigest()[:6]
 
 
+def run_stamp(cfg: Config) -> str:
+    """`{agent hash}-{eval hash}-{version tag of every artifact group}`: the identity of the config and code a
+    run's rows came from. Taken from the run's `cfg`, not an arm's derived world-model config, so every arm of
+    one config shares it (the arm is a column of its own). Written to rows as `config_stamp`; no cache key
+    uses it."""
+    return f"{cfg.hash('agent')}-{cfg.hash('eval')}-{_version_tag(*ARTIFACT_VERSION)}"
+
+
 def latent_keys(seed: int):
     """(train, held-out) keys with which `run_arm` encodes the Phase-2/3 latents of seed `seed`."""
     return tuple(jax.random.split(_key(seed, "latents")))
@@ -128,10 +143,10 @@ def cache_keys(cfg: Config, arm: str, task: str, dataset: str, seed: int) -> dic
 
     The world-model key also carries the `support` hash (and the teacher and support versions) when the
     model is ranked, because the ranking mask comes from a teacher-feature kNN support fit with the
-    support fields; an unranked model ignores them, so `base` and the no-ranking ablation keep sharing
-    one entry. The support and ensemble keys carry that same world-model id, and the ensemble key also
-    carries the `calibration` hash because its MLPs are sized by `head_hidden`."""
-    wm_cfg = replace(cfg, w_rank=0.0) if arm == "base" else cfg
+    support fields; an unranked model ignores them, so `base` and `no_rank` (the `ARMS[arm].ranked ==
+    False` arms) keep sharing one entry. The support and ensemble keys carry that same world-model id, and the
+    ensemble key also carries the `calibration` hash because its MLPs are sized by `head_hidden`."""
+    wm_cfg = cfg if ARMS[arm].ranked else replace(cfg, w_rank=0.0)
     base = f"{task}-{dataset}-s{seed}"
     ranked = wm_cfg.w_rank > 0
     wm_id = (wm_cfg.hash("world_model") + (f"-{wm_cfg.hash('support')}" if ranked else "")
@@ -191,11 +206,12 @@ def run_arm(cfg: Config, arm: str, task: str, dataset: str, seed: int, data_root
     train_eps, held_eps = split_episodes(eps, cfg.heldout_frac, seed)
 
     cache = ArtifactCache(Path(cache_root))
-    wm_cfg = replace(cfg, w_rank=0.0) if arm == "base" else cfg  # `base`: an unranked world model
+    wm_cfg = cfg if ARMS[arm].ranked else replace(cfg, w_rank=0.0)  # `base`, `no_rank`: an unranked world model
     base = f"{task}-{dataset}-s{seed}"
     keys = cache_keys(cfg, arm, task, dataset, seed)
     clock = _PhaseClock()
     run_id = f"{base}-{arm}-{cfg.hash('agent')}"
+    stamp = run_stamp(cfg)
     rows: list[dict] = []
     try:
         def build_world_model():
@@ -228,12 +244,13 @@ def run_arm(cfg: Config, arm: str, task: str, dataset: str, seed: int, data_root
             result = evaluate(cfg, task, wm, agent, seed * 1000 + step // cfg.ckpt_every, cfg.eval_episodes,
                               env_factory)
             diag = checkpoint_metrics(cfg, wm, agent, ctx, ens, result, held_eps,
-                                      jax.random.fold_in(_key(seed, "checkpoint"), step))
+                                      jax.random.fold_in(_key(seed, "checkpoint"), step), held_lat=held_lat)
             row = {"arm": arm, "task": task, "dataset": dataset, "seed": seed, "step": step,
                    "score": result.score, "gap": result.gap, "start_q": result.start_q,
                    "v_scale": recalib.value_scale(cfg, target_value, agent, held_lat), "mean_len": ctx.mean_len,
                    "zero_len_frac": ctx.zero_len_frac,
                    "threshold": None if ctx.threshold is None else float(ctx.threshold), **diag,
+                   "config_stamp": stamp,
                    **_agent_columns(ctx.metrics), "warnings": list(ctx.metrics.get("warnings", []))}
             row = _jsonable_row(row)
             rows.append(row)

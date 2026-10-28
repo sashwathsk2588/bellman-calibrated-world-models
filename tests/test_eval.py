@@ -17,7 +17,8 @@ from bcwm.calib.estimator import ConformalCalibrator, fit_error_head
 from bcwm.config import Config
 from bcwm.data.vd4rl import load_episodes, split_episodes
 from bcwm.envs.dmc import normalized_score
-from bcwm.eval.diagnostic import checkpoint_metrics, rho_diff_ci, spearman_ci
+from bcwm.eval.diagnostic import (checkpoint_metrics, rho_diff_ci, rho_diff_ci_clustered, spearman_ci,
+                                  spearman_ci_clustered)
 from bcwm.eval.evaluate import EvalResult, evaluate
 from bcwm.stopping import train_dyn_ensemble
 from bcwm.types import SeqBatch
@@ -71,6 +72,62 @@ def test_rho_diff_ci_is_zero_for_identical_predictors():
     x, y = rng.normal(size=80), rng.normal(size=80)
     diff, lo, hi = rho_diff_ci(x, x, y, n_boot=200)
     assert diff == 0.0 and lo == 0.0 and hi == 0.0
+
+
+def _runs(n_runs=6, per_run=5, seed=5):
+    """Checkpoints pooled from `n_runs` runs: x, y and string run labels like the study's."""
+    rng = np.random.default_rng(seed)
+    groups = np.repeat([f"ours/cheetah_run/medium/{i}" for i in range(n_runs)], per_run)
+    return rng.normal(size=n_runs * per_run), rng.normal(size=n_runs * per_run), groups
+
+
+def test_clustered_point_estimate_equals_row_estimate():
+    x, y, groups = _runs()
+    assert spearman_ci_clustered(x, y, groups, n_boot=100)[0] == spearman_ci(x, y, n_boot=100)[0]
+
+
+def test_clustered_ci_is_wider_when_rows_are_duplicated_within_runs():
+    rng = np.random.default_rng(6)
+    x6, y6 = rng.normal(size=6), rng.normal(size=6)
+    x, y, groups = np.repeat(x6, 10), np.repeat(y6, 10), np.repeat(np.arange(6), 10)
+    _, lo_r, hi_r = spearman_ci(x, y, n_boot=500)
+    _, lo_c, hi_c = spearman_ci_clustered(x, y, groups, n_boot=500)
+    assert hi_c - lo_c > hi_r - lo_r
+
+
+def test_clustered_needs_two_groups():
+    x, y, _ = _runs()
+    with pytest.raises(ValueError, match="2 groups"):
+        spearman_ci_clustered(x, y, np.zeros(x.size, int))
+    with pytest.raises(ValueError, match="2 groups"):
+        rho_diff_ci_clustered(x, x, y, ["only"] * x.size)
+
+
+def test_clustered_rejects_bad_inputs():
+    x, y, groups = _runs()
+    with pytest.raises(ValueError, match="length"):
+        spearman_ci_clustered(x, y, groups[:-1])
+    with pytest.raises(ValueError, match="NaN"):
+        spearman_ci_clustered(np.where(np.arange(x.size) == 0, np.nan, x), y, groups)
+
+
+def test_clustered_ci_is_deterministic_in_seed_and_brackets_rho():
+    x, y, groups = _runs(seed=7)
+    a = spearman_ci_clustered(x, y, groups, 200, seed=4)
+    assert a == spearman_ci_clustered(x, y, groups, 200, seed=4)
+    assert a != spearman_ci_clustered(x, y, groups, 200, seed=5)
+    assert a[1] <= a[2]
+
+
+def test_clustered_diff_uses_paired_draws():
+    x, y, groups = _runs(seed=8)
+    assert rho_diff_ci_clustered(x, x, y, groups, n_boot=200) == (0.0, 0.0, 0.0)
+
+
+def test_clustered_diff_point_estimate_equals_row_estimate():
+    rng = np.random.default_rng(9)
+    x1, x2, y, groups = *(rng.normal(size=(3, 30))), np.repeat(np.arange(6), 5)
+    assert rho_diff_ci_clustered(x1, x2, y, groups, n_boot=50)[0] == rho_diff_ci(x1, x2, y, n_boot=50)[0]
 
 
 # --------------------------------------------------------------------------- fake environment
@@ -205,7 +262,7 @@ def _ctx(head=None, calib=None):
 
 EXPECTED_KEYS = {"oracle_pixel_err", "oracle_latent_err", "oracle_bellman_err", "oracle_pred_err",
                  "deploy_pixel_err", "deploy_latent_err", "deploy_bellman_err", "deploy_pred_err",
-                 "ens_disagreement"}
+                 "ens_disagreement", "oracle_td_residual", "deploy_td_residual"}
 
 
 def test_checkpoint_metrics_returns_exactly_the_key_set_and_finite_values(cfg, wm, agent, world, small_sets):
@@ -213,9 +270,7 @@ def test_checkpoint_metrics_returns_exactly_the_key_set_and_finite_values(cfg, w
                              world.held, KEY(7))
     assert set(out) == EXPECTED_KEYS
     assert all(isinstance(v, float) and np.isfinite(v) for v in out.values()), out
-    for k in ("oracle_pixel_err", "oracle_latent_err", "oracle_bellman_err", "oracle_pred_err",
-              "deploy_pixel_err", "deploy_latent_err", "deploy_bellman_err", "deploy_pred_err",
-              "ens_disagreement"):
+    for k in EXPECTED_KEYS:
         assert out[k] > 0, k
     again = checkpoint_metrics(cfg, wm, agent, _ctx(world.head, world.calib), world.ens, world.result,
                                world.held, KEY(7))
@@ -234,6 +289,66 @@ def test_unavailable_metrics_are_nan_but_keys_are_kept(cfg, wm, agent, world, sm
     assert np.isnan(no_ens["ens_disagreement"]) and np.isfinite(no_ens["deploy_pred_err"])
     no_head = checkpoint_metrics(cfg, wm, agent, _ctx(), world.ens, world.result, world.held, KEY(7))
     assert np.isnan(no_head["deploy_pred_err"]) and np.isfinite(no_head["ens_disagreement"])
+
+
+def _fake_lat(n=5, gamma_d=1.0):
+    from bcwm.agent.latents import LatentData
+    return LatentData(None, np.zeros((n, 3), np.float32), np.zeros((n, ACTION_DIM), np.float32),
+                      np.full(n, 0.25, np.float32), np.full(n, gamma_d, np.float32), np.zeros((n, 3), np.float32))
+
+
+def test_td_residual_is_zero_for_a_consistent_critic(monkeypatch):
+    """Q = r + gamma * d * V exactly, so the critic's own TD residual vanishes."""
+    gamma = 0.9
+    rng = np.random.default_rng(0)
+    lat = _fake_lat(7)._replace(reward=rng.normal(size=7).astype(np.float32),
+                                discount=np.array([1, 1, 0, 1, 0, 1, 1], np.float32),
+                                next_feat=rng.normal(size=(7, 3)).astype(np.float32))
+    v = lambda p, f: jnp.sum(f, axis=-1)
+    monkeypatch.setattr(diagnostic, "target_value", v)
+    # Q(f, a) is looked up by row: the fake critic returns r + gamma * d * V(f')
+    q = jnp.asarray(lat.reward + gamma * lat.discount * np.asarray(v(None, lat.next_feat)))
+    monkeypatch.setattr(diagnostic, "q_min", lambda p, f, a: q)
+    assert diagnostic.td_residual(None, lat, gamma) == 0.0
+
+
+def test_td_residual_known_value(monkeypatch):
+    """Q = 1, V = 0, r = 0.25 -> |1 - 0.25| = 0.75 on every transition."""
+    monkeypatch.setattr(diagnostic, "q_min", lambda p, f, a: jnp.ones(f.shape[0]))
+    monkeypatch.setattr(diagnostic, "target_value", lambda p, f: jnp.zeros(f.shape[0]))
+    assert diagnostic.td_residual(None, _fake_lat(), 0.99) == pytest.approx(0.75)
+
+
+def test_td_residual_chunks_do_not_change_the_mean(monkeypatch):
+    """Chunking is a memory bound only: the mean is over all transitions, not a mean of chunk means."""
+    monkeypatch.setattr(diagnostic, "q_min", lambda p, f, a: jnp.ones(f.shape[0]))
+    monkeypatch.setattr(diagnostic, "target_value", lambda p, f: jnp.zeros(f.shape[0]))
+    lat = _fake_lat(10)._replace(reward=np.arange(10, dtype=np.float32) / 10)
+    expect = np.abs(1 - lat.reward).mean()
+    monkeypatch.setattr(diagnostic, "TD_CHUNK", 4)
+    assert diagnostic.td_residual(None, lat, 0.99) == pytest.approx(float(expect))
+
+
+def test_td_residual_uses_the_real_critic(cfg, wm, agent, world):
+    """End to end on a real agent: finite, positive, and equal to the formula on the whole latent set."""
+    from bcwm.agent.td3bc import q_min, target_value
+    lat = encode_episodes(wm, world.held[:2], KEY(9))
+    got = diagnostic.td_residual(agent, lat, cfg.gamma)
+    f, a = jnp.asarray(lat.feat), jnp.asarray(lat.action)
+    y = jnp.asarray(lat.reward) + cfg.gamma * jnp.asarray(lat.discount) * target_value(agent, jnp.asarray(lat.next_feat))
+    assert got == pytest.approx(float(jnp.abs(q_min(agent, f, a) - y).mean()), rel=1e-5) and got > 0
+
+
+def test_checkpoint_metrics_reuses_passed_held_latents_and_leaves_other_metrics_unchanged(
+        cfg, wm, agent, world, small_sets):
+    base = checkpoint_metrics(cfg, wm, agent, _ctx(world.head, world.calib), world.ens, world.result,
+                              world.held, KEY(7))
+    held_lat = encode_episodes(wm, world.held, KEY(11))
+    out = checkpoint_metrics(cfg, wm, agent, _ctx(world.head, world.calib), world.ens, world.result,
+                             world.held, KEY(7), held_lat=held_lat)
+    assert out["deploy_td_residual"] == pytest.approx(diagnostic.td_residual(agent, held_lat, cfg.gamma))
+    others = set(EXPECTED_KEYS) - {"deploy_td_residual"}
+    assert {k: out[k] for k in others} == {k: base[k] for k in others}  # new key splits are appended
 
 
 def test_oracle_pixel_error_matches_a_direct_open_loop_computation(cfg, wm, agent, world, small_sets, monkeypatch):

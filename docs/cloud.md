@@ -276,7 +276,7 @@ guard the budget.
 
 **Not yet executed.** The code (`bcwm/pipeline/pilot.py`, `scripts/pilot.py`) is tested on the laptop with mocked
 runs and fake metrics only. This section is Steps 6-7 of Task 15 and is the project's kill point: the verdict
-decides whether Plan 2 is written. It costs real money. Do it only after Steps 1-5 above are done (image built,
+decides which sweeps (Step 8) are launched. It costs real money. Do it only after Steps 1-5 above are done (image built,
 tests pass, camera check PASS, benchmark PASS, ledger holds the benchmark row).
 
 The pilot is `cheetah_run / medium`, arms `ours`, `ensemble`, `base`, seeds 0-2: **9 runs, but only 6
@@ -289,6 +289,23 @@ git pull && docker build -f docker/Dockerfile -t bcwm:cloud .
 ```
 
 ### 6. Launch (GPU box): one run first, inspect it, then fan out
+
+**The pilot runs on Plan 2 code, and everything cached earlier is rebuilt.** Plan 2 changed what the pilot
+measures:
+
+- The teacher sees 3 stacked frames (`frame_stack=3`, in the `teacher` hash group). The teacher key changed, so the
+  teacher and every artifact built on it (world models, support indexes, ensembles, agents) miss the cache and are
+  rebuilt; anything under `/cache` from an earlier run is simply never hit.
+- The `fixed` arm is length-matched, and matched arms re-match their threshold every `rematch_every=10_000` steps.
+- Phase 3 latents stay on the GPU when they fit (rows log `agent_device_latents`).
+- Rows log `oracle_td_residual` and `deploy_td_residual`, and there is a new `no_rank` arm (ablation only; the
+  pilot's arms are unchanged).
+
+**Stale pilot runs.** `scripts/sweep.py` (Step 8) and its reports reuse any *complete* pilot run (last metrics row
+at `agent_steps`) for cheetah_run / medium x ours / ensemble / base, and do not check which code produced it. If
+`runs/pilot` holds runs from before Plan 2, move or delete it (your call; nothing here removes it for you) and
+rerun the pilot on Plan 2 code before launching any sweep. Otherwise old results silently enter the sweep reports.
+The launcher skips complete runs too, so a stale `runs/pilot` would also make 6a/6d skip them.
 
 Do not launch all nine runs blind. Launch `ours` seed 0 alone, check that its gate opens and that its
 support check responds to the action, and only then launch the rest.
@@ -430,7 +447,73 @@ git commit -m "docs(pilot): pilot report and verdict"
 
 Then:
 
-- **CONTINUE or MIXED:** write Plan 2 (the full runs). For MIXED, the losing criterion goes first on Plan 2's risk list.
-- **PIVOT:** write the negative-result plan instead (spec 5.5). It adds one more setting with the same three arms
-  and 3 seeds, paid for from the $150 reserve (that needs `--allow-reserve`; note `scripts/pilot.py` is hardcoded to
-  `cheetah_run / medium`, so the plan must add a setting argument).
+- **CONTINUE or MIXED:** run the sweeps (Step 8). For MIXED, the losing criterion goes first on the risk list.
+- **PIVOT:** run the `pivot` sweep (Step 8). It adds one more setting (walker_walk / medium_expert) with the same
+  three arms and 3 seeds, paid for from the $150 reserve (that needs `--allow-reserve`).
+
+### 8. Sweeps (GPU box)
+
+Only after the pilot verdict (Step 7), and only if `runs/pilot` holds Plan 2 runs (see the stale-runs note in
+Step 6). `scripts/sweep.py` has three sweeps: `main` (6 settings x `ours`, `base` x 3 seeds, 36 runs), `ablation`
+(cheetah_run / medium x `ours`, `ensemble`, `pixel`, `fixed`, `no_support`, `no_calib`, `no_rank` x 3 seeds, 21
+runs) and `pivot` (walker_walk / medium_expert x `ours`, `ensemble`, `base` x 3 seeds, 9 runs). Defaults:
+`--out-root runs/sweeps`, `--ledger runs/ledger.csv`, `--pilot-root runs/pilot`, `--results-dir results`.
+
+**8a. Plan first.** `plan` only reads. It prints one row per run (`done` / `todo`), the estimated dollars, and the
+cumulative total against `budget_usd - reserve_usd`.
+
+```bash
+bcwm python scripts/sweep.py plan --sweep main
+```
+
+Check the projected cost against the remaining budget before launching. Until three runs are in the ledger the
+estimate is the per-run cap (8 h); after that it is 1.25 x the largest measured run, so re-plan after the first runs
+land. If the last cumulative figure is over `budget - reserve`, `launch` will stop at that run and exit 1.
+
+**8b. Launch, per the verdict.** `launch` checks the budget before every run, skips runs that already finished
+(rerun the same command after an interruption), and reuses complete pilot runs in place: cheetah_run / medium x
+`ours`, `ensemble`, `base` are neither repeated nor charged twice. It exits nonzero if the budget guard stopped it.
+
+- **CONTINUE:** `main`, then `ablation`.
+
+```bash
+bcwm python scripts/sweep.py launch --sweep main --data-root /data/vd4rl --cache-root /cache
+```
+
+```bash
+bcwm python scripts/sweep.py launch --sweep ablation --data-root /data/vd4rl --cache-root /cache
+```
+
+- **PIVOT:** `pivot` only, from the reserve.
+
+```bash
+bcwm python scripts/sweep.py launch --sweep pivot --data-root /data/vd4rl --cache-root /cache --allow-reserve
+```
+
+Pass the same `--out-root`, `--ledger` and `--cache-root` on every launch and resume. `--tiny` is for smoke tests
+only (it uses `Config.tiny()` and skips the episode-length check); `launch --tiny` refuses to run without explicit
+`--out-root` and `--ledger`, so it cannot write into the real sweep paths. Do not use it on the GPU box.
+
+**8c. Report.** `report` only reads the metrics files and writes `main.md`, `ablation.md`, `diagnostic.md` and
+`diagnostic_rows.csv` into `results/`. A run counts only if its last row is at `agent_steps`; incomplete runs are shown
+as incomplete and never used as results.
+
+```bash
+bcwm python scripts/sweep.py report
+```
+
+Run `report` **without `--sweep`** (all three sweeps), or with `--sweep` naming every sweep you launched. Passing a
+single `--sweep` still rewrites `results/main.md` and the other files, but from only that sweep's runs, so the tables
+that need other sweeps are incomplete. It needs no GPU and runs on the laptop after copying `runs/sweeps`,
+`runs/pilot` and `runs/ledger.csv` over (use `.venv/bin/python scripts/sweep.py report` there).
+
+**Override runs stay out of sweeps.** Runs started with `run_arm.py --override` must go in their own `--out-root`, never `runs/sweeps` or `runs/pilot`. The sweep launcher and reports
+only read `--out-root` and `--pilot-root`, so an override run kept elsewhere is excluded; one placed under either root
+would be mistaken for a default-config result.
+
+Commit the reports:
+
+```bash
+git add results/main.md results/ablation.md results/diagnostic.md results/diagnostic_rows.csv
+git commit -m "docs(results): sweep reports"
+```

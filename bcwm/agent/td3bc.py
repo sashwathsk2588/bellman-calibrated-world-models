@@ -22,6 +22,8 @@ refit on train segments and recalibrated on held-out ones (for every arm), `err_
 `err_threshold_rel * std(real 1-step held-out targets)`, and each arm's gate is rebuilt:
 
     ours / no_support          calibrated_bellman at err_threshold (with / without support)
+    no_rank                    the `ours` gate (calibrated_bellman, with support) on the unranked world model
+                               that `base` trains (`ArmSpec.ranked = False`)
     base                       fixed signal at +inf (no support): always runs to H_max
     fixed / ensemble / pixel / no_calib
                                threshold matched to the mean length the `ours` rule gives on the same
@@ -216,16 +218,18 @@ class ArmSpec:
     name: str
     use_support: bool
     signal_kind: str
+    ranked: bool = True  # False: the arm trains on the world model made with `w_rank = 0` (see `run.cache_keys`)
 
 
 ARMS = {
-    "base": ArmSpec("base", False, "fixed"),
+    "base": ArmSpec("base", False, "fixed", ranked=False),
     "ours": ArmSpec("ours", True, "calibrated_bellman"),
     "ensemble": ArmSpec("ensemble", True, "ensemble"),
     "pixel": ArmSpec("pixel", True, "calibrated_pixel"),
     "fixed": ArmSpec("fixed", True, "horizon"),
     "no_support": ArmSpec("no_support", False, "calibrated_bellman"),
     "no_calib": ArmSpec("no_calib", True, "raw_bellman"),
+    "no_rank": ArmSpec("no_rank", True, "calibrated_bellman", ranked=False),
 }
 
 

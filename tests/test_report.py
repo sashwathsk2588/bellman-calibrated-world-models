@@ -24,7 +24,7 @@ def _row(run: Run, step: int, score: float, rng, **extra) -> dict:
     """One synthetic checkpoint row with every field a real row carries (finite, random diagnostics)."""
     row = {"arm": run.arm, "task": run.task, "dataset": run.dataset, "seed": run.seed, "step": step,
            "score": score, "gap": float(rng.normal()), "v_scale": float(rng.uniform(1, 2)),
-           "mean_len": 3.0, "zero_len_frac": 0.1, "threshold": 0.5}
+           "mean_len": 3.0, "zero_len_frac": 0.1, "threshold": 0.5, "config_stamp": "stampA"}
     row.update({k: float(rng.uniform(0.1, 1.0)) for k in KEYS})
     row.update(extra)
     return row
@@ -313,6 +313,54 @@ def test_write_reports_creates_the_four_files(tmp_path):
     assert all(p.is_file() and p.parent == results for p in paths)
     assert "≥ best 4/6" in (results / "main.md").read_text()
     assert len(list(csv.DictReader((results / "diagnostic_rows.csv").open()))) == 36 * 2
+
+
+def _warning_line(path):
+    return next((l for l in path.read_text().splitlines() if l.startswith("**Warning:**")), None)
+
+
+def test_reports_warn_when_runs_from_different_stamps_are_mixed(tmp_path):
+    out = tmp_path / "sweeps"
+    _runs(out, _scores(ours_wins=4))                                   # all stampA
+    for seed in SEEDS:                                                 # a few runs from another config / old code
+        _make(out, Run("walker_walk", "mixed", "ours", seed), 50.0, config_stamp="stampB")
+    _make(out, Run("walker_walk", "mixed", "base", 0), 30.0, config_stamp=None)
+    results = tmp_path / "res"
+    report.write_reports(["main"], out, None, results, STEPS, n_boot=20)
+    for name in ("main.md", "ablation.md", "diagnostic.md"):
+        line = _warning_line(results / name)
+        assert line is not None, name
+        assert line.startswith("**Warning:** runs from 3 different configs/code versions are mixed: ")
+        assert "stampA: 32" in line and "stampB: 3" in line and "unstamped: 1" in line
+        assert results.joinpath(name).read_text().splitlines().index(line) <= 4     # near the top
+
+
+def test_reports_do_not_warn_when_every_run_has_the_same_stamp(tmp_path):
+    out = tmp_path / "sweeps"
+    _runs(out, _scores(ours_wins=4))
+    results = tmp_path / "res"
+    report.write_reports(["main"], out, None, results, STEPS, n_boot=20)
+    assert all(_warning_line(results / n) is None for n in ("main.md", "ablation.md", "diagnostic.md"))
+
+
+def test_reports_warn_when_no_run_carries_a_stamp(tmp_path):
+    out = tmp_path / "sweeps"
+    _runs(out, {("walker_walk", "mixed"): (50.0, 30.0)}, config_stamp=None)
+    report.write_reports(["main"], out, None, tmp_path / "res", STEPS, n_boot=20)
+    line = _warning_line(tmp_path / "res" / "main.md")
+    assert line is not None and "unstamped: 6" in line
+
+
+def test_report_loads_a_stale_complete_pilot_run_rather_than_dropping_it(tmp_path):
+    pilot_root, out = tmp_path / "pilot", tmp_path / "out"
+    run = Run(pilot.TASK, pilot.DATASET, "ours", 0)
+    d = pilot.run_dir(pilot_root, "ours", 0)
+    d.mkdir(parents=True)
+    (d / "metrics.jsonl").write_text(json.dumps(_row(run, STEPS, 77.0, np.random.default_rng(0))) + "\n")
+    _make(out, Run(pilot.TASK, pilot.DATASET, "base", 0), 10.0, config_stamp="stampB")
+    report.write_reports(["main"], out, pilot_root, tmp_path / "res", STEPS, n_boot=20)
+    line = _warning_line(tmp_path / "res" / "main.md")
+    assert "stampA: 1" in line and "stampB: 1" in line
 
 
 def test_write_reports_survives_an_empty_sweep(tmp_path):

@@ -19,7 +19,7 @@ import bcwm.pipeline.run as run_mod
 from bcwm.config import Config
 from bcwm.pipeline.artifacts import ArtifactCache
 from bcwm.pipeline.costlog import BudgetExceeded, CostLedger
-from bcwm.pipeline.run import RunSummary, cache_keys, run_arm
+from bcwm.pipeline.run import RunSummary, cache_keys, run_arm, run_stamp
 from bcwm.stopping.ensemble import EnsParams, ens_predict, init_ensemble
 from bcwm.support.knn import KnnSupport
 from bcwm.teacher.iql import init_teacher, teacher_feat, teacher_q
@@ -204,6 +204,19 @@ def test_existing_arms_keep_their_cache_keys():
         assert _keys(cfg, arm) == expect, arm
 
 
+def test_run_stamp_covers_the_agent_and_eval_settings_and_the_artifact_versions(monkeypatch):
+    cfg = Config.tiny()
+    stamp = run_stamp(cfg)
+    assert stamp == f"{cfg.hash('agent')}-{cfg.hash('eval')}-{run_mod._version_tag(*run_mod.ARTIFACT_VERSION)}"
+    for change in ({"agent_steps": cfg.agent_steps + 1}, {"ckpt_every": cfg.ckpt_every + 1},
+                   {"eval_episodes": cfg.eval_episodes + 1}, {"knn_k": cfg.knn_k + 1}):   # agent / eval / dependencies
+        assert run_stamp(replace(cfg, **change)) != stamp, change
+    monkeypatch.setitem(run_mod.ARTIFACT_VERSION, "ensemble", run_mod.ARTIFACT_VERSION["ensemble"] + 1)
+    assert run_stamp(cfg) != stamp
+    # the stamp is written into rows only: no cache key depends on it
+    assert all(stamp not in k for k in _keys(cfg).values())
+
+
 def test_ensemble_key_depends_on_head_hidden_and_the_ensemble_fields():
     cfg = Config.tiny()
     for change in ({"head_hidden": cfg.head_hidden + 1}, {"n_heads": cfg.n_heads + 1}, {"ens_steps": cfg.ens_steps + 1}):
@@ -310,10 +323,13 @@ def test_checkpoint_rows_carry_td_residual(runs):
     """The critic's own TD residual (Fujimoto comparison) is logged, finite and non-negative, on every row."""
     from bcwm.eval.diagnostic import KEYS
     assert {"oracle_td_residual", "deploy_td_residual"} <= set(KEYS)
-    out, *_ = runs
+    out, _, _, cfg = runs
     summary = out["ours"][0]
     rows = [json.loads(l) for l in (summary.out_dir / "metrics.jsonl").read_text().splitlines()]
     assert rows
+    for name in ("ours", "ensemble", "base"):      # every arm's rows carry the run's stamp (final review I3)
+        arm_rows = [json.loads(l) for l in (out[name][0].out_dir / "metrics.jsonl").read_text().splitlines()]
+        assert {r["config_stamp"] for r in arm_rows} == {run_stamp(cfg)}
     for row in rows:
         for k in ("oracle_td_residual", "deploy_td_residual"):
             assert isinstance(row[k], float) and math.isfinite(row[k]) and row[k] >= 0, (k, row[k])

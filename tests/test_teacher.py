@@ -1,4 +1,5 @@
 from dataclasses import replace
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -40,8 +41,9 @@ def test_teacher_update_runs_and_outputs_have_documented_shapes(synthetic_datase
 
 
 def test_teacher_update_folds_unfolded_stacks_on_device():
-    """An unfolded [B, k, H, W, 3] batch (what train_teacher feeds) gives bit-identical updates to the
-    host-folded [B, H, W, 3k] batch."""
+    """An unfolded [B, k, H, W, 3] batch (what train_teacher feeds) gives the same update as the host-folded
+    [B, H, W, 3k] batch: bit-identical on CPU, and to float32 rounding on a GPU, where the two layouts compile to
+    differently fused kernels whose summation order differs even at full matmul precision."""
     cfg = replace(Config.tiny(), frame_stack=3)
     folded = _batch(cfg, n=8)
     unfolded = folded._replace(**{f: jnp.moveaxis(getattr(folded, f).reshape(8, 64, 64, 3, 3), 3, 1)
@@ -50,9 +52,13 @@ def test_teacher_update_folds_unfolded_stacks_on_device():
     state = init_teacher(cfg, jax.random.PRNGKey(0), action_dim=2)
     s1, m1 = teacher_update(state, folded, jax.random.PRNGKey(1), cfg=cfg)
     s2, m2 = teacher_update(state, unfolded, jax.random.PRNGKey(1), cfg=cfg)
+    exact = jax.default_backend() == "cpu"
+    same = np.testing.assert_array_equal if exact else partial(np.testing.assert_allclose, rtol=1e-5, atol=1e-6)
     for a, b in zip(jax.tree_util.tree_leaves(s1.params), jax.tree_util.tree_leaves(s2.params)):
-        np.testing.assert_array_equal(a, b)
-    assert {k: float(v) for k, v in m1.items()} == {k: float(v) for k, v in m2.items()}
+        same(a, b)
+    assert m1.keys() == m2.keys()
+    for k in m1:
+        same(float(m1[k]), float(m2[k]))
 
 
 def test_target_is_polyak_average_of_new_online():

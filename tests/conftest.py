@@ -1,8 +1,14 @@
 import uuid
 from pathlib import Path
 
+import jax
 import numpy as np
 import pytest
+
+# On a GPU, JAX's default float32 matmul precision is reduced (TF32-like), which breaks the tests that compare two
+# computations exactly or to ~1e-6 (kNN distances, teacher keys, RSSM observe vs obs_step). Full precision makes
+# them pass on an RTX 4090 as on CPU, where it is already the default. Training code keeps JAX's default.
+jax.config.update("jax_default_matmul_precision", "highest")
 
 N_EPISODES = 6
 EP_LEN = 20  # arrays carry EP_LEN + 1 entries (Dreamer layout)

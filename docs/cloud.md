@@ -3,10 +3,10 @@
 Everything here runs on a **rented GPU box**. The laptop (8 GB RAM, tight disk) never builds the image,
 never downloads V-D4RL, and never runs the benchmark. `scripts/fetch_vd4rl.sh` refuses to run on macOS.
 
-**Status of this document: written, not yet executed.** The Dockerfile has not been built, the fetch script
-has never talked to Google Drive (it was exercised offline against a fake `gdown` only), and the benchmark
-has only been run on the tiny CPU config with synthetic data. The Results section below is blank until
-someone fills it in on a GPU box.
+**Status of this document: Steps 0-4 ran once, on Runpod (2026-11-07; see "On Runpod" under Step 1 and the
+Results in Step 5).** The Dockerfile itself has still never been built: Runpod has no Docker inside a Pod, so its
+steps ran in a venv instead. Step 2 used a 100-episode Hugging Face subset, because Google Drive was refusing
+downloads. The rewritten fetch script (one folder, by id) has been tested only against a fake `gdown`.
 
 Files:
 
@@ -15,21 +15,22 @@ Files:
 | `docker/Dockerfile` | CUDA 12.4.1 + cuDNN runtime, Ubuntu 22.04, Python 3.11, `jax[cuda12]==0.10.2`, the package, `gdown`, `MUJOCO_GL=egl`; dependency layers precede the source copy |
 | `constraints.txt` | exact versions the tests passed with locally (jax/jaxlib 0.10.2, flax 0.12.8, optax 0.2.8, mujoco 3.16.0, dm_control 1.0.49, numpy, scipy); every `pip install` in the image uses it, and `tests/test_pins.py` fails if an environment drifts from it |
 | `.dockerignore` | keeps `.venv`, `.git`, caches and data out of the build context |
-| `scripts/fetch_vd4rl.sh` | `TASK DATASET [--all]`: downloads and lays out `main/TASK/DATASET/64px` |
+| `scripts/fetch_vd4rl.sh` | `TASK DATASET [--folder-id ID]`: downloads only `main/TASK/DATASET/64px` by its Drive folder id, with retries (`--whole-folder` for the old full download) |
 | `scripts/check_camera.py` | eval camera vs dataset `is_first` frames (PASS / FAIL at 10/255) |
 | `scripts/bench_timing.py` | runs 1% of each phase for the `ours` and `ensemble` arms, projects GPU-hours, PASS / FAIL / INVALID against `max_gpu_hours_per_run` |
 | `scripts/check_support.py` | after Phases 0-2 are cached: in-support rates of logged / perturbed / uniform-random actions on held-out latents, PASS / FAIL |
 
 ## 0. Pre-flight on the GPU box
 
-You need Docker with the NVIDIA container toolkit, and enough free disk for the **whole** Drive folder
-(see "Data fetch caveats": its size is unknown to me). Check:
+You need Docker with the NVIDIA container toolkit (on Runpod, which has no Docker inside a Pod, see "On Runpod"
+under Step 1), and about 1 GB of free disk per V-D4RL setting: Step 2 fetches one 64px folder, about 200 MB for
+`cheetah_run/medium`. Check:
 
 ```bash
 nvidia-smi                      # note the GPU model and the $/hr from the provider's page (Step 5)
 df -h /data /cache              # create them first: sudo mkdir -p /data /cache && sudo chown $USER /data /cache
 git clone <this repo> && cd <repo>
-git checkout pilot-codebase
+git checkout main
 mkdir -p runs                   # mounted into the container; ledger and benchmark output go here
 ```
 
@@ -57,6 +58,37 @@ If the `sim` tests fail with an EGL / GL error:
    Do not silently keep the fallback for the benchmark: evaluation episodes in Phase 3 render every step.
 3. Write what happened in the Results section. Do not skip the `sim` tests.
 
+On a GPU, JAX runs float32 matmuls at reduced (TF32-like) precision by default. `tests/conftest.py` therefore sets
+full precision for the test run; without it, 8 tests that compare two computations exactly or to ~1e-6 fail on an
+RTX 4090 although the code is correct. Training keeps JAX's default.
+
+### On Runpod (no Docker)
+
+A Runpod Pod is itself a container, so `docker build` and the `bcwm` helper do not work there. This is what ran
+Steps 0-4 on 2026-11-07 (Results below):
+
+- **Pod:** Secure Cloud (network volumes attach only there), image
+  `runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04` (official template `runpod-torch-v240`: the same CUDA
+  12.4.1, Ubuntu 22.04 and Python 3.11 as `docker/Dockerfile`, and it runs `sshd`), port `22/tcp` with `startSsh`,
+  30 GB container disk, env `MUJOCO_GL=egl`.
+- **Storage:** a network volume in the Pod's data center mounted at `/workspace`, with `/data -> /workspace/data` and
+  `/cache -> /workspace/cache` symlinked, so the data and the artifact cache outlive the Pod. The container disk is
+  wiped when a Pod stops.
+- **Code:** the repo has no remote, so copy a bundle: `git bundle create bcwm.bundle main` on the laptop, `scp` it to
+  `/workspace`, then `git clone -b main /workspace/bcwm.bundle /root/QRLWorld` on the Pod.
+- **Environment:** the Dockerfile's steps, run in place:
+  ```bash
+  apt-get update && apt-get install -y --no-install-recommends libegl1 libgl1 libosmesa6 zip unzip
+  python3.11 -m venv /root/venv && . /root/venv/bin/activate && cd /root/QRLWorld
+  pip install --no-cache-dir -c constraints.txt "jax[cuda12]==0.10.2"
+  python -c "import tomllib; p = tomllib.load(open('pyproject.toml', 'rb'))['project']; print('\n'.join(p['dependencies'] + p['optional-dependencies']['dev']))" > /tmp/req.txt
+  pip install --no-cache-dir -c constraints.txt -r /tmp/req.txt gdown
+  pip install --no-cache-dir -c constraints.txt -e '.[dev]'
+  ```
+- **Commands:** wherever this runbook writes `bcwm <command>`, run `<command>` in that venv from `/root/QRLWorld`.
+  Run long jobs under `nohup setsid ... &`, with output to `/workspace/runs`, so a dropped SSH session does not
+  kill them.
+
 ## 2. Fetch one V-D4RL setting and load it
 
 **Fetch on a cheap machine, not on the GPU box.** The download is slow, rate-limited and of unknown size
@@ -71,8 +103,8 @@ bcwm bash scripts/fetch_vd4rl.sh cheetah_run medium
 ```
 
 Expected output ends with `fetched: /data/vd4rl/main/cheetah_run/medium/64px` and a line `npz files: N`
-(N is the episode count; V-D4RL Table 5 gives about 100K transitions per dataset). Then load it with the
-default `expected_len` check:
+(N is the episode count: 200 episodes of 500 transitions for `cheetah_run/medium`, about 100K transitions, as in
+V-D4RL Table 5). Then load it with the default `expected_len` check:
 
 ```bash
 bcwm python - <<'PY'
@@ -91,36 +123,26 @@ data was recorded: stop and report), and about 100,000 transitions in total.
 
 ### Data fetch caveats (read before trusting the script)
 
-- **The exact Google Drive layout is unverified.** I could not inspect the folder
-  (`15HpW6nlJexJP5A4ygGk-1plqt9XdcWGI`) from the laptop. The script looks for a directory matching
-  `*/main/TASK/DATASET` anywhere in the downloaded tree, unpacks any zips it finds there (split `X.zip` +
-  `X.z01...` via `zip -s 0`, or `X.zip.001...` via `cat`), takes the `64px` directory and moves it to
-  `$VD4RL_ROOT/main/TASK/DATASET/64px`. For `mixed` it also accepts a folder named `medium_replay`. **Check
-  the result by eye on first use** (`find /data/vd4rl -maxdepth 4 | head`). If the layout differs the script
-  stops, prints the downloaded tree, and keeps it in `/data/vd4rl/_gdown_stage` for inspection.
-- **`gdown --folder` has a file-count limit: about 50 files per folder.** A folder with more files is
-  refused or truncated, and a `64px` folder with one npz file per episode is likely to exceed it. Options, in
-  order:
-  1. Pass the override flag through: `GDOWN_ARGS="--remaining-ok" bash scripts/fetch_vd4rl.sh ...` (this
-     downloads only the first 50 files per folder, so it is only useful if the data is stored as a few zip
-     parts; check the flag exists in the installed `gdown` version with `gdown --help`).
-  2. **Fallback: the folder's zip archives.** In the Drive web UI, open `main/TASK/DATASET`, and either
-     download the zip archive(s) there or use "Download" on the folder (Drive zips it). Copy the file IDs
-     and fetch them one by one, then unpack so that `64px/*.npz` ends up in the right place:
-     ```bash
-     mkdir -p /data/vd4rl/main/cheetah_run/medium && cd /data/vd4rl/main/cheetah_run/medium
-     gdown "https://drive.google.com/uc?id=<FILE_ID>" -O 64px.zip
-     unzip -q 64px.zip            # split parts: zip -s 0 64px.zip --out joined.zip && unzip -q joined.zip
-     ls 64px | head; ls 64px/*.npz | wc -l
-     ```
-- **Disk.** The script prints the free space before downloading and warns when it is under 50 GB (override the threshold with `VD4RL_MIN_FREE_GB`). `gdown --folder` cannot pick a sub-folder, so the script downloads the *whole* Drive folder into
-  `/data/vd4rl/_gdown_stage`, moves the wanted directory out, and deletes the stage. The full folder
-  covers every task, dataset and resolution; I do not know its size. Check `df -h /data` first. A failed run
-  leaves the stage behind (so a retry can reuse it); delete it with `rm -rf /data/vd4rl/_gdown_stage` when done.
-  `--all` keeps the stage after a successful run.
-- The script is idempotent: if `main/TASK/DATASET/64px` already has npz files it prints the count and exits.
-- Google Drive rate-limits public files ("Too many users have viewed or downloaded this file"). Retry later,
-  or use a copy of the folder in your own Drive.
+- **Layout (seen on 2026-11-07).** The Drive folder `15HpW6nlJexJP5A4ygGk-1plqt9XdcWGI` holds `distracting/`
+  and `main/TASK/DATASET/{64px,84px}/` with one `.npz` per episode (no zip archives); `mixed` is the folder
+  `medium_replay`. `gdown --folder` listed it without hitting any file-count limit.
+- **One folder, by id.** The script fetches only `main/TASK/DATASET/64px`, by its Drive folder id, from a table in
+  the script (`cheetah_run`: `medium`, `medium_expert`, `mixed`). For any other setting, `walker_walk` included,
+  pass `--folder-id ID`: open the folder in the Drive web UI, where the id is the last part of its URL.
+  `--whole-folder` keeps the old behaviour (download the whole folder, tens of GB, and move the wanted directory
+  out), but use it only to discover an id. It sends thousands of requests, and on 2026-11-07 that is what got
+  Drive to refuse every further download from the box.
+- **Rate limits.** Drive refuses individual files under load ("Cannot retrieve the public link of the file ...
+  or have had many accesses"). The script retries `VD4RL_RETRIES` times (default 3, `VD4RL_RETRY_WAIT` seconds
+  apart, default 60) with `gdown --continue`, so fetched files are kept. It writes a `.complete` marker only
+  after a clean attempt, so rerunning resumes a partial folder. If Drive keeps refusing, wait for its quota to
+  reset (often about a day), or use a copy of the folder in your own Drive.
+- **Hugging Face mirror (partial).** `conglu/vd4rl` on Hugging Face has `vd4rl/main/cheetah_run/medium/64px`, but
+  only **100 of the 200** episodes on Drive (the same files, about 50K transitions). It is enough for Steps 3-4,
+  since timing is per step, but not for the pilot or the main runs: the published baselines use the full
+  datasets. It downloads with plain `curl` from
+  `https://huggingface.co/datasets/conglu/vd4rl/resolve/main/vd4rl/main/TASK/DATASET/64px/<file>.npz`.
+- The script is idempotent: a folder with its `.complete` marker is reported and left alone.
 
 ## 3. Check that the eval camera matches the data
 
@@ -235,19 +257,19 @@ which changes Phase 3 step time, so rerun the Step 4 timing benchmark on Plan 2 
 
 | Item | Value |
 |---|---|
-| Date | |
-| Provider / instance | |
-| GPU type | |
-| $/hr (as billed) | |
-| Image tag / git commit | |
-| Step 1: `pytest -v` | passed / failed / skipped = |
-| Step 2: episodes, transitions | |
-| Step 3: camera check (max channel diff, PASS/FAIL) | |
-| Step 4: projected h per phase (0 / 1 / 2 / 3) | |
-| Step 4: projected total, `ours` arm / `ensemble` arm (limit 8.0 for the larger) | |
-| Step 4: `phase2_ensemble` projected h | |
-| Benchmark wall time and spend (ledger row) | |
-| Drive layout notes (anything the fetch script had to work around) | |
+| Date | 2026-11-07 |
+| Provider / instance | Runpod Secure Cloud, EU-RO-1, Pod `ddwp10g5pp2i6q` (terminated), network volume `hxahiqo0cn` (100 GB, kept) |
+| GPU type | NVIDIA GeForce RTX 4090, 24 GB (driver 595.91.07, host CUDA 13.2); 32 vCPUs, 187 GB RAM |
+| $/hr (as billed) | $0.89 (catalog Secure price; whole session ~62 min, ~$0.92 by the clock, plus the volume at ~$0.07/GB/month) |
+| Image tag / git commit | `runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04` + venv from `constraints.txt` (see "On Runpod") / `813aa7f` |
+| Step 1: `pytest -v` | 439 passed / 8 failed / 0 skipped (`sim` tests ran with EGL). The 8 were GPU-precision failures: 7 pass at full matmul precision, and `test_teacher_update_folds_unfolded_stacks_on_device` needs a tolerance on GPU. Both are fixed in `tests/` after this run, but the fix has not been re-run on a GPU. |
+| Step 2: episodes, transitions | 100 episodes, 50,000 transitions: the Hugging Face subset, because Drive was refusing downloads. The full Drive folder has 200 episodes (~100K). |
+| Step 3: camera check (max channel diff, PASS/FAIL) | 0.16, PASS |
+| Step 4: projected h per phase (0 / 1 / 2 / 3) | `ours`: 0.20 / 1.40 / 0.00 / 0.59; `ensemble`: 0.20 / 1.40 / 0.00 (+0.03 ensemble) / 0.63 |
+| Step 4: projected total, `ours` arm / `ensemble` arm (limit 8.0 for the larger) | 2.19 / 2.25, PASS |
+| Step 4: `phase2_ensemble` projected h | 0.03 |
+| Benchmark wall time and spend (ledger row) | 0.105 h, $0.093 at $0.89/h |
+| Drive layout notes (anything the fetch script had to work around) | The whole-folder download pulled `distracting/` first and triggered Drive's per-file refusals, so the script now fetches one 64px folder by id. Phase 2 was timed on half the data (1.0 s measured), which is negligible against the total. |
 
 ## 6. Commit
 

@@ -232,7 +232,7 @@ config is reused.
 
 | Date | Field | Old | New | Reason (projected hours before / after) |
 |---|---|---|---|---|
-| | | | | |
+| 2026-11-11 | `err_threshold_rel` | 0.1 | 0.5 | Pilot gate shut, not a benchmark change: `ours/s0` had `zero_len_frac` 0.92-0.95 from 100k on. A replay of its checkpoints showed that the Bellman bound, not the support check, cuts the rollouts (plan2-rulings R13). |
 
 (Leave empty if the first benchmark passed.)
 

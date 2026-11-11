@@ -7,7 +7,8 @@ order then time order. Dreamer convention (see bcwm.types): transition t is
 (post_t, action[t+1], reward[t+1], discount[t+1], post_{t+1}).
 
 Real TD batches and imagination start states are sampled from `LatentData`; the Phase-2 support index
-is fit on `support_key(feat, action)` of it. Arrays are host NumPy; `device_latents` makes an optional
+is fit on `support_key(feat, action)` of it. `feat` here is `rssm.agent_feat` (deter + class probabilities),
+not the world model's sampled `feat`: one fixed sample per frame is what the actor would memorise (R14). Arrays are host NumPy; `device_latents` makes an optional
 device copy for the per-step gathers when it fits in `DEVICE_BUDGET_FRAC` of device memory.
 """
 from typing import NamedTuple
@@ -16,7 +17,7 @@ import jax
 import numpy as np
 
 from bcwm.types import RSSMState, SeqBatch
-from bcwm.world_model.rssm import WMParams, feat, observe
+from bcwm.world_model.rssm import WMParams, agent_feat, observe
 
 ENCODE_CHUNK = 16  # episodes per observe call (episodes of equal length are batched together)
 DEVICE_BUDGET_FRAC = 0.3  # the most of the device's bytes_limit a device copy of the latents may use
@@ -25,17 +26,17 @@ DEVICE_BUDGET_FRAC = 0.3  # the most of the device's bytes_limit a device copy o
 class LatentData(NamedTuple):
     """Flattened transitions; every leaf has leading axis N = total number of transitions."""
     start: RSSMState        # posterior state at t (deter [N, deter], logits / stoch [N, stoch, classes])
-    feat: np.ndarray        # f32 [N, D]  feat(start)
+    feat: np.ndarray        # f32 [N, D]  agent_feat(start): deter + class probabilities, never the sample
     action: np.ndarray      # f32 [N, A]  action[t+1], taken at frame t
     reward: np.ndarray      # f32 [N]     reward[t+1]
     discount: np.ndarray    # f32 [N]     discount[t+1]
-    next_feat: np.ndarray   # f32 [N, D]  feat of the posterior at t+1
+    next_feat: np.ndarray   # f32 [N, D]  agent_feat of the posterior at t+1
 
 
 @jax.jit
 def _posterior(wm: WMParams, batch: SeqBatch, key):
     post, _ = observe(wm, batch, key)
-    return post, feat(post)
+    return post, agent_feat(post)
 
 
 def encode_episodes(wm: WMParams, eps: list[dict], key) -> LatentData:

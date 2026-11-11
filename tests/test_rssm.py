@@ -8,7 +8,7 @@ import pytest
 from bcwm.config import Config
 from bcwm.data.vd4rl import load_episodes, sample_sequences
 from bcwm.types import RSSMState, SeqBatch
-from bcwm.world_model.rssm import (decode, feat, img_step, obs_step, observe, q_head, reward_head,
+from bcwm.world_model.rssm import (agent_feat, decode, feat, img_step, obs_step, observe, q_head, reward_head,
                                    wm_init, wm_loss)
 from bcwm.world_model.train import train_world_model
 
@@ -290,3 +290,22 @@ def test_obs_step_iterated_reproduces_observe(cfg, params):
         for name in RSSMState._fields:
             x = np.stack([np.asarray(getattr(s, name)) for s in got], axis=1)
             np.testing.assert_allclose(x, np.asarray(getattr(ref, name)), atol=1e-4, err_msg=name)
+
+
+def test_agent_feat_is_deter_plus_class_probabilities_and_ignores_the_sample(cfg, params):
+    """The agent's input: `deter` and the softmax of the logits, never the sampled one-hot code. Two filtering
+    steps that differ only in the sampling key give different `feat` but the same `agent_feat`."""
+    batch = _batch(cfg)
+    B = cfg.wm_batch
+    zero = RSSMState(jnp.zeros((B, cfg.deter)), jnp.zeros((B, cfg.stoch, cfg.classes)),
+                     jnp.zeros((B, cfg.stoch, cfg.classes)))
+    a0 = jnp.zeros((B, ACTION_DIM))
+    p1, _ = obs_step(params, zero, a0, batch.image[:, 0], jax.random.PRNGKey(1))
+    p2, _ = obs_step(params, zero, a0, batch.image[:, 0], jax.random.PRNGKey(2))
+    f = np.asarray(agent_feat(p1))
+    assert f.shape == (B, cfg.deter + cfg.stoch * cfg.classes) == np.asarray(feat(p1)).shape
+    np.testing.assert_allclose(f[:, :cfg.deter], np.asarray(p1.deter))
+    probs = np.asarray(jax.nn.softmax(p1.logits, -1)).reshape(B, -1)
+    np.testing.assert_allclose(f[:, cfg.deter:], probs, rtol=1e-6, atol=1e-7)
+    np.testing.assert_array_equal(f, np.asarray(agent_feat(p2)))
+    assert not np.array_equal(np.asarray(feat(p1)), np.asarray(feat(p2)))  # the sample does differ

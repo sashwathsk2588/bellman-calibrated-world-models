@@ -6,8 +6,11 @@ pair is in the dataset support (or `support is None`) AND `signal.score(f_{k-1},
 `L` is the number of consecutive passing steps from k = 1; the rollout stops at the first failure, and
 the Q-target bootstraps from the last passing latent `f_L`:
 
-    f_0 = feat(start), a_k = policy_fn(f_k), state_k = img_step(state_{k-1}, a_{k-1}), f_k = feat(state_k)
-    r_hat_{k-1} = reward_head(f_k)            (received on arriving at f_k)
+    f_0 = agent_feat(start), a_k = policy_fn(f_k), state_k = img_step(state_{k-1}, a_{k-1}), f_k = agent_feat(state_k)
+    r_hat_{k-1} = reward_head(feat(state_k))  (received on arriving at state_k)
+
+Policy, value, signal and support all see `agent_feat` (deter + prior class probabilities); only the world
+model's reward head sees the model's own sampled `feat` (see bcwm.world_model.rssm, plan2-rulings R14).
     target = sum_{i<L} gamma^i r_hat_i + gamma^L q_target_fn(f_L)       (L = 0: target = q_target_fn(f_0))
 
 All `H_max` steps are always computed under `lax.scan`; a running alive mask freezes the accumulators
@@ -22,7 +25,7 @@ import jax.numpy as jnp
 
 from bcwm.support.knn import KnnSupport, support_key
 from bcwm.types import RSSMState
-from bcwm.world_model.rssm import WMParams, feat, img_step, reward_head
+from bcwm.world_model.rssm import WMParams, agent_feat, feat, img_step, reward_head
 
 
 class ImaginedBatch(NamedTuple):
@@ -43,7 +46,7 @@ def imagine_truncated(wm: WMParams, policy_fn: Callable, q_target_fn: Callable, 
     Python int; `threshold`, `start`, `wm`, `support` and `key` may be traced.
     """
     sg = jax.lax.stop_gradient
-    f0 = feat(start)
+    f0 = agent_feat(start)
     a0 = policy_fn(f0)
     batch = f0.shape[0]
 
@@ -55,9 +58,9 @@ def imagine_truncated(wm: WMParams, policy_fn: Callable, q_target_fn: Callable, 
             ok = ok & support.in_support(support_key(f, a))
         alive = alive & ok  # the first failing step kills the rollout for good
         state = img_step(wm, state, a, step_key)
-        f_next = feat(state)
+        f_next = agent_feat(state)
         a_next = policy_fn(f_next)
-        r = reward_head(wm, f_next)
+        r = reward_head(wm, feat(state))  # a world-model head: the model's own sampled features
         ret = ret + jnp.where(alive, disc * r, 0.0)
         disc = jnp.where(alive, disc * gamma, disc)
         length = length + alive.astype(jnp.int32)

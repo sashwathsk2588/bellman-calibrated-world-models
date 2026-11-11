@@ -198,9 +198,10 @@ def test_existing_arms_keep_their_cache_keys():
                  + run_mod._version_tag("world_model", *(("teacher", "support") if ranked else ())))
         expect = {"teacher": f"{TASK}-{DATASET}-s0-{wm_cfg.hash('teacher')}-{run_mod._version_tag('teacher')}",
                   "world_model": f"{TASK}-{DATASET}-s0-{wm_id}",
-                  "support": f"{TASK}-{DATASET}-s0-{wm_id}-{cfg.hash('support')}-{run_mod._version_tag('support')}",
+                  "support": f"{TASK}-{DATASET}-s0-{wm_id}-{cfg.hash('support')}"
+                             f"-{run_mod._version_tag('support', 'agent_feat')}",
                   "ensemble": f"{TASK}-{DATASET}-s0-{wm_id}-{cfg.hash('ensemble')}-{cfg.hash('calibration')}"
-                              f"-{run_mod._version_tag('ensemble')}"}
+                              f"-{run_mod._version_tag('ensemble', 'agent_feat')}"}
         assert _keys(cfg, arm) == expect, arm
 
 
@@ -230,6 +231,9 @@ _VERSION_REBUILDS = {
     "world_model": {"ours": {"world_model", "support", "ensemble"}, "base": {"world_model", "support", "ensemble"}},
     "support": {"ours": {"world_model", "support", "ensemble"}, "base": {"support"}},  # ranking uses a support
     "ensemble": {"ours": {"ensemble"}, "base": {"ensemble"}},
+    # the agent's feature definition (rssm.agent_feat): what the latent support and the ensemble are fit on, but
+    # not the world model, whose ranking support is on teacher features
+    "agent_feat": {"ours": {"support", "ensemble"}, "base": {"support", "ensemble"}},
 }
 
 
@@ -245,7 +249,7 @@ def test_bumping_an_artifact_version_rebuilds_that_group_and_its_dependents(grou
 
 
 def test_artifact_versions_cover_every_cached_group():
-    assert set(run_mod.ARTIFACT_VERSION) == {"teacher", "world_model", "support", "ensemble"}
+    assert set(run_mod.ARTIFACT_VERSION) == {"teacher", "world_model", "support", "ensemble", "agent_feat"}
     assert run_mod.ARTIFACT_VERSION["support"] >= 2  # C2 changed what a support key means
 
 

@@ -12,6 +12,14 @@ Static config: `WMParams` is a flax struct whose only pytree children are the ne
 (frozen, hashable) `Config` rides along as static aux data, so every function here takes `p` first,
 works under `jax.jit`, and later code can pass `WMParams` around like any other pytree. A change in
 `cfg` is a different pytree structure, hence a retrace rather than a stale closure.
+
+Two feature maps. `feat` (deter + the sampled one-hot code) is the world model's own: its heads (decoder,
+reward, Q) and its training use it, as in DreamerV2. `agent_feat` (deter + the class probabilities) is what
+everything downstream of the frozen model consumes: the actor and critic, their latent dataset, the latent
+support index, the dynamics ensemble and the error head. Phase 3 trains on latents encoded once, so a sampled
+code is one fixed draw per frame, which the actor memorises and which is fresh noise at evaluation. On the
+2026-11-11 pilot that alone held pure BC to a score of 10-16, while BC on `agent_feat` reached 47.5
+(published BC 51.6). See plan2-rulings R14.
 """
 from functools import lru_cache
 from typing import Any, Callable
@@ -121,6 +129,13 @@ def wm_init(cfg: Config, key, action_dim: int) -> WMParams:
 def feat(state: RSSMState):
     """f32 [..., deter + stoch * classes]."""
     return jnp.concatenate([state.deter, state.stoch.reshape(state.stoch.shape[:-2] + (-1,))], axis=-1)
+
+
+def agent_feat(state: RSSMState):
+    """f32 [..., deter + stoch * classes]: `deter` and softmax(logits), the agent-side features (see the module
+    docstring). Same width as `feat`; independent of the sampling key given `deter` and `logits`."""
+    probs = jax.nn.softmax(state.logits, axis=-1)
+    return jnp.concatenate([state.deter, probs.reshape(probs.shape[:-2] + (-1,))], axis=-1)
 
 
 def reward_head(p: WMParams, f):

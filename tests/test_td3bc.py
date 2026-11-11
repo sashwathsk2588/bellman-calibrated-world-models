@@ -23,7 +23,7 @@ from bcwm.data.vd4rl import load_episodes, split_episodes
 from bcwm.stopping import StopSignal, train_dyn_ensemble
 from bcwm.support.knn import KnnSupport, support_key
 from bcwm.types import SeqBatch
-from bcwm.world_model.rssm import feat, observe, wm_init
+from bcwm.world_model.rssm import agent_feat, feat, observe, wm_init
 
 ACTION_DIM = 2
 KEY = jax.random.PRNGKey
@@ -87,7 +87,7 @@ def test_encode_episodes_flattens_dreamer_transitions(world):
     lat, eps = world.train_lat, world.train
     n_trans = [len(e["action"]) - 1 for e in eps]
     assert isinstance(lat, LatentData) and lat.feat.shape == (sum(n_trans), world.D)
-    np.testing.assert_allclose(lat.feat, np.asarray(feat(lat.start)), rtol=1e-6)
+    np.testing.assert_allclose(lat.feat, np.asarray(agent_feat(lat.start)), rtol=1e-6)  # never the sample
     # episode order then time order; next_feat[t] is feat[t + 1] inside an episode
     off = 0
     for e, n in zip(eps, n_trans):
@@ -109,9 +109,29 @@ def test_encode_matches_observe_on_the_full_episode(world, monkeypatch):
     seq = jax.tree_util.tree_map(lambda x: x[None], {k: e[k] for k in
                                                        ("image", "action", "reward", "discount", "is_first", "is_last")})
     post, _ = observe(world.wm, SeqBatch(**seq), jax.random.fold_in(KEY(7), 0))
-    f = np.asarray(feat(post))[0]
+    f = np.asarray(agent_feat(post))[0]
     np.testing.assert_allclose(lat.feat, f[:-1], rtol=1e-5, atol=1e-6)
     np.testing.assert_allclose(lat.next_feat, f[1:], rtol=1e-5, atol=1e-6)
+
+
+def test_ensemble_pairs_and_calibration_inputs_use_agent_features(world):
+    """The ensemble and the error head are queried with the rollout's agent features, so they are trained on
+    agent features too: `_pairs` maps agent_feat(post[t]) to agent_feat(post[t+1]), and the error head's
+    first input is agent_feat of the start posterior."""
+    import bcwm.stopping.ensemble as ens_mod
+    from bcwm.calib.errors import open_loop_errors_all
+    from bcwm.data.vd4rl import sample_sequences
+    cfg, K, b = world.cfg, 2, world.cfg.burn_in
+    segs = sample_sequences(world.train, 2, b + K + 1, np.random.default_rng(0))
+    x, y = ens_mod._pairs(world.wm, segs, KEY(4))
+    post, _ = observe(world.wm, segs, KEY(4))
+    f = np.asarray(agent_feat(post))
+    np.testing.assert_allclose(np.asarray(y), f[:, 1:], rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(x)[..., :world.D], f[:, :-1], rtol=1e-5, atol=1e-6)
+    inputs, _ = open_loop_errors_all(world.wm, lambda f: jnp.zeros(f.shape[0]), segs, K, KEY(5), burn_in=b)
+    post, _ = observe(world.wm, segs, jax.random.split(KEY(5))[0])
+    np.testing.assert_allclose(np.asarray(inputs.feat_prev[:, 0]), np.asarray(agent_feat(post))[:, b],
+                               rtol=1e-5, atol=1e-6)
 
 
 # --------------------------------------------------------------------------- nets

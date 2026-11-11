@@ -249,7 +249,8 @@ def test_ensemble_learns_next_latent_from_latent_and_following_action(synthetic_
     rng = np.random.default_rng(5)
     z = rng.normal(size=(64, ACTION_DIM)).astype(np.float32)
     a = rng.uniform(-1, 1, (64, ACTION_DIM)).astype(np.float32)
-    pred = np.asarray(ens_predict(ens, jnp.asarray(np.concatenate([z, np.zeros((64, 1), np.float32)], -1)),
+    # agent_feat of the stub latent: deter, then softmax over its single class = 1 (R14)
+    pred = np.asarray(ens_predict(ens, jnp.asarray(np.concatenate([z, np.ones((64, 1), np.float32)], -1)),
                                   jnp.asarray(a)))
     assert pred.shape == (3, 64, ACTION_DIM + 1)
     mse = ((pred[..., :ACTION_DIM] - (z + a)) ** 2).mean()

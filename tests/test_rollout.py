@@ -12,7 +12,7 @@ from bcwm.config import Config
 from bcwm.stopping.signals import StopSignal
 from bcwm.support.knn import KnnSupport
 from bcwm.types import RSSMState
-from bcwm.world_model.rssm import feat as real_feat, wm_init
+from bcwm.world_model.rssm import agent_feat, wm_init
 
 GAMMA = 0.99
 ACTION_DIM = 2
@@ -30,6 +30,7 @@ def stub_wm(monkeypatch):
     def install(reward_fn=lambda f: jnp.ones(f.shape[:-1])):
         monkeypatch.setattr(rollout_mod, "img_step", lambda wm, s, a, key: s._replace(deter=s.deter + 1.0))
         monkeypatch.setattr(rollout_mod, "feat", lambda s: s.deter)
+        monkeypatch.setattr(rollout_mod, "agent_feat", lambda s: s.deter)
         monkeypatch.setattr(rollout_mod, "reward_head", lambda wm, f: reward_fn(f))
     install()
     return install
@@ -133,6 +134,17 @@ def test_indexing_uses_incoming_pair_and_reward_on_arrival(stub_wm):
     np.testing.assert_allclose(b.action0, np.concatenate([b.feat0, 2 * b.feat0], -1))
 
 
+def test_agent_side_sees_agent_feat_and_the_reward_head_sees_wm_feat(stub_wm, monkeypatch):
+    """Policy, value, signal and support take `agent_feat` (here the counter + 1000); only `reward_head`, a world
+    model head, takes the world model's `feat` (the bare counter)."""
+    stub_wm(lambda f: f[..., 0])
+    monkeypatch.setattr(rollout_mod, "agent_feat", lambda s: s.deter + 1000.0)
+    b = run(FailFromStep(99), 0.0, H_max=2, start=_start([0.0]), q_fn=lambda f: f[..., 0])
+    np.testing.assert_allclose(b.feat0[:, 0], [1000.0])
+    # rewards on arrival at the WM latents 1 and 2, bootstrap q(agent_feat(z_2)) = 1002
+    np.testing.assert_allclose(b.target, [1 + GAMMA * 2 + GAMMA ** 2 * 1002.0], rtol=1e-6)
+
+
 def test_signal_sees_incoming_latent_action_and_one_based_k(stub_wm):
     log = []
     run(RecordSteps(log), 0.0, H_max=3, start=_start([0.0, 10.0]),
@@ -206,7 +218,7 @@ def test_real_rssm_and_knn_support_jit_end_to_end():
     assert b.target.shape == (B,) and b.length.shape == (B,) and b.weight.shape == (B,)
     assert jnp.isfinite(b.target).all() and ((b.length >= 0) & (b.length <= 4)).all()
     np.testing.assert_array_equal(b.weight, (b.length > 0).astype(np.float32))
-    np.testing.assert_allclose(b.feat0, real_feat(start))
+    np.testing.assert_allclose(b.feat0, agent_feat(start))  # the agent's features, not the sampled code (R14)
     # an always-failing support (threshold -inf) truncates every rollout at once
     dead = support.replace(threshold=jnp.float32(-jnp.inf))
     assert (go(wm, dead, start, jax.random.PRNGKey(1), H_max=4).length == 0).all()

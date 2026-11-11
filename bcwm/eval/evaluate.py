@@ -3,7 +3,7 @@
 The agent acts on an online-filtered posterior (no re-running `observe` over the history):
 
     post_0 = obs_step(zero_state, zero_action, image_0)
-    a_t    = act(agent, feat(post_t));   image_{t+1}, r_{t+1} = env.step(a_t)
+    a_t    = act(agent, agent_feat(post_t));   image_{t+1}, r_{t+1} = env.step(a_t)
     post_{t+1} = obs_step(post_t, a_t, image_{t+1})
 
 Per episode, `gap = q_min(f_0, act(f_0)) - sum_t gamma^t r_{t+1}` over all agent steps (gamma =
@@ -24,7 +24,7 @@ from bcwm.agent.td3bc import act, q_min
 from bcwm.config import Config
 from bcwm.envs.dmc import make_env, normalized_score
 from bcwm.types import RSSMState
-from bcwm.world_model.rssm import WMParams, feat, obs_step
+from bcwm.world_model.rssm import WMParams, agent_feat, obs_step
 
 
 @dataclass(frozen=True)
@@ -39,7 +39,7 @@ class EvalResult:
 def _filter_and_act(wm: WMParams, agent, prev_state: RSSMState, prev_action, image, key):
     """One online step: posterior at `image`, the action chosen from it, and q_min of that pair."""
     post, _ = obs_step(wm, prev_state, prev_action, image[None], key)
-    f = feat(post)
+    f = agent_feat(post)  # the features the agent trained on (R14)
     a = act(agent, f)
     return post, a[0], q_min(agent, f, a)[0]
 

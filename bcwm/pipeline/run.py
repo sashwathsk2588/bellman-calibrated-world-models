@@ -9,7 +9,9 @@
 Cache keys are `{task}-{dataset}-s{seed}-{cfg.hash(group)}-v{tag}` (see `cache_keys`); the support and
 ensemble keys also carry the world-model id, since they are built on its latents. The `v{tag}` part is a
 digest of the `ARTIFACT_VERSION` entries the artifact depends on: bump a group's version when its code
-changes what it builds, and that group and everything built on it are rebuilt. The train / held-out split
+changes what it builds, and that group and everything built on it are rebuilt. `agent_feat` is a version with
+no cache group of its own: the definition of the agent's latent features, salted into the support and ensemble
+keys only. The train / held-out split
 depends on the run seed only, so the seed in the key pins the split. The arms with
 `ARMS[arm].ranked == False` (`base` and the no-ranking ablation `no_rank`) train their world model with
 `replace(cfg, w_rank=0.0)`, which hashes differently from the ranked one and therefore gets its own
@@ -67,6 +69,10 @@ ARTIFACT_VERSION: dict[str, int] = {
     "world_model": 1,
     "support": 2,   # 2: action columns weighted by `support_action_weight` (final review C2)
     "ensemble": 1,
+    # Not a cached group: the definition of the agent's latent features (`rssm.agent_feat`). Folded into the
+    # support and ensemble keys, which are fit on those features, but not into the world-model key (its ranking
+    # support is on teacher features). 1: deter + class probabilities instead of the sampled code (R14).
+    "agent_feat": 1,
 }
 
 
@@ -145,7 +151,8 @@ def cache_keys(cfg: Config, arm: str, task: str, dataset: str, seed: int) -> dic
     model is ranked, because the ranking mask comes from a teacher-feature kNN support fit with the
     support fields; an unranked model ignores them, so `base` and `no_rank` (the `ARMS[arm].ranked ==
     False` arms) keep sharing one entry. The support and ensemble keys carry that same world-model id, and the
-    ensemble key also carries the `calibration` hash because its MLPs are sized by `head_hidden`."""
+    ensemble key also carries the `calibration` hash because its MLPs are sized by `head_hidden`. Both also carry
+    the `agent_feat` version, because both are fit on the agent's latent features."""
     wm_cfg = cfg if ARMS[arm].ranked else replace(cfg, w_rank=0.0)
     base = f"{task}-{dataset}-s{seed}"
     ranked = wm_cfg.w_rank > 0
@@ -153,8 +160,9 @@ def cache_keys(cfg: Config, arm: str, task: str, dataset: str, seed: int) -> dic
              + "-" + _version_tag("world_model", *(("teacher", "support") if ranked else ())))
     return {"teacher": f"{base}-{wm_cfg.hash('teacher')}-{_version_tag('teacher')}",
             "world_model": f"{base}-{wm_id}",
-            "support": f"{base}-{wm_id}-{cfg.hash('support')}-{_version_tag('support')}",
-            "ensemble": f"{base}-{wm_id}-{cfg.hash('ensemble')}-{cfg.hash('calibration')}-{_version_tag('ensemble')}"}
+            "support": f"{base}-{wm_id}-{cfg.hash('support')}-{_version_tag('support', 'agent_feat')}",
+            "ensemble": f"{base}-{wm_id}-{cfg.hash('ensemble')}-{cfg.hash('calibration')}"
+                        f"-{_version_tag('ensemble', 'agent_feat')}"}
 
 
 def _agent_columns(metrics: dict) -> dict:

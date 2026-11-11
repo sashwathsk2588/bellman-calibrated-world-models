@@ -14,7 +14,8 @@ warm-up frames, like the rollout start states):
   oracle  windows sampled from the policy's own evaluation episodes (real next frames of the states the
           policy visits), at the policy's real actions;
   deploy  windows sampled from held-out dataset episodes at the logged actions.
-`latent_err` is the L2 distance between feat(img_step(post_b, a)) and feat(post_{b+1}) (b = burn_in) on
+`latent_err` is the L2 distance between feat(img_step(post_b, a)) and feat(post_{b+1}) (b = burn_in; the world
+model's sampled `feat`, kept as the pre-registered baseline; the agent and its heads use `agent_feat`, R14) on
 the same windows. The three errors share one `observe` pass and one imagined step. `deploy_pred_err`
 and `ens_disagreement` are measured at start states filtered over whole held-out episodes (as Phase 3
 imagination starts), under the policy's actions.
@@ -45,7 +46,7 @@ from bcwm.config import Config
 from bcwm.eval.evaluate import EvalResult
 from bcwm.stopping import StopSignal, ens_disagreement
 from bcwm.types import SeqBatch
-from bcwm.world_model.rssm import feat
+from bcwm.world_model.rssm import agent_feat
 
 N_SEGMENTS = 2048    # K = 1 windows per population (drawn with replacement)
 N_START_EPS = 16     # held-out episodes filtered for imagination start states
@@ -140,7 +141,7 @@ def checkpoint_metrics(cfg: Config, wm, agent, ctx, ens, eval_result: EvalResult
         scores = recalib.rollout_scores(wm, act, agent, signal, start, k_roll, cfg.H_max)
         out["deploy_pred_err"] = float(np.asarray(scores).mean())
     if ens is not None:
-        f0 = feat(start)
+        f0 = agent_feat(start)
         out["ens_disagreement"] = float(np.asarray(ens_disagreement(ens, f0, act(agent, f0))).mean())
     return {k: out[k] for k in KEYS}
 

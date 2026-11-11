@@ -11,6 +11,10 @@ the posterior at index b; the model then imagines forward on the logged actions 
 The real side uses the posteriors `post[:, b + k]`, `reward[:, b + k]` and `image[:, b + k]`. The
 burn-in prefix therefore influences only the start state (and the filtered real posteriors), never the
 indexing of actions, rewards or images.
+
+Feature maps (plan2-rulings R14): the error head's inputs and `value_fn` take `rssm.agent_feat`, the features
+the agent and the rollout gate use; the world model's own heads (decoder, reward) and the diagnostic latent
+error take the model's sampled `feat`.
 """
 from typing import Callable, Literal, NamedTuple
 
@@ -18,12 +22,12 @@ import jax
 import jax.numpy as jnp
 
 from bcwm.types import SeqBatch
-from bcwm.world_model.rssm import decode, feat, img_step, observe, reward_head
+from bcwm.world_model.rssm import agent_feat, decode, feat, img_step, observe, reward_head
 
 
 class ErrInputs(NamedTuple):
     """Inputs of the error head for step k (column k - 1): the (latent, action) pair entering step k."""
-    feat_prev: jnp.ndarray  # f32 [B, K, D]   feat(z^_{k-1}), the imagined latent
+    feat_prev: jnp.ndarray  # f32 [B, K, D]   agent_feat(z^_{k-1}), the imagined latent as the agent sees it
     action: jnp.ndarray     # f32 [B, K, A]   action[:, k], applied at z^_{k-1}
 
 
@@ -58,7 +62,8 @@ def _check(segs: SeqBatch, K: int, burn_in: int) -> None:
 
 def _open_loop(wm, segs: SeqBatch, K: int, key, b: int):
     """One `observe` pass and the K-step imagined rollout from `post[:, b]`.
-    Returns (post, inputs, f_img [B, K, D])."""
+    Returns (post, inputs, zs): `zs` are the imagined states z^_1..z^_K, leaves [B, K, ...]; the error head's
+    inputs carry `agent_feat`, and each error kind picks its own feature map from `zs`."""
     k_obs, k_img = jax.random.split(key)
     post, _ = observe(wm, segs, k_obs)
     action = jnp.asarray(segs.action, jnp.float32)
@@ -71,25 +76,27 @@ def _open_loop(wm, segs: SeqBatch, K: int, key, b: int):
 
     _, zs = jax.lax.scan(step, z0, (jnp.swapaxes(action[:, b + 1:], 0, 1), jax.random.split(k_img, K)))
     zs = jax.tree_util.tree_map(lambda x: jnp.swapaxes(x, 0, 1), zs)       # z^_1..z^_K, [B, K, ...]
-    f_img = feat(zs)                                                         # [B, K, D]
-    f_prev = jnp.concatenate([feat(z0)[:, None], f_img[:, :-1]], axis=1)     # feat(z^_0..z^_{K-1})
-    return post, ErrInputs(f_prev, action[:, b + 1:]), f_img
+    f_img = agent_feat(zs)                                                   # [B, K, D]
+    f_prev = jnp.concatenate([agent_feat(z0)[:, None], f_img[:, :-1]], axis=1)  # agent_feat(z^_0..z^_{K-1})
+    return post, ErrInputs(f_prev, action[:, b + 1:]), zs
 
 
-def _pixel_err(wm, segs: SeqBatch, f_img, b: int):
+def _pixel_err(wm, segs: SeqBatch, zs, b: int):
     target = jnp.asarray(segs.image[:, b + 1:]).astype(jnp.float32) / 255.0 - 0.5
-    return jnp.mean((decode(wm, f_img) - target) ** 2, axis=(-3, -2, -1))
+    return jnp.mean((decode(wm, feat(zs)) - target) ** 2, axis=(-3, -2, -1))
 
 
-def _real_feat(post, b: int):
-    return feat(jax.tree_util.tree_map(lambda x: x[:, b + 1:], post))         # posterior z_1..z_K
+def _real_states(post, b: int):
+    return jax.tree_util.tree_map(lambda x: x[:, b + 1:], post)               # posterior z_1..z_K
 
 
-def _bellman_err(wm, value_fn: Callable, segs: SeqBatch, post, f_img, b: int):
+def _bellman_err(wm, value_fn: Callable, segs: SeqBatch, post, zs, b: int):
+    """The value function is the agent's, so it sees `agent_feat`; the reward head is the world model's, so it
+    sees the model's own `feat`."""
     gamma = wm.cfg.gamma
-    real = kstep_targets(jnp.asarray(segs.reward[:, b + 1:], jnp.float32), _apply_value(value_fn, _real_feat(post, b)),
-                         gamma)
-    imag = kstep_targets(reward_head(wm, f_img), _apply_value(value_fn, f_img), gamma)
+    real = kstep_targets(jnp.asarray(segs.reward[:, b + 1:], jnp.float32),
+                         _apply_value(value_fn, agent_feat(_real_states(post, b))), gamma)
+    imag = kstep_targets(reward_head(wm, feat(zs)), _apply_value(value_fn, agent_feat(zs)), gamma)
     return jnp.abs(imag - real)
 
 
@@ -113,11 +120,11 @@ def open_loop_errors(wm, value_fn: Callable, segs: SeqBatch, K: int,
     if kind not in ("bellman", "pixel"):
         raise ValueError(f"kind must be 'bellman' or 'pixel', got {kind!r}")
     _check(segs, K, burn_in)
-    post, inputs, f_img = _open_loop(wm, segs, K, key, burn_in)
+    post, inputs, zs = _open_loop(wm, segs, K, key, burn_in)
     if kind == "pixel":
-        err = _pixel_err(wm, segs, f_img, burn_in)
+        err = _pixel_err(wm, segs, zs, burn_in)
     else:
-        err = _bellman_err(wm, value_fn, segs, post, f_img, burn_in)
+        err = _bellman_err(wm, value_fn, segs, post, zs, burn_in)
     return jax.lax.stop_gradient((inputs, err))
 
 
@@ -125,10 +132,11 @@ def open_loop_errors_all(wm, value_fn: Callable, segs: SeqBatch, K: int, key, bu
     """Every error kind from ONE observe pass and one imagined rollout (shared posteriors), for the
     diagnostic: (ErrInputs, {"pixel", "bellman", "latent"}: f32 [B, K]). "pixel" and "bellman" equal
     `open_loop_errors` of that kind under the same `key`; "latent" is the L2 distance between the
-    imagined feat(z^_k) and the posterior feat(z_k). stop_gradient is applied."""
+    imagined feat(z^_k) and the posterior feat(z_k), on the world model's own (sampled) `feat`, unchanged by
+    R14 because it is the pre-registered baseline of the pilot's decision statistic. stop_gradient is applied."""
     _check(segs, K, burn_in)
-    post, inputs, f_img = _open_loop(wm, segs, K, key, burn_in)
-    errs = {"pixel": _pixel_err(wm, segs, f_img, burn_in),
-            "bellman": _bellman_err(wm, value_fn, segs, post, f_img, burn_in),
-            "latent": jnp.linalg.norm(f_img - _real_feat(post, burn_in), axis=-1)}
+    post, inputs, zs = _open_loop(wm, segs, K, key, burn_in)
+    errs = {"pixel": _pixel_err(wm, segs, zs, burn_in),
+            "bellman": _bellman_err(wm, value_fn, segs, post, zs, burn_in),
+            "latent": jnp.linalg.norm(feat(zs) - feat(_real_states(post, burn_in)), axis=-1)}
     return jax.lax.stop_gradient((inputs, errs))

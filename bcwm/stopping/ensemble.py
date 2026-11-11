@@ -5,7 +5,8 @@ by plain MSE on posterior latents of real sequences. The world model is frozen: 
 under `stop_gradient` and nothing here returns or updates its parameters.
 
 Pairing (Dreamer convention: `action[t+1]` is the action taken at `image[t]`): for t = 0..T-2 the
-input is `(feat(post[:, t]), action[:, t+1])` and the target is `feat(post[:, t+1])`.
+input is `(agent_feat(post[:, t]), action[:, t+1])` and the target is `agent_feat(post[:, t+1])`. The rollout
+queries the heads with `agent_feat` (deter + class probabilities), so they are trained on it too (R14).
 
 Heads are stacked along a leading axis and run with `jax.vmap`, so `ens_disagreement` is jit-safe and
 `EnsParams` is a pytree.
@@ -23,7 +24,7 @@ from bcwm.config import Config
 from bcwm.data.vd4rl import sample_sequences
 from bcwm.nets import MLP
 from bcwm.types import SeqBatch
-from bcwm.world_model.rssm import feat, observe
+from bcwm.world_model.rssm import agent_feat, observe
 
 ENS_LAYERS = 2  # architecture constants (not in Config, like bcwm.calib.estimator)
 ENS_LR = 1e-3
@@ -68,7 +69,7 @@ def ens_disagreement(ens: EnsParams, f, a):
 def _pairs(wm, batch: SeqBatch, key):
     """(input, target) latent transition pairs from the frozen world model's posteriors."""
     post, _ = observe(wm, batch, key)
-    f = jax.lax.stop_gradient(feat(post))                                   # [B, T, D]
+    f = jax.lax.stop_gradient(agent_feat(post))                             # [B, T, D]
     a = jnp.asarray(batch.action, jnp.float32)                              # [B, T, A]
     return _inputs(f[:, :-1], a[:, 1:]), f[:, 1:]
 

@@ -49,6 +49,33 @@ These are decisions the controller made on the author's behalf while running Pla
   - **Cost if wrong.** Too loose: imagined targets with large model error enter the critic. The gap would show it, and the matched-length ablation arms still compare at equal length. Too tight: a shut gate again. Per the runbook there is no second retune; stop and report.
   - **Hashing and caches.** This changes the `calibration` hash, and with it the `agent` hash, the ensemble cache key and `config_stamp`. Cached teachers, world models and support indexes stay valid. Dynamics ensembles and every pilot run are stale. Move `runs/pilot/ours/s0` aside before relaunching, or `pilot.launch` exits 2. No `ARTIFACT_VERSION` bump, because no code changed meaning.
 
+## Agent features (2026-11-11)
+- **R14.** The agent and everything fit on its latents use `rssm.agent_feat` (deter + softmax of the logits) instead of the world model's `feat` (deter + the sampled one-hot code).
+  - **Symptom.** The R13 rerun (`ours/s0`, `err_threshold_rel` 0.5) opened the gate as predicted (mean length 2.2-2.35 after the 60k refit) but still scored 11-17 against BC's 51.6. In the sim the cheetah flips onto its back within about 100 steps and never recovers.
+  - **Evidence.** The 250k checkpoint and the cached world model were replayed locally.
+    - Ruled out:
+      - rendering: sim and dataset frames match in channel statistics and by eye;
+      - a train/eval latent mismatch: `obs_step` and `observe` share `_filter_step`;
+      - the action pairing: V-D4RL has `action[0] = 0`, so the Dreamer convention holds;
+      - the Q term: the actor loss of -2.496 implies a BC error of about 0.004, so the actor is effectively BC.
+    - The actor tracks the logged actions on its training latents (BC error about 0.004), but through the eval filter its error is 0.060 on train episodes and 0.073 on held-out ones. Changing only the posterior-sampling key moves its actions by 0.056.
+    - Averaging the action over 32 samples does not help (12.8 vs 10.1): the actor has memorised one fixed draw per frame.
+    - Pure BC with the same net and optimiser, on the same frozen latents:
+
+      | Features | 10k | 50k |
+      |---|---|---|
+      | sampled `feat` | 10.3 | 16.1 |
+      | deter only | 18.3 | 15.0 |
+      | deter + probabilities | 47.5 | 40.7 |
+
+      Mean of 3 episodes each.
+  - **Scope.**
+    - The world model and its own heads (decoder, reward, ranking Q) keep `feat`, so the world-model cache stays valid.
+    - These move to `agent_feat`: the actor and critic, the `LatentData` features (and so the latent kNN support), the rollout's policy, value, signal and support, the error head's inputs and value function, the dynamics ensemble, and evaluation.
+    - The diagnostic `latent_err` stays on `feat`. It is the pre-registered baseline of the pilot's decision statistic, ρ(bellman, gap) − ρ(latent, gap), and redefining it is a separate call. On sampled codes it is dominated by sampling noise (about 6.9 on both populations), which favours the Bellman error.
+  - **Hashing and caches.** A new `ARTIFACT_VERSION["agent_feat"] = 1` is folded into the support and ensemble keys only. Teacher and world-model keys are unchanged, so those caches are reused. Support indexes, ensembles and every pilot run (including the R13 rerun) are stale, and `config_stamp` changes.
+  - **Cost if wrong.** If `agent_feat` underperforms in the full TD3+BC agent, the 50k BC drop (47.5 to 40.7) hints at overfitting with longer training. That would be a separate fix, not a reason to return to sampled codes.
+
 ## Deferred minors left in place (from the final review's triage)
 These are recorded so they are not lost. None blocks a correct pilot.
 - **Benchmarking:** `scripts/bench_timing.py` doesn't model re-match cost (under 1% of the cap), and it re-encodes the held-out episodes for diagnostics because it doesn't pass `held_lat`. That overstates the cost, which is the conservative direction.

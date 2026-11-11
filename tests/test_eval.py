@@ -22,7 +22,8 @@ from bcwm.eval.diagnostic import (checkpoint_metrics, rho_diff_ci, rho_diff_ci_c
 from bcwm.eval.evaluate import EvalResult, evaluate
 from bcwm.stopping import train_dyn_ensemble
 from bcwm.types import SeqBatch
-from bcwm.world_model.rssm import feat, wm_init
+from bcwm.types import RSSMState
+from bcwm.world_model.rssm import agent_feat, feat, obs_step, wm_init
 
 ACTION_DIM = 2
 KEY = jax.random.PRNGKey
@@ -194,6 +195,20 @@ def test_gap_is_zero_when_q_min_is_the_exact_discounted_return(cfg, wm, monkeypa
     assert off.gap == pytest.approx(0.5, abs=1e-3)
     # I2: the mean start-state Q at the reset frames is reported alongside the gap
     assert res.start_q == pytest.approx(exact, rel=1e-6) and off.start_q == pytest.approx(exact + 0.5, rel=1e-6)
+
+
+def test_the_policy_acts_on_agent_features_of_the_online_posterior(cfg, wm, agent):
+    """Evaluation feeds the actor and critic the same features they trained on: agent_feat(post), not the
+    sampled feat(post)."""
+    img = np.random.default_rng(0).integers(0, 256, (64, 64, 3), dtype=np.uint8)
+    zero = RSSMState(jnp.zeros((1, cfg.deter)), jnp.zeros((1, cfg.stoch, cfg.classes)),
+                     jnp.zeros((1, cfg.stoch, cfg.classes)))
+    a_prev, key = jnp.zeros((1, ACTION_DIM)), KEY(3)
+    post, a, q = evaluate_mod._filter_and_act(wm, agent, zero, a_prev, img, key)
+    ref, _ = obs_step(wm, zero, a_prev, img[None], key)
+    f = agent_feat(ref)
+    np.testing.assert_allclose(np.asarray(a), np.asarray(evaluate_mod.act(agent, f))[0], rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(float(q), float(evaluate_mod.q_min(agent, f, a[None])[0]), rtol=1e-5, atol=1e-6)
 
 
 def test_episodes_are_stored_in_seqbatch_layout(cfg, wm, agent):

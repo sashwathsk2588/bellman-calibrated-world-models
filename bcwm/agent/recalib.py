@@ -23,7 +23,7 @@ from bcwm.config import Config
 from bcwm.data.vd4rl import sample_sequences
 from bcwm.stopping import match_threshold
 from bcwm.types import RSSMState, SeqBatch
-from bcwm.world_model.rssm import WMParams, feat, img_step
+from bcwm.world_model.rssm import WMParams, agent_feat, img_step
 
 N_SEGMENTS_TRAIN = 4096    # error-head fit segments (windows of burn_in + H_max + 1), from train episodes
 N_SEGMENTS_HELDOUT = 2048  # conformal calibration segments, from held-out episodes
@@ -94,14 +94,14 @@ def rollout_scores(wm: WMParams, policy_fn: AgentFn, params, signal, start: RSSM
     depend on the threshold, so with the same `key` a rollout passes step k exactly when every score up
     to k is <= threshold (ignoring support).
     """
-    f0 = feat(start)
+    f0 = agent_feat(start)
 
     def step(carry, xs):
         state, f, a = carry
         k, step_key = xs
         s = signal.score(f, a, k)
         state = img_step(wm, state, a, step_key)
-        f = feat(state)
+        f = agent_feat(state)
         return (state, f, policy_fn(params, f)), s
 
     xs = (jnp.arange(1, H_max + 1, dtype=jnp.int32), jax.random.split(key, H_max))

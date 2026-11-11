@@ -87,7 +87,7 @@ class Config:
     H_max: int = 5
     burn_in: int = 10  # warm-up frames filtered before an open-loop window's start state
     alpha: float = 0.1
-    err_threshold_rel: float = 0.1
+    err_threshold_rel: float = 0.5  # pilot retune from 0.1 (gate shut); see plan2-rulings R13
     refit_every: int = 50_000
     rematch_every: int = 10_000  # matched arms re-match their threshold this often between refits
     warmup_steps: int = 10_000

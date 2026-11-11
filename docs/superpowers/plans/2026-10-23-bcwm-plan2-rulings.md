@@ -28,6 +28,27 @@ These are decisions the controller made on the author's behalf while running Pla
 - **R11.** `locate(stamp=None)`, used only by the report loader, loads stale runs, and the mixed-config warning flags them rather than dropping them. Why: R7 leaves the decision to the author, and a report never silently hides data. Cost if wrong: a reader who ignores the warning sees mixed results.
 - **R12 (parked).** The pilot's own `report` path checks completeness but not the stamp. Left as is. Why: the runbook says to rerun the pilot on Plan 2 code, and `pilot.launch` already refuses stale runs. Cost if wrong: a pilot report over stale rows with no warning. The fix is one line: reuse `mixed_stamp_warning`.
 
+## Pilot retune (2026-11-11)
+- **R13.** `err_threshold_rel` goes from 0.1 to 0.5. This is the single global retune that the pilot rulings' PILOT WATCH (T11) allows.
+  - **Evidence.** The 2026-11-11 `ours/s0` run (cheetah_run/medium, 178 episodes, RTX PRO 4000) had `zero_len_frac` 0.92-0.95 from 100k to 250k, scoring 13.3 against a published best of 53.0.
+    - Replaying the 100k and 250k checkpoints with their own head and calibrator on 512 train start states reproduces the logged lengths (all 512 match `recalib.rollout_lengths`).
+    - At step 1 the support check passes 94% of rollouts, but the calibrated Bellman bound passes only 6-8%.
+    - The step-1 bound's median is 0.26-0.34 × `v_scale` (conformal `q` is 4.3-5.5), so a 0.1 × `v_scale` threshold almost never passes.
+    - The early gate (`zero_len_frac` 0.44 up to 50k) was an artifact. The 10k refit calibrated against a young value function, and that bound then under-covered as values grew. The 60k refit shut the gate at once.
+  - **Sweep (100k / 250k):** mean length and `zero_len_frac`, with support.
+
+    | `err_threshold_rel` | 100k | 250k |
+    |---|---|---|
+    | 0.1 | 0.09 / 0.92 | 0.06 / 0.94 |
+    | 0.3 | 1.23 / 0.44 | 0.79 / 0.59 |
+    | 0.5 | 2.70 / 0.19 | 2.00 / 0.31 |
+    | 1.0 | 4.08 / 0.07 | 3.74 / 0.11 |
+    | ∞ (support only) | 4.30 / 0.06 | 4.21 / 0.06 |
+
+  - **Why 0.5.** It is the smallest value that still gives a substantive mean horizon (about 2 of `H_max` = 5) late in training. The bound drifts up as the policy trains: the median goes from 0.26 to 0.34 × `v_scale` between 100k and 250k. At 0.5 the Bellman gate still truncates (the support-only ceiling is about 4.2), so the signal keeps doing work rather than being disabled. 0.3 would reproduce only the early, artifactual length (about 1).
+  - **Cost if wrong.** Too loose: imagined targets with large model error enter the critic. The gap would show it, and the matched-length ablation arms still compare at equal length. Too tight: a shut gate again. Per the runbook there is no second retune; stop and report.
+  - **Hashing and caches.** This changes the `calibration` hash, and with it the `agent` hash, the ensemble cache key and `config_stamp`. Cached teachers, world models and support indexes stay valid. Dynamics ensembles and every pilot run are stale. Move `runs/pilot/ours/s0` aside before relaunching, or `pilot.launch` exits 2. No `ARTIFACT_VERSION` bump, because no code changed meaning.
+
 ## Deferred minors left in place (from the final review's triage)
 These are recorded so they are not lost. None blocks a correct pilot.
 - **Benchmarking:** `scripts/bench_timing.py` doesn't model re-match cost (under 1% of the cap), and it re-encodes the held-out episodes for diagnostics because it doesn't pass `held_lat`. That overstates the cost, which is the conservative direction.

@@ -306,6 +306,55 @@ def test_unavailable_metrics_are_nan_but_keys_are_kept(cfg, wm, agent, world, sm
     assert np.isnan(no_head["deploy_pred_err"]) and np.isfinite(no_head["ens_disagreement"])
 
 
+# --------------------------------------------------------------------------- coverage
+def test_coverage_rate_counts_errors_at_or_below_the_bound_per_horizon():
+    err = np.array([[1.0, 2.0], [3.0, 0.5], [2.0, 2.0], [0.0, 9.0]])
+    upper = np.array([[1.0, 1.0], [2.0, 1.0], [2.0, 3.0], [1.0, 1.0]])
+    np.testing.assert_allclose(diagnostic.coverage_rate(err, upper), [0.75, 0.5])
+
+
+def test_coverage_rate_rejects_mismatched_or_empty_inputs():
+    with pytest.raises(ValueError):
+        diagnostic.coverage_rate(np.ones((3, 2)), np.ones((3, 3)))
+    with pytest.raises(ValueError):
+        diagnostic.coverage_rate(np.ones((0, 2)), np.ones((0, 2)))
+
+
+def test_coverage_samples_err_is_the_calibrators_own_k_step_bellman_error(cfg, wm, agent, world):
+    """`err` is exactly what the conformal calibrator was fit on (`recalib.segment_errors`, kind bellman,
+    k = 1..H_max, burn-in warm-up) for the same windows and key, so coverage tests the bound it certifies."""
+    from bcwm.agent import recalib
+    from bcwm.agent.td3bc import target_value
+    err, upper = diagnostic.coverage_samples(cfg, wm, agent, _ctx(world.head, world.calib), world.held,
+                                             np.random.default_rng(0), KEY(8), n=24)
+    assert err.shape == upper.shape == (24, cfg.H_max)
+    assert np.all(np.isfinite(err)) and np.all(np.isfinite(upper)) and np.all(upper > 0)
+    segs = recalib.sample_segments(world.held, 24, cfg.H_max, np.random.default_rng(0), cfg.burn_in)
+    _, ref = recalib.segment_errors(wm, target_value, agent, segs, cfg.H_max, "bellman", KEY(8), cfg.burn_in)
+    np.testing.assert_allclose(err, np.asarray(ref), rtol=1e-6)
+
+
+def test_coverage_samples_upper_is_the_calibrated_bound(cfg, wm, agent, world):
+    """Scaling every quantile scales the bound: a huge q covers everything, a tiny q nothing."""
+    ctx = _ctx(world.head, world.calib)
+    _, upper = diagnostic.coverage_samples(cfg, wm, agent, ctx, world.held, np.random.default_rng(0), KEY(8), n=24)
+    big = ConformalCalibrator(world.calib.q * 0 + 1e9)
+    err, up_big = diagnostic.coverage_samples(cfg, wm, agent, _ctx(world.head, big), world.held,
+                                              np.random.default_rng(0), KEY(8), n=24)
+    np.testing.assert_allclose(up_big / upper, np.broadcast_to(1e9 / np.asarray(world.calib.q), upper.shape),
+                               rtol=1e-4)
+    assert np.all(diagnostic.coverage_rate(err, up_big) == 1.0)
+    tiny = ConformalCalibrator(world.calib.q * 0 + 1e-12)
+    err, up_tiny = diagnostic.coverage_samples(cfg, wm, agent, _ctx(world.head, tiny), world.held,
+                                               np.random.default_rng(0), KEY(8), n=24)
+    assert np.all(diagnostic.coverage_rate(err, up_tiny) < 0.1)
+
+
+def test_coverage_samples_needs_the_bellman_head(cfg, wm, agent, world):
+    with pytest.raises(ValueError):
+        diagnostic.coverage_samples(cfg, wm, agent, _ctx(), world.held, np.random.default_rng(0), KEY(8), n=8)
+
+
 def _fake_lat(n=5, gamma_d=1.0):
     from bcwm.agent.latents import LatentData
     return LatentData(None, np.zeros((n, 3), np.float32), np.zeros((n, ACTION_DIM), np.float32),

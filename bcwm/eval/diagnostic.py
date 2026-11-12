@@ -29,6 +29,14 @@ the critic fits the data. It uses the world model's posterior latents (the encod
 r + gamma * d * V(f'), so it is the model-induced target error. Logging both lets the paper test whether the critic's residual predicts the gap as well as
 ours does. Oracle: the policy's own evaluation episodes (at the policy's real actions); deploy: the whole
 held-out set (at the logged actions).
+
+Coverage (`coverage_samples` / `coverage_rate`, not part of `KEYS` or the per-checkpoint row). The conformal
+bound `calib.upper(pred_k, k)` is fit on held-out dataset windows at the logged actions, so its 1 - alpha
+guarantee holds only for data exchangeable with those. `coverage_samples` measures the realised k-step
+Bellman error (exactly the calibrator's target) against that bound on any episode set: on the policy's own
+evaluation episodes it is the empirical coverage under the learned policy's actions from the states it
+really visits, i.e. where exchangeability can fail. It replays the policy's real action sequence open-loop
+in the model; it is not the closed-loop imagined rollout (where actions come from imagined latents).
 """
 from functools import partial
 
@@ -81,6 +89,31 @@ def _one_step_metrics(cfg: Config, wm, agent, ctx, eps: list[dict], rng, key) ->
         pred = predict_error(ctx.head, inputs.feat_prev[:, 0], inputs.action[:, 0], 1)
         out["pred_err"] = float(ctx.calib.upper(pred, 1).mean())
     return out
+
+
+def coverage_samples(cfg: Config, wm, agent, ctx, eps: list[dict], rng, key,
+                     n: int = N_SEGMENTS) -> tuple[np.ndarray, np.ndarray]:
+    """(err, upper), each f64 [n, H_max]: on `n` windows of `eps` (length burn_in + H_max + 1, drawn with
+    replacement), the realised k-step Bellman error and the calibrated bound `ctx.calib.upper(pred_k, k)`
+    for k = 1..H_max. `err` is `recalib.segment_errors` of kind bellman, the quantity the conformal
+    calibrator was fit on, so `coverage_rate(err, upper)` tests the bound the rollout gate relies on.
+    Raises ValueError when `ctx` has no Bellman head / calibrator."""
+    if ctx.head is None or ctx.calib is None:
+        raise ValueError("coverage needs the Bellman error head and its calibrator (ctx.head / ctx.calib)")
+    segs = recalib.sample_segments(eps, n, cfg.H_max, rng, cfg.burn_in)
+    inputs, err = recalib.segment_errors(wm, target_value, agent, segs, cfg.H_max, "bellman", key, cfg.burn_in)
+    upper = np.stack([np.asarray(ctx.calib.upper(predict_error(ctx.head, inputs.feat_prev[:, k - 1],
+                                                               inputs.action[:, k - 1], k), k))
+                      for k in range(1, cfg.H_max + 1)], axis=1)
+    return np.asarray(err, np.float64), upper.astype(np.float64)
+
+
+def coverage_rate(err, upper) -> np.ndarray:
+    """Per-horizon empirical coverage, f64 [K]: the fraction of rows with err <= upper, column by column."""
+    err, upper = np.asarray(err), np.asarray(upper)
+    if err.shape != upper.shape or err.ndim != 2 or err.shape[0] == 0:
+        raise ValueError(f"err and upper must be equal, non-empty [M, K] arrays; got {err.shape} and {upper.shape}")
+    return (err <= upper).mean(axis=0)
 
 
 def td_residual(agent, lat: LatentData, gamma: float) -> float:

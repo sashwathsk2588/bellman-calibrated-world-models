@@ -19,6 +19,7 @@ Files:
 | `scripts/check_camera.py` | eval camera vs dataset `is_first` frames (PASS / FAIL at 10/255) |
 | `scripts/bench_timing.py` | runs 1% of each phase for the `ours` and `ensemble` arms, projects GPU-hours, PASS / FAIL / INVALID against `max_gpu_hours_per_run` |
 | `scripts/check_support.py` | after Phases 0-2 are cached: in-support rates of logged / perturbed / uniform-random actions on held-out latents, PASS / FAIL |
+| `scripts/check_coverage.py` | after a run: per-checkpoint, per-horizon empirical coverage of the calibrated Bellman bound on held-out and policy episodes (see "Coverage of the calibrated bound") |
 
 ## 0. Pre-flight on the GPU box
 
@@ -293,6 +294,26 @@ bcwm python scripts/run_arm.py --arm ours --task cheetah_run --dataset medium --
 
 `run_arm.py` records per-phase GPU-hours to the same ledger, which `CostLedger.check_can_launch` uses to
 guard the budget.
+
+## Coverage of the calibrated bound (optional diagnostic)
+
+Needs a finished (or partial) run: the arm's cached world model under `/cache` and the run's
+`ckpt_*.pkl` files. It trains nothing; the cost is the evaluation episodes (one `evaluate` per checkpoint,
+like a run's checkpoint hook) plus the open-loop windows.
+
+```bash
+bcwm python scripts/check_coverage.py --task cheetah_run --dataset medium --seed 0 --arm ours \
+    --data-root /data/vd4rl --cache-root /cache --run-dir runs/pilot/ours/s0 \
+    --csv runs/coverage-ours-s0.csv 2>&1 | tee runs/coverage-ours-s0.txt
+```
+
+Per checkpoint and horizon k it prints the fraction of windows with realised k-step Bellman error at or
+below `calib.upper`, with a 90% bootstrap CI over whole episodes, for `heldout` (dataset episodes at the logged
+actions: a near-in-sample control, **expected** close to 1 - alpha = 0.90) and `policy` (the checkpoint's own
+evaluation episodes, same eval seed as the run, so the first `eval_episodes` are the ones it scored). Policy
+coverage well below heldout is the exchangeability failure the bound is exposed to. `--no-policy` skips the
+environment; `--steps 125000 250000` restricts the checkpoints; `--eval-episodes 30` tightens the policy CI.
+Exit code 2 = world model or checkpoint missing.
 
 ## Running the pilot
 

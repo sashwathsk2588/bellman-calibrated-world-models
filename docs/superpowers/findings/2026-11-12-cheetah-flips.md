@@ -2,7 +2,7 @@
 
 Context: R14 pilot (commit 63f3b10). In both arms, episodes are bimodal: unflipped ~50-52, flipped 4-20. Flip rate rises late: on the s0 re-eval from 125k, ensemble 21%, ours 13%. All work here was local: the HF mirror of the dataset plus the dm_control simulator. No GPU was used, and no pilot checkpoint survives, so nothing here replays the trained agent.
 
-Reproducing: the scripts are in `2026-11-12-cheetah-flips/` next to this file. `dataset_rewards.py DIR` covers §1. `sim_absorbing.py DIR` covers §2 and uses seed 0, with dataset actions taken from the first 20 episodes. Both take a directory of the HF mirror's `main/cheetah_run/medium/64px` npz files. The local copy was deleted after the analysis, so it has to be re-downloaded (98 MB). Known caveat: `sim_absorbing.py` draws each 250-step "data" slice from the 20 episodes' actions concatenated, so about half the slices cross an episode boundary, where the actions jump at a reset. A rerun should draw within one episode. At n = 10 this changes no stated conclusion.
+Reproducing: the scripts are in `2026-11-12-cheetah-flips/` next to this file. `dataset_rewards.py DIR` covers §1. `sim_absorbing.py DIR` covers §2 and uses seed 0, with dataset actions taken from the first 20 episodes. Both take a directory of the HF mirror's `main/cheetah_run/medium/64px` npz files. The local copy was deleted after the analysis, so it has to be re-downloaded (98 MB). Known caveat: the §2 numbers came from a `sim_absorbing.py` that drew each 250-step "data" slice from the 20 episodes' actions concatenated, so about half the slices crossed an episode boundary, where the actions jump at a reset. The script now draws each slice within one episode. That fix is in code only and has not been rerun, so the §2 table still reflects the old draw. The RNG stream also changed, so a rerun will not reproduce those exact numbers. At n = 10 this changes no stated conclusion.
 
 ## 1. Does the dataset contain flipped or stuck states? Almost none, and none that recover.
 
@@ -43,7 +43,8 @@ Confidence: **high** that flips are absorbing, and that recoveries are absent fr
 
 ## 4. Candidate fixes
 
-1. **Feature-noise augmentation on the actor's input (proposed, not implemented).** Train the actor's BC term on `agent_feat + N(0, σ²)`. The policy is then smooth over the latent neighbourhood the eval filter actually visits.
+1. **Feature-noise augmentation on the actor's input (implemented behind `Config.actor_feat_noise`, default 0.0 = off; not yet run on GPU).** Train the actor on `agent_feat + N(0, σ²)`. The policy is then smooth over the latent neighbourhood the eval filter actually visits.
+   - As implemented (`bcwm/agent/td3bc.py`, `actor_input`), the noisy features feed the actor in the whole actor loss, both the BC and the Q term. The critic scores `Q_1(f, π(f + ε))` at the clean `f`. The critic loss, TD target, rollout, recalibration and evaluation all see clean features. σ = 0 is pinned bit-identical to the pre-flag step (`tests/test_td3bc.py`).
    - This is not a fresh posterior draw per batch. That variant would mean training on sampled one-hot codes again, which R14 measured as the worst option (10.3 / 16.1).
    - This targets R14's measured gap: train BC error 0.004 vs eval-filter error 0.06, and "the actor has memorised one fixed draw per frame".
    - It needs one new `Config` field in the `agent` group, e.g. `actor_feat_noise`. That changes only the `agent` hash, `config_stamp`, and `run_id`, which embeds the agent hash (`pipeline/run.py`), so new runs get new directories. `cache_keys()` never uses the agent hash, so teacher, world model, support, calibration and ensemble caches stay valid. Every existing agent run becomes stale.
@@ -62,6 +63,7 @@ Confidence: **high** that flips are absorbing, and that recoveries are absent fr
   - Cross {no noise, σ ∈ {0.1, 0.3}} × checkpoints {10k, 25k, 50k, 100k}, each with a 30-episode eval and the flip metric.
   - Estimate: under 1 GPU-hour, about $0.6 at $0.57/h. If the world model is gone, add ~$2.4 to retrain it.
   - This tests question 2 directly: does the flip rate rise with BC steps, and does noise flatten it?
+  - Script: `scripts/bc_frozen_latents.py --task cheetah_run --dataset medium --seed 0 --data-root /data/vd4rl --cache-root /cache --csv runs/bc_noise/s0.csv --feat-noise 0 0.1 0.3 --steps 10000 25000 50000 100000 --eval-episodes 30 --save-dir runs/bc_noise/s0 --ledger runs/ledger.csv`. It loads the cached `ours` world model and never builds one.
 - **Full confirmation:** one TD3+BC `ensemble` arm with the fix, 1 seed, at ~$2.4 (≈ 4.2 h at $0.57/h). 3 seeds for a real comparison cost ~$7.
 - **Budget:** the billing read on 2026-11-12 (not live) showed $15.94 of the $20 limit spent, leaving ~$4.06. Network-volume storage takes ~$0.23 of that per day.
   - If the world model survived: cheapest + full ≈ $3.0, which fits.

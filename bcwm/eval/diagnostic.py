@@ -37,6 +37,8 @@ Bellman error (exactly the calibrator's target) against that bound on any episod
 evaluation episodes it is the empirical coverage under the learned policy's actions from the states it
 really visits, i.e. where exchangeability can fail. It replays the policy's real action sequence open-loop
 in the model; it is not the closed-loop imagined rollout (where actions come from imagined latents).
+`scripts/check_coverage.py` runs it on a finished run's checkpoints (held-out control and policy episodes,
+episode-bootstrap CIs); see docs/cloud.md.
 """
 from functools import partial
 

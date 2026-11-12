@@ -2,7 +2,7 @@
 
 Context: R14 pilot (commit 63f3b10). In both arms, episodes are bimodal: unflipped ~50-52, flipped 4-20. Flip rate rises late: on the s0 re-eval from 125k, ensemble 21%, ours 13%. All work here was local: the HF mirror of the dataset plus the dm_control simulator. No GPU was used, and no pilot checkpoint survives, so nothing here replays the trained agent.
 
-Reproducing: the scripts are in `2026-11-12-cheetah-flips/` next to this file. `dataset_rewards.py DIR` covers §1. `sim_absorbing.py DIR` covers §2 and uses seed 0, with dataset actions taken from the first 20 episodes. Both take a directory of the HF mirror's `main/cheetah_run/medium/64px` npz files. The local copy was deleted after the analysis, so it has to be re-downloaded (98 MB).
+Reproducing: the scripts are in `2026-11-12-cheetah-flips/` next to this file. `dataset_rewards.py DIR` covers §1. `sim_absorbing.py DIR` covers §2 and uses seed 0, with dataset actions taken from the first 20 episodes. Both take a directory of the HF mirror's `main/cheetah_run/medium/64px` npz files. The local copy was deleted after the analysis, so it has to be re-downloaded (98 MB). Known caveat: `sim_absorbing.py` draws each 250-step "data" slice from the 20 episodes' actions concatenated, so about half the slices cross an episode boundary, where the actions jump at a reset. A rerun should draw within one episode. At n = 10 this changes no stated conclusion.
 
 ## 1. Does the dataset contain flipped or stuck states? Almost none, and none that recover.
 

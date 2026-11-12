@@ -1,10 +1,12 @@
 import math
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+import optax
 import pytest
 
 from conftest import write_synthetic_dataset
@@ -13,7 +15,7 @@ import bcwm.agent.latents as latents_mod
 import bcwm.agent.recalib as recalib
 import bcwm.agent.td3bc as td3bc
 from bcwm.agent.latents import LatentData, encode_episodes, take
-from bcwm.agent.rollout import ImaginedBatch
+from bcwm.agent.rollout import ImaginedBatch, imagine_truncated
 from bcwm.agent.td3bc import (ARMS, AgentContext, AgentParams, ArmSpec, act, actor_loss,
                               critic_loss, init_train_state, q_min, real_batch, target_value,
                               train_agent, train_step)
@@ -194,6 +196,110 @@ def test_actor_bc_term_is_the_element_mean_over_batch_and_action_dims(world):
     expected = np.mean((c - np.asarray(real.action)) ** 2)  # 6 elements; a per-sample sum would be 2x this
     got = actor_loss(actor, p.critic, real, replace(world.cfg, bc_alpha=0.0), ACTION_DIM)
     np.testing.assert_allclose(got, expected, rtol=1e-6)
+
+
+def _pre_noise_actor_loss(actor, critic, real, cfg, action_dim):
+    """`actor_loss` as it was before `actor_feat_noise` existed (commit 9773b5f), verbatim."""
+    pi = td3bc._pi(actor, action_dim, real.feat)
+    q = td3bc._twin(critic, real.feat, pi)[0]
+    lam = cfg.bc_alpha / jax.lax.stop_gradient(jnp.maximum(jnp.abs(q).mean(), td3bc.LAMBDA_FLOOR))
+    return -(lam * q.mean()) + jnp.mean((pi - real.action) ** 2)
+
+
+@partial(jax.jit, static_argnames=("cfg", "imagine"))
+def _pre_noise_train_step(state, wm, real, start, signal, threshold, support, key, *, cfg, imagine):
+    """`train_step` as it was at commit 9773b5f (before `actor_feat_noise`), verbatim but for module prefixes.
+    A frozen copy, so a later change to the key split or the actor loss shows up as a mismatch."""
+    p = state.params
+    k_noise, k_img = jax.random.split(key)
+    y = td3bc.real_td_target(p, real, k_noise, cfg)
+    img = None
+    if imagine:
+        img = imagine_truncated(wm, partial(act, p), partial(target_value, p), signal, threshold, support,
+                                start, cfg.H_max, cfg.gamma, k_img)
+    tx = optax.adam(cfg.agent_lr)
+    (c_loss, (real_td, img_td)), g = jax.value_and_grad(critic_loss, has_aux=True)(p.critic, real, y, img)
+    updates, critic_opt = tx.update(g, state.critic_opt, p.critic)
+    critic = optax.apply_updates(p.critic, updates)
+
+    a_loss, g = jax.value_and_grad(_pre_noise_actor_loss)(p.actor, critic, real, cfg, p.action_dim)
+    updates, actor_opt = tx.update(g, state.actor_opt, p.actor)
+    actor = optax.apply_updates(p.actor, updates)
+    delayed = AgentParams(actor, critic, optax.incremental_update(actor, p.actor_targ, cfg.agent_tau),
+                          optax.incremental_update(critic, p.critic_targ, cfg.agent_tau), p.action_dim)
+    held = AgentParams(p.actor, critic, p.actor_targ, p.critic_targ, p.action_dim)
+    do_actor = (state.step + 1) % cfg.policy_delay == 0
+    pick = lambda new, old: jax.tree_util.tree_map(lambda n, o: jnp.where(do_actor, n, o), new, old)
+    new_state = td3bc.TrainState(pick(delayed, held), critic_opt, pick(actor_opt, state.actor_opt), state.step + 1)
+
+    metrics = {"critic_loss": c_loss, "actor_loss": a_loss, "real_td": real_td, "img_td": img_td,
+               "td_target_mean": y.mean(), "mean_len": jnp.zeros(()), "zero_len_frac": jnp.zeros(())}
+    if imagine:
+        metrics["mean_len"] = img.length.astype(jnp.float32).mean()
+        metrics["zero_len_frac"] = (img.length == 0).astype(jnp.float32).mean()
+    return new_state, metrics
+
+
+def _leaves_equal(a, b):
+    la, lb = jax.tree_util.tree_leaves(a), jax.tree_util.tree_leaves(b)
+    return len(la) == len(lb) and all(np.asarray(x).tobytes() == np.asarray(y).tobytes() for x, y in zip(la, lb))
+
+
+@pytest.mark.parametrize("imagine", [False, True])
+def test_zero_actor_feat_noise_is_bit_identical_to_the_pre_noise_step(world, imagine):
+    """Default sigma = 0 is the unchanged step: two updates (the 2nd updates the actor, policy_delay = 2) give the
+    same params, optimiser state and metrics, bit for bit, as the frozen pre-noise copy of `train_step`."""
+    cfg, state, real = world.cfg, _state(world), _real(world)
+    assert cfg.actor_feat_noise == 0.0 == Config.default().actor_feat_noise
+    if imagine:
+        rest = (world.wm, real, _starts(world), StopSignal(kind="ensemble", ens=world.ens), jnp.float32(0.5),
+                world.support)
+    else:
+        rest = (world.wm, real, None, None, jnp.float32(0.0), None)
+    s_new, s_ref = state, state
+    for i in range(2):
+        s_new, m_new = train_step(s_new, *rest, KEY(11 + i), cfg=cfg, imagine=imagine)
+        s_ref, m_ref = _pre_noise_train_step(s_ref, *rest, KEY(11 + i), cfg=cfg, imagine=imagine)
+        assert _leaves_equal(s_new, s_ref) and _leaves_equal(m_new, m_ref), i
+    assert not _leaves_equal(s_new.params.actor, state.params.actor)  # the comparison covers an actor update
+
+
+def test_actor_feat_noise_reaches_the_actor_input_only(world):
+    """sigma > 0: the actor acts on f + sigma * N(0, 1) drawn from fold_in(key, 1); the critic scores Q_1(f, pi) at
+    the clean f; the critic update (TD target, critic loss) is untouched; and the actor update changes."""
+    sigma = 0.3
+    cfg0 = world.cfg
+    cfg = replace(cfg0, actor_feat_noise=sigma)
+    p, real = _state(world).params, _real(world, 8)
+    k = KEY(4)
+    eps = jax.random.normal(k, real.feat.shape, real.feat.dtype)
+    pi = td3bc._pi(p.actor, ACTION_DIM, real.feat + sigma * eps)
+    q = td3bc._twin(p.critic, real.feat, pi)[0]
+    expect = -(cfg.bc_alpha / jnp.abs(q).mean() * q.mean()) + jnp.mean((pi - real.action) ** 2)
+    np.testing.assert_allclose(actor_loss(p.actor, p.critic, real, cfg, ACTION_DIM, k), expect, rtol=1e-6)
+    assert not np.allclose(actor_loss(p.actor, p.critic, real, cfg, ACTION_DIM, k),
+                           actor_loss(p.actor, p.critic, real, cfg0, ACTION_DIM))
+
+    state, rb = _state(world), _real(world)
+    s0, m0 = train_step(state, world.wm, rb, None, None, jnp.float32(0.0), None, KEY(3), cfg=cfg0, imagine=False)
+    s1, m1 = train_step(state, world.wm, rb, None, None, jnp.float32(0.0), None, KEY(3), cfg=cfg, imagine=False)
+    assert _leaves_equal(s0.params.critic, s1.params.critic) and _leaves_equal(s0.critic_opt, s1.critic_opt)
+    for name in ("critic_loss", "real_td", "td_target_mean"):
+        assert np.asarray(m0[name]).tobytes() == np.asarray(m1[name]).tobytes(), name
+    s0, _ = train_step(s0, world.wm, rb, None, None, jnp.float32(0.0), None, KEY(4), cfg=cfg0, imagine=False)
+    s1, _ = train_step(s1, world.wm, rb, None, None, jnp.float32(0.0), None, KEY(4), cfg=cfg, imagine=False)
+    assert not _leaves_equal(s0.params.actor, s1.params.actor)
+
+
+def test_actor_input_validates_sigma_and_key():
+    f = jnp.ones((2, 3))
+    assert td3bc.actor_input(f, 0.0, None) is f
+    with pytest.raises(ValueError, match=">= 0"):
+        td3bc.actor_input(f, -0.1, KEY(0))
+    with pytest.raises(ValueError, match="PRNG key"):
+        td3bc.actor_input(f, 0.1, None)
+    out = td3bc.actor_input(f, 0.1, KEY(0))
+    assert out.shape == f.shape and not np.allclose(out, f)
 
 
 def test_all_truncated_rollouts_give_the_real_only_critic_loss(world):

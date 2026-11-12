@@ -1,14 +1,17 @@
 import sys, glob, numpy as np
 from dm_control import suite
 rng = np.random.default_rng(0)
-acts = np.concatenate([np.load(f)["action"][1:] for f in sorted(glob.glob(sys.argv[1] + "/*.npz"))[:20]])
+# one array per episode, so a "data" slice never crosses an episode boundary (where actions jump at a reset)
+eps = [np.load(f)["action"][1:] for f in sorted(glob.glob(sys.argv[1] + "/*.npz"))[:20]]
 env = suite.load("cheetah", "run", task_kwargs={"random": 0})
 def trial(rooty, policy, steps=250):  # steps = agent steps, action_repeat 2
     env.reset(); p = env.physics
     with p.reset_context():
         p.named.data.qpos["rooty"] = rooty; p.named.data.qpos["rootz"] = 0.3 if abs(rooty) > 2 else 0.1
     zz, rew = [], []
-    s = rng.integers(len(acts) - steps)
+    acts = eps[rng.integers(len(eps))]
+    assert len(acts) >= steps, f"episode has {len(acts)} actions, need {steps}"
+    s = rng.integers(len(acts) - steps + 1)
     for t in range(steps):
         a = acts[s + t] if policy == "data" else rng.uniform(-1, 1, 6)
         r = 0

@@ -32,10 +32,12 @@ empty). Once `bcwm/eval/flips.py` lands, its rule should replace `flipped_episod
 Feature scales. `actor_feat_noise` is one isotropic sigma over agent_feat's two blocks, deter (`cfg.deter` columns)
 and class probabilities (`stoch * classes` columns, mean 1 / classes). Their scales differ, so a given sigma can swamp
 the probability block. Before training, the script prints and writes `{csv stem}.scales.json`, holding each block's
-mean per-column std on the train latents and the per-block RMS of (re-encoded - logged) held-out features. The
+mean per-column std on the held-out latents and the per-block RMS of (re-encoded - logged) held-out features. The
 re-encode uses a different posterior-sampling key. That is the latent jitter the eval filter adds on a seen frame
-(R14: changing only the sampling key moved the actions by 0.056), and it is the gap the noise is meant to cover.
-Read the sigmas against these numbers.
+(R14: changing only the sampling key moved the actions by 0.056). Read the sigmas against these numbers, but treat
+`*_resample_rms` as a lower bound on the eval-filter gap, not an estimate of it: it covers sampling-key jitter only,
+not the shift in frames the online filter sees as the policy drifts off the data (the drift the flips are about).
+Do not tune sigma to equal it.
 
 With `--save-dir`, every cell also writes `zz_sigma{s}_{step}.npz`: one torso-zz trace per eval episode
 (`ep0000`, ...) plus `score`. A different flip rule (e.g. `bcwm/eval/flips.py`) can then be applied by re-scoring,

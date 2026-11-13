@@ -29,10 +29,23 @@ rear-up pose at zz ~ 0.07). `on_back_rate` (tail median < 0) is reported too, fo
 Rows give the mean score, the flip rate, and the mean score of unflipped / flipped episodes (NaN when a group is
 empty). Once `bcwm/eval/flips.py` lands, its rule should replace `flipped_episode` here.
 
+Feature scales. `actor_feat_noise` is one isotropic sigma over agent_feat's two blocks, deter (`cfg.deter` columns)
+and class probabilities (`stoch * classes` columns, mean 1 / classes). Their scales differ, so a given sigma can swamp
+the probability block. Before training, the script prints and writes `{csv stem}.scales.json`, holding each block's
+mean per-column std on the train latents and the per-block RMS of (re-encoded - logged) held-out features. The
+re-encode uses a different posterior-sampling key. That is the latent jitter the eval filter adds on a seen frame
+(R14: changing only the sampling key moved the actions by 0.056), and it is the gap the noise is meant to cover.
+Read the sigmas against these numbers.
+
+With `--save-dir`, every cell also writes `zz_sigma{s}_{step}.npz`: one torso-zz trace per eval episode
+(`ep0000`, ...) plus `score`. A different flip rule (e.g. `bcwm/eval/flips.py`) can then be applied by re-scoring,
+with no rerun.
+
 Exit code 0 = done, 2 = the world model is not cached.
 """
 import argparse
 import csv
+import json
 import math
 import pickle
 import sys
@@ -135,6 +148,19 @@ def bc_mse(actor, action_dim: int, lat, chunk: int = 4096) -> float:
     return total / lat.action.size
 
 
+def feature_scales(cfg: Config, wm, held_eps, held_lat, key) -> dict:
+    """Per-block scale of agent_feat (deter vs class probabilities): mean per-column std on `held_lat`, and the RMS
+    of (re-encoded with `key` - `held_lat`) features, i.e. the posterior-sampling jitter the eval filter adds."""
+    again = encode_episodes(wm, held_eps, key)
+    out = {}
+    for name, cols in (("deter", slice(0, cfg.deter)), ("probs", slice(cfg.deter, None))):
+        f, g = np.asarray(held_lat.feat[:, cols], np.float64), np.asarray(again.feat[:, cols], np.float64)
+        out[f"{name}_dim"] = int(f.shape[1])
+        out[f"{name}_col_std"] = float(f.std(axis=0).mean())
+        out[f"{name}_resample_rms"] = float(np.sqrt(np.mean((g - f) ** 2)))
+    return out
+
+
 def run_sigma(cfg: Config, args, wm, train_lat, held_lat, sigma: float, steps, eval_seed: int, env_factory):
     """Train one BC actor at `sigma` up to max(steps), evaluating at each of `steps`. Returns the rows."""
     action_dim, n = train_lat.action.shape[-1], len(train_lat.action)
@@ -173,6 +199,8 @@ def run_sigma(cfg: Config, args, wm, train_lat, held_lat, sigma: float, steps, e
             args.save_dir.mkdir(parents=True, exist_ok=True)
             with open(args.save_dir / f"bc_sigma{sigma:g}_{target:07d}.pkl", "wb") as f:
                 pickle.dump(jax.device_get(params), f)
+            np.savez(args.save_dir / f"zz_sigma{sigma:g}_{target:07d}.npz", score=np.asarray(scores),
+                     **{f"ep{j:04d}": np.asarray(zz, np.float32) for j, zz in enumerate(recorders[0].episodes)})
     return rows
 
 
@@ -217,9 +245,13 @@ def main(argv=None, env_factory=make_env) -> int:
           f"{len(held_lat.action)} held-out transitions; sigmas {args.feat_noise}, steps {steps}, "
           f"{args.eval_episodes} eval episodes, flipped if tail-median zz < {args.flip_zz}", flush=True)
 
+    args.csv.parent.mkdir(parents=True, exist_ok=True)
+    scales = feature_scales(cfg, wm, held_eps, held_lat, jax.random.fold_in(k_ho, 1))
+    args.csv.with_suffix(".scales.json").write_text(json.dumps(scales, indent=1) + "\n")
+    print("feature scales (held-out): " + ", ".join(f"{k} {v:.4g}" for k, v in scales.items()), flush=True)
+
     eval_seed = args.seed * 1000 + 999  # one seed for every cell: paired initial states
     rows = []
-    args.csv.parent.mkdir(parents=True, exist_ok=True)
     try:
         for sigma in args.feat_noise:
             rows += run_sigma(cfg, args, wm, train_lat, held_lat, sigma, steps, eval_seed, env_factory)

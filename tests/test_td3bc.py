@@ -289,6 +289,12 @@ def test_actor_feat_noise_reaches_the_actor_input_only(world):
     s0, _ = train_step(s0, world.wm, rb, None, None, jnp.float32(0.0), None, KEY(4), cfg=cfg0, imagine=False)
     s1, _ = train_step(s1, world.wm, rb, None, None, jnp.float32(0.0), None, KEY(4), cfg=cfg, imagine=False)
     assert not _leaves_equal(s0.params.actor, s1.params.actor)
+    # train_step derives the actor's noise key as fold_in(step key, 1): its actor_loss metric is the loss at that key
+    _, m = train_step(s1, world.wm, rb, None, None, jnp.float32(0.0), None, KEY(5), cfg=cfg, imagine=False)
+    s2, _ = train_step(s1, world.wm, rb, None, None, jnp.float32(0.0), None, KEY(5), cfg=cfg, imagine=False)
+    want = actor_loss(s1.params.actor, s2.params.critic, rb, cfg, ACTION_DIM, jax.random.fold_in(KEY(5), 1))
+    np.testing.assert_allclose(m["actor_loss"], want, rtol=1e-6)
+    assert not np.allclose(m["actor_loss"], actor_loss(s1.params.actor, s2.params.critic, rb, cfg, ACTION_DIM, KEY(5)))
 
 
 def test_actor_input_validates_sigma_and_key():

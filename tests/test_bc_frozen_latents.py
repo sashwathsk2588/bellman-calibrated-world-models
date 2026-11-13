@@ -1,6 +1,7 @@
 """scripts/bc_frozen_latents.py: pure BC on frozen latents over a feature-noise sweep, with a flip metric."""
 import csv
 import importlib.util
+import json
 import math
 from pathlib import Path
 
@@ -138,6 +139,14 @@ def test_writes_a_row_per_sigma_and_checkpoint(root, capsys):
     by = {(float(r["feat_noise"]), int(r["step"])): r for r in rows}
     assert by[(0.0, 6)]["train_bc_mse"] != by[(0.3, 6)]["train_bc_mse"]  # the noise reached the actor update
     assert len(list((root / "out" / "actors").glob("bc_sigma*_*.pkl"))) == 4
+    zz = np.load(root / "out" / "actors" / "zz_sigma0.3_0000006.npz")
+    assert sorted(zz.files) == ["ep0000", "ep0001", "ep0002", "ep0003", "score"]
+    assert zz["ep0000"].shape == (EP_STEPS,) and set(zz["ep0001"]) == {np.float32(-0.9)}
+    scales = json.loads((root / "out" / "bc.scales.json").read_text())
+    cfg = Config.tiny()
+    assert scales["deter_dim"] == cfg.deter and scales["probs_dim"] == cfg.stoch * cfg.classes
+    assert all(np.isfinite(v) and v >= 0 for v in scales.values())
+    assert scales["deter_resample_rms"] + scales["probs_resample_rms"] > 0  # a different sampling key moves the latents
     ledger = (root / "ledger.csv").read_text().splitlines()
     assert len(ledger) == 2 and ",bc_frozen_latents," in ledger[1]
 

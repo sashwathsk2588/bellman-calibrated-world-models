@@ -331,6 +331,20 @@ def test_csv_writes_nulls_as_empty_cells(tmp_path):
     assert rows[0]["oracle_pixel_err"] == "" and rows[1]["oracle_pixel_err"] == "" and rows[2]["oracle_pixel_err"]
 
 
+def test_diagnostic_report_has_an_exploratory_coverage_table_and_csv_columns(tmp_path):
+    from bcwm.eval.diagnostic import COVERAGE_KEYS
+    out = tmp_path / "sweeps"
+    _runs(out, _scores(ours_wins=4), **{k: 0.8 for k in COVERAGE_KEYS})
+    results = tmp_path / "results"
+    report.write_reports(["main"], out, None, results, STEPS, n_boot=30)
+    text = (results / "diagnostic.md").read_text()
+    pre, cov = text.split("### Coverage (exploratory)")
+    assert not any(k in pre for k in COVERAGE_KEYS)  # outside every correlation and contrast table
+    assert "| ours | 0.800 | 0.800 | 0.800 | 0.800 | 36 / 36 |" in cov
+    header = (results / "diagnostic_rows.csv").read_text().splitlines()[0].split(",")
+    assert header[:len(report.CSV_LEAD)] == list(report.CSV_LEAD) and set(COVERAGE_KEYS) <= set(header)
+
+
 def test_write_reports_creates_the_four_files(tmp_path):
     out = tmp_path / "sweeps"
     _runs(out, _scores(ours_wins=4))

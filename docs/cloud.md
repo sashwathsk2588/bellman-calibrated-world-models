@@ -297,23 +297,124 @@ guard the budget.
 
 ## Coverage of the calibrated bound (optional diagnostic)
 
-Needs a finished (or partial) run: the arm's cached world model under `/cache` and the run's
-`ckpt_*.pkl` files. It trains nothing; the cost is the evaluation episodes (one `evaluate` per checkpoint,
-like a run's checkpoint hook) plus the open-loop windows.
+**Post-hoc and exploratory.** Added after the R14 pilot results, with its flipped / unflipped split; not
+pre-registered, and it enters neither `decide_pilot` nor the rho(bellman, gap) - rho(latent, gap) statistic.
+
+Needs a finished (or partial) run: the arm's cached world model under `/cache`, the run's `ckpt_*.pkl`
+files and its `metrics.jsonl` (for the config stamp), checked out at the commit that produced the run (or one
+with the same `ARTIFACT_VERSION`s and config defaults). It trains nothing; the cost is the evaluation episodes
+(one `evaluate` per checkpoint, like a run's checkpoint hook) plus the open-loop windows. **No GPU needed**: run
+it on a CPU Pod in the volume's data center.
+
+**First check the inputs exist.** `/cache` is on the network volume, but `runs/` lives under the repo checkout on
+the container disk unless it was pointed at `/workspace/runs`; a terminated Pod took it with it. On the Pod:
+`ls /cache/world_model/ runs/pilot/*/s*/ckpt_*.pkl /workspace/runs/pilot/*/s*/ckpt_*.pkl 2>/dev/null`. Without
+the checkpoints there is nothing to measure, and regenerating them is a full Phase 3 run per (arm, seed).
+
+**CPU Pod setup.** Same as Section 1 (Secure Cloud, the volume `hxahiqo0cn` at `/workspace`, `/data` and `/cache`
+symlinked, the repo cloned from the bundle **at the commit that produced the run**), except: install plain
+`pip install --no-cache-dir -c constraints.txt "jax==0.10.2"` instead of `jax[cuda12]`, and export
+`JAX_PLATFORMS=cpu MUJOCO_GL=osmesa` (no EGL without a GPU; `libosmesa6` is in the apt line). A CPU Pod can
+attach this volume: verified 2026-11-13 with a `cpu3c` Pod in EU-RO-1, volume mounted read-write at `/workspace`.
+`--wait` timed out on create, but `pod get` then showed the mapped SSH ip:port, so check with `pod get` rather than
+relying on `--wait`.
+
+**For future runs.** As of 2026-11-13 the volume holds no R14 pilot checkpoints: `/workspace/runs` has only the stale
+pre-R13 `runs/pilot/ours/s0` (stamp `5c647b8297-cc7e6b1353-v9e4bd1`, gate shut at zero_len_frac 0.94), so the
+loop below has nothing to run on today. Its stamp differs from current code, so this script refuses it (exit 2)
+unless run from the commit that produced it; that would measure the old 0.1-threshold calibrator. New runs log
+coverage inline (see the next paragraph), so this replay is needed only for the episode CIs and the flipped split.
 
 ```bash
-bcwm python scripts/check_coverage.py --task cheetah_run --dataset medium --seed 0 --arm ours \
-    --data-root /data/vd4rl --cache-root /cache --run-dir runs/pilot/ours/s0 \
-    --csv runs/coverage-ours-s0.csv 2>&1 | tee runs/coverage-ours-s0.txt
+mkdir -p /workspace/runs/coverage
+for arm in ours ensemble; do for s in 0 1 2; do
+  python scripts/check_coverage.py --data-root /data/vd4rl --cache-root /cache \
+      --run-dir /workspace/runs/pilot/$arm/s$s --eval-episodes 30 \
+      --csv /workspace/runs/coverage/$arm-s$s.csv 2>&1 | tee /workspace/runs/coverage/$arm-s$s.txt
+done; done
 ```
 
-Per checkpoint and horizon k it prints the fraction of windows with realised k-step Bellman error at or
-below `calib.upper`, with a 90% bootstrap CI over whole episodes, for `heldout` (dataset episodes at the logged
-actions: a near-in-sample control, **expected** close to 1 - alpha = 0.90) and `policy` (the checkpoint's own
-evaluation episodes, same eval seed as the run, so the first `eval_episodes` are the ones it scored). Policy
-coverage well below heldout is the exchangeability failure the bound is exposed to. `--no-policy` skips the
-environment; `--steps 125000 250000` restricts the checkpoints; `--eval-episodes 30` tightens the policy CI.
-Exit code 2 = world model or checkpoint missing.
+Task, dataset, seed and arm are read from the run's `metrics.jsonl` (pass `--task` etc. only for a run directory
+without one; given flags must agree with the rows). Add the run's `--override` items if `run_arm` got any. The
+`base` arm has no Bellman head, so it has nothing to measure. Per checkpoint and
+horizon k it prints the fraction of windows with realised k-step Bellman error at or below `calib.upper`, with a
+90% bootstrap CI over whole episodes, for:
+
+- `heldout`: dataset episodes at the logged actions, a near-in-sample control, **expected** close to
+  1 - alpha = 0.90. If this is already low, the bound is stale (the critic moved since the refit), whatever the
+  policy does.
+- `policy`: the checkpoint's own evaluation episodes, same eval seed as the run, so the first `eval_episodes`
+  are the ones it scored. Policy coverage well below heldout is the exchangeability failure the bound is exposed to.
+- `policy_flipped` / `policy_unflipped` (only where `bcwm.eval.flips` from the flips work is present; otherwise the
+  script warns and skips the split): `policy` split by `bcwm.eval.flips.flip_labels`; the `policy` line
+  names the detector's source (`torso`, or the `reward` proxy). A `(0 eps)` line means no episode in that half.
+  The label is per episode, but windows are drawn over the whole episode, so a late flip contributes mostly
+  upright windows. The split inherits the detector's rule as is: e.g. a pose it does not count as flipped (the
+  stuck rear-vertical pose has torso zz ~ +0.07, see impl-a's findings) lands in `unflipped`.
+- `<set>_pooled`: each policy set pooled over checkpoints with step >= `--pool-from` (default 125000),
+  bootstrapped over episodes. At 10-20% flip rates `--eval-episodes 30` gives only 3-6 flipped episodes per
+  checkpoint, so `policy_flipped_pooled` is the flipped number to read.
+
+Runs launched from this commit on also log a cheap version on every checkpoint row (`diagnostic.COVERAGE_KEYS`:
+mean and worst-horizon coverage on the oracle and deploy populations, 512 windows each, no episode CI; deploy is
+the calibrator's own held-out population, an in-sample control, so read oracle), shown in
+an exploratory coverage table in `results/pilot.md` and `diagnostic.md`. They add no config field or artifact
+version, so `config_stamp` and the cache keys are unchanged; they are outside `KEYS`, the verdict and every
+correlation table. Old runs show `n/a`. This script remains the tool with episode CIs and the flipped split.
+
+Sets with fewer than 10 episodes print the point rate with `CI n/a (n<10)` (empty `ci_lo` / `ci_hi` / `under`
+in the CSV) and are never called under target; SUMMARY lists them as `not tested`.
+
+A `!` after a horizon (CSV `under = 1`) means its CI upper end is below the target; the final `SUMMARY` block
+lists, per set, the checkpoints with any such horizon. `--no-policy` skips the environment; `--steps 125000
+250000` restricts the checkpoints. Exit 0 = done (whatever the coverage: this is a diagnostic, not a gate);
+2 = world model or checkpoint missing, or the run's `config_stamp` does not match this config.
+
+Cost (measured on an M2 laptop CPU at `Config.default()` sizes: ~0.45 s per episode for 64 windows, ~2.4 s per
+cheetah evaluation episode, 1.6 GB peak RSS plus the loaded dataset): with 30 eval episodes and ~10-20 held-out
+episodes (`heldout_frac` 0.1 of the 100-200 downloaded), ~95 s per checkpoint, ~16 min per run of 10 checkpoints, ~1.6 h for the 6 pilot runs. A 2-vCPU CPU Pod
+is slower than the laptop (estimate 2-3x, not measured), so ~3-5 h at ~$0.06/h: well under $0.50. A GPU buys
+little, since evaluation is a per-step loop bound by MuJoCo rendering. Pick a CPU Pod with >= 8 GB RAM (the
+whole dataset is loaded).
+
+## Flip-separated diagnostic (post-hoc re-test)
+
+**No real-data result exists yet.** The pilot preview's ρ-difference failed (-0.15 [-0.43, 0.14]; -0.34 [-0.63,
+-0.04] without the 25k rows), the checkpoints and metrics behind it were lost with `/tmp`, and the code here is
+tested only on synthetic rows and a tiny fake run. `scripts/diag_flips.py` re-tests the diagnostic with flipped
+episodes separated (`bcwm.eval.flips`, `bcwm.pipeline.flip_report`): the pre-registered statistic unchanged, plus
+the post-hoc views (unflipped episodes on both sides, flip_rate as a partial-correlation covariate, flip strata),
+each with the row-bootstrap CI `decide_pilot` uses and the run-clustered CI.
+
+**No pilot checkpoint can be replayed.** Checked on the volume `hxahiqo0cn` on 2026-11-13: it holds only the stale
+pre-R13 `runs/pilot/ours/s0` (stamp `5c647b8297-cc7e6b1353-v9e4bd1`), whose agent params are meaningless under the
+current `act`. The cached s0 teacher and world model match the R14 keys, so a new run reuses Phases 0-1.
+
+**Inline, in a new run.** `run_arm` labels flips during each checkpoint's evaluation, logs the flip columns and
+`oracle_*_err_unflipped` per row, and after every checkpoint rewrites `flips.json` (every view as (diff, lo, hi))
+and `flips.md` next to `metrics.jsonl`. No replay step. Use a fresh out-root: the stale `runs/pilot/ours/s0`
+would make `launch` exit 2.
+
+```bash
+bcwm python scripts/pilot.py launch --data-root /data/vd4rl --cache-root /cache \
+    --out-root /workspace/runs/pilot-r14 --ledger /workspace/runs/ledger.csv --arms ours --seeds 0
+cat /workspace/runs/pilot-r14/ours/s0/flips.md                       # the answer, all rows
+# the "excluding 25k" variant, CPU only, from the run's rows:
+bcwm python scripts/diag_flips.py --out-root /workspace/runs/pilot-r14 --from-rows --arms ours --seeds 0 \
+    --exclude-steps 25000 --report /workspace/runs/flips-no25k.md --summary-json /workspace/runs/flips-no25k.json
+```
+
+Cost: one `ours/s0` run, ~4.2 GPU-h (~$2.4 at ~$0.57/h; ~$3.7 at the $0.89/h billed for the Secure Cloud Pod
+on 2026-11-07). The inline additions are one extra 2048-window observe pass and a few seconds of CPU bootstrap per
+checkpoint, 10 checkpoints: well under 0.05 GPU-h (estimate, not measured).
+
+What one run can show: 10 rows (9 without 25k) from a single run. The run-clustered CI needs at least 2 runs, so
+it reads n/a; only the row bootstrap (the one `decide_pilot` uses) is defined, over correlated checkpoints, so
+its CI is optimistic. A stratum with fewer than 3 rows reads "insufficient data". Treat the result as a
+direction for the full pilot, not as a test.
+
+`scripts/diag_flips.py` without `--from-rows` replays saved checkpoints of runs from current code (needs their
+`ckpt_*.pkl` and the cached world model); not applicable to anything on the volume today.
 
 ## Running the pilot
 

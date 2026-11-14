@@ -14,7 +14,13 @@ Decision rule (`decide_pilot`):
 The report pools the checkpoint rows of all nine runs. Before every statistic, rows where any involved value
 is null are dropped, and the count is reported; fewer than 3 rows left means "insufficient data". The
 diagnostic table also lists the Bellman errors divided by `v_scale` (informational; the verdict uses the
-raw statistic).
+raw statistic). A `## Coverage (exploratory)` section (`coverage_table`) gives each arm's mean
+`diagnostic.COVERAGE_KEYS` columns against nominal 1 - alpha; it is post-hoc, not pre-registered, and enters
+neither `decide_pilot` nor the diagnostic table.
+
+The report ends with a post-hoc section (`bcwm.pipeline.flip_report`, not pre-registered and not used by the
+verdict): the same statistic against `gap_unflipped` and each metric's ρ against `flip_rate`, with run-clustered
+CIs. It reads the flip columns of the rows and says so when they are absent.
 """
 import json
 import math
@@ -25,8 +31,9 @@ import numpy as np
 
 from bcwm.config import Config
 from bcwm.data.vd4rl import _AUTO
-from bcwm.eval.diagnostic import CI_LEVEL, KEYS, rho_diff_ci, spearman_ci
+from bcwm.eval.diagnostic import CI_LEVEL, COVERAGE_KEYS, KEYS, rho_diff_ci, spearman_ci
 from bcwm.pipeline.costlog import BudgetExceeded, CostLedger
+from bcwm.pipeline.flip_report import build_flip_report
 from bcwm.pipeline.run import METRICS_FILE, run_arm, run_stamp
 from bcwm.published import PUBLISHED
 
@@ -289,6 +296,28 @@ def _diag_table(pooled) -> list[str]:
     return lines
 
 
+def coverage_table(groups, alpha: float = Config.alpha) -> list[str]:
+    """Markdown lines for the exploratory coverage section: one row per (label, rows) in `groups`, with the mean
+    over rows of each `COVERAGE_KEYS` column (rows where it is null or absent are skipped per column; runs written
+    before the columns existed show `n/a`). Nominal is 1 - `alpha`. Not part of any verdict."""
+    lines = [f"Empirical coverage of the calibrated Bellman bound (nominal 1 − alpha = {1 - alpha:.2f}); post-hoc and"
+             " exploratory, not pre-registered, and not used by the verdict. `*_coverage` is the mean over horizons"
+             " k = 1..H_max, `*_coverage_min` the worst horizon; oracle = the policy's own evaluation episodes (where"
+             " exchangeability can fail: the number to read), deploy = held-out dataset episodes at the logged actions,"
+             " the calibrator's own population (an in-sample control: near nominal by construction, and a shortfall"
+             " there is drift of the value function since the last refit, not a generalization gap). Means over"
+             " checkpoint rows.", "",
+             "| group | " + " | ".join(COVERAGE_KEYS) + " | rows with coverage |", "|---" * (len(COVERAGE_KEYS) + 2) + "|"]
+    for label, rows in groups:
+        cells = []
+        for k in COVERAGE_KEYS:
+            vals = [r[k] for r in rows if _ok(r.get(k))]
+            cells.append(_f(float(np.mean(vals)), 3) if vals else "n/a")
+        n = sum(any(_ok(r.get(k)) for k in COVERAGE_KEYS) for r in rows)
+        lines.append(f"| {label} | " + " | ".join(cells) + f" | {n} / {len(rows)} |")
+    return lines
+
+
 def build_report(runs, total_usd: float, agent_steps: int) -> str:
     """The markdown text of `results/pilot.md` for `runs` (see `load_runs`) and the ledger total. Raises
     ValueError if any run has not reached its final checkpoint (`agent_steps`)."""
@@ -342,6 +371,8 @@ def build_report(runs, total_usd: float, agent_steps: int) -> str:
           "", f"**Verdict: {verdict}**", "",
           "## Spend", "",
           f"Total spend in the ledger: ${total_usd:.2f}.", "",
+          "## Coverage (exploratory)", ""] + coverage_table(
+              [(arm, [r for seed in SEEDS for r in runs[(arm, seed)]]) for arm in ARMS]) + ["",
           "## Watch", ""]
     flagged = [(a, _arm_mean(runs, a, "zero_len_frac")) for a in ARMS]
     flagged = [(a, z) for a, z in flagged if math.isfinite(z) and z > GATE_SHUT]
@@ -350,6 +381,8 @@ def build_report(runs, total_usd: float, agent_steps: int) -> str:
               "always truncated at step 1), so the agent is effectively real-data only." for a, z in flagged]
     else:
         L += [f"- No arm has mean zero_len_frac > {GATE_SHUT}."]
+    L += ["", build_flip_report(pooled, title="Post-hoc: diagnostic with flips separated (not pre-registered)",
+                                include_preregistered=False).rstrip("\n")]
     return "\n".join(L) + "\n"
 
 

@@ -35,7 +35,9 @@ with `gap`; and the contrasts rho(oracle_bellman_err, gap) - rho(X, gap) for X =
 oracle_latent_err, oracle_td_residual (the last is the Fujimoto contrast: the critic's own TD residual against the
 model-induced target error). Before every statistic, rows with a null in any involved value are dropped and the
 count is reported; fewer than `MIN_ROWS` rows or fewer than two runs left means "insufficient data". Unlike the
-pilot verdict (a pre-registered row bootstrap), these CIs resample whole runs.
+pilot verdict (a pre-registered row bootstrap), these CIs resample whole runs. A last `### Coverage (exploratory)`
+table (`pilot.coverage_table`) gives the mean `diagnostic.COVERAGE_KEYS` columns per arm; it is descriptive only and
+outside every correlation and contrast. The CSV carries those columns after `KEYS`.
 
 Run stamps. Each run's rows carry a `config_stamp` (`run.run_stamp`: the config and code version that produced it).
 `load_sweep` reads runs of any stamp (a complete pilot run is found in place whatever its stamp), and every report
@@ -52,9 +54,9 @@ from typing import NamedTuple
 
 import numpy as np
 
-from bcwm.eval.diagnostic import CI_LEVEL, KEYS, rho_diff_ci_clustered, spearman_ci_clustered
+from bcwm.eval.diagnostic import CI_LEVEL, COVERAGE_KEYS, KEYS, rho_diff_ci_clustered, spearman_ci_clustered
 from bcwm.pipeline import sweep
-from bcwm.pipeline.pilot import MIN_ROWS, NORMALIZED, _ci, _complete_rows, _f, _ok, returns_win
+from bcwm.pipeline.pilot import MIN_ROWS, NORMALIZED, _ci, _complete_rows, _f, _ok, coverage_table, returns_win
 from bcwm.pipeline.run import METRICS_FILE
 from bcwm.pipeline.sweep import Run
 from bcwm.published import PUBLISHED
@@ -65,7 +67,7 @@ N_BOOT, BOOT_SEED = 2000, 0
 DASH = "—"
 CONTRASTS = ("oracle_pixel_err", "oracle_latent_err", "oracle_td_residual")   # each against oracle_bellman_err
 CSV_LEAD = ("group", "arm", "task", "dataset", "seed", "complete", "step", "score", "gap", "v_scale", "mean_len",
-            "zero_len_frac", "threshold") + KEYS
+            "zero_len_frac", "threshold") + KEYS + COVERAGE_KEYS
 
 
 # --------------------------------------------------------------------------- loading
@@ -315,6 +317,10 @@ def diagnostic_tables(runs, agent_steps: int, n_boot: int = N_BOOT, seed: int = 
     lines += ["", "Each contrast is ρ(oracle_bellman_err, gap) − ρ(X, gap), positive when the model-induced Bellman "
               "error tracks the gap better than X. X = oracle_td_residual is the Fujimoto contrast (the critic's "
               "own TD residual)."]
+    by_arm = {}
+    for r in pool:
+        by_arm.setdefault(r["_group"].split("/")[0], []).append(r)
+    lines += ["", "### Coverage (exploratory)", ""] + coverage_table(sorted(by_arm.items()))
     return lines
 
 

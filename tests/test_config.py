@@ -5,7 +5,7 @@ from bcwm.published import PUBLISHED
 def test_tiny_changes_sizes_not_algorithm():
     d, t = Config.default(), Config.tiny()
     assert t.wm_steps < d.wm_steps and t.deter < d.deter
-    for f in ["gamma", "alpha", "quantile", "H_max", "expectile", "bc_alpha", "action_repeat"]:
+    for f in ["gamma", "alpha", "quantile", "H_max", "expectile", "bc_alpha", "action_repeat", "actor_feat_noise"]:
         assert getattr(t, f) == getattr(d, f)
 
 def test_group_hash_isolated():

@@ -11,6 +11,16 @@ an imagined batch from `imagine_truncated`:
                         (element mean, as F.mse_loss in the reference, which bc_alpha = 2.5 is tuned for),
                         lambda = bc_alpha / sg(mean |Q_1|); every `policy_delay` steps, with Polyak
                         target updates (`agent_tau`) on the same steps.
+    actor feature noise with `actor_feat_noise` = sigma > 0, the actor loss feeds the actor
+                        f + N(0, sigma^2) (fresh per step, isotropic over agent_feat's deter + class-probability
+                        columns): pi = pi(f + eps) in both the BC and the Q term, while the critic still scores
+                        Q_1(f, pi) at the clean f. The critic loss, TD target, rollout, evaluation and every
+                        recalibration see clean features. It smooths the actor over the latent neighbourhood the
+                        eval filter visits (fix 1 of docs/superpowers/findings/2026-11-12-cheetah-flips.md; R14's
+                        train / eval-filter BC error was 0.004 / 0.06). The noise key is `fold_in(key, 2)`, drawn
+                        only when sigma > 0 (cfg is static), so sigma = 0 compiles the unchanged step. Not
+                        `fold_in(key, 1)`: on JAX 0.10.2 that equals `split(key)[1]` = k_img, which the imagined
+                        rollout already consumes; index 2 is disjoint from both halves of that split.
 
 Imagination uses the deterministic current actor as `policy_fn` and `target_value` (min target twin at
 pi_targ, no smoothing noise) as `q_target_fn`; `target_value` is also the value function the Bellman
@@ -170,9 +180,21 @@ def critic_loss(critic, real: RealBatch, y, img: Optional[ImaginedBatch]):
     return td_real + img_term, (td_real, img_term)
 
 
-def actor_loss(actor, critic, real: RealBatch, cfg: Config, action_dim: int):
-    """Negated TD3+BC objective on the real batch (lambda's denominator is stop-gradient)."""
-    pi = _pi(actor, action_dim, real.feat)
+def actor_input(feat, sigma: float, key):
+    """The actor's training input: `feat + sigma * N(0, 1)`, or `feat` itself (no RNG draw) when sigma == 0."""
+    if sigma < 0:
+        raise ValueError(f"actor_feat_noise must be >= 0, got {sigma!r}")
+    if sigma == 0:
+        return feat
+    if key is None:
+        raise ValueError("actor_feat_noise > 0 needs a PRNG key")
+    return feat + sigma * jax.random.normal(key, feat.shape, feat.dtype)
+
+
+def actor_loss(actor, critic, real: RealBatch, cfg: Config, action_dim: int, key=None):
+    """Negated TD3+BC objective on the real batch (lambda's denominator is stop-gradient). With
+    `cfg.actor_feat_noise` > 0 the actor acts on `actor_input(real.feat, ...)`; the critic scores at `real.feat`."""
+    pi = _pi(actor, action_dim, actor_input(real.feat, cfg.actor_feat_noise, key))
     q = _twin(critic, real.feat, pi)[0]
     lam = cfg.bc_alpha / jax.lax.stop_gradient(jnp.maximum(jnp.abs(q).mean(), LAMBDA_FLOOR))
     return -(lam * q.mean()) + jnp.mean((pi - real.action) ** 2)  # BC: mean over batch AND action dims
@@ -194,7 +216,9 @@ def train_step(state: TrainState, wm: WMParams, real: RealBatch, start, signal, 
     updates, critic_opt = tx.update(g, state.critic_opt, p.critic)
     critic = optax.apply_updates(p.critic, updates)
 
-    a_loss, g = jax.value_and_grad(actor_loss)(p.actor, critic, real, cfg, p.action_dim)
+    # fold_in(key, 0 / 1) equal split(key)'s k_noise / k_img on this JAX, so 2 is the first index no other draw uses
+    k_actor = jax.random.fold_in(key, 2) if cfg.actor_feat_noise > 0 else None  # sigma = 0: no extra draw
+    a_loss, g = jax.value_and_grad(actor_loss)(p.actor, critic, real, cfg, p.action_dim, k_actor)
     updates, actor_opt = tx.update(g, state.actor_opt, p.actor)
     actor = optax.apply_updates(p.actor, updates)
     delayed = AgentParams(actor, critic, optax.incremental_update(actor, p.actor_targ, cfg.agent_tau),

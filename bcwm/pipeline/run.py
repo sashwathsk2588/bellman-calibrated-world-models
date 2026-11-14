@@ -24,7 +24,9 @@ Run stamp. Every metrics row carries `config_stamp = run_stamp(cfg)`: the `agent
 `agent` hash folds in the world-model, support, calibration and ensemble ones) plus the digest of all
 `ARTIFACT_VERSION` entries. It identifies which config and code produced a run, so the launchers can refuse
 to reuse (and the reports can flag) runs that another config or code version wrote. It is written into
-rows only: it is not part of any cache key.
+rows only: it is not part of any cache key. Adding or changing any `Config` field in the `agent` group changes
+`cfg.hash('agent')`, which restamps `config_stamp` and `run_id` for every existing run, so `pilot.py`'s stale
+check flags them all.
 """
 import hashlib
 import json
@@ -130,6 +132,12 @@ def run_stamp(cfg: Config) -> str:
     return f"{cfg.hash('agent')}-{cfg.hash('eval')}-{_version_tag(*ARTIFACT_VERSION)}"
 
 
+def run_id(cfg: Config, arm: str, task: str, dataset: str, seed: int) -> str:
+    """`{task}-{dataset}-s{seed}-{arm}-{agent hash}`: the run's name in the cost ledger. The agent hash folds in
+    every upstream group, so any agent-side change (e.g. `actor_feat_noise`) gives a new id."""
+    return f"{task}-{dataset}-s{seed}-{arm}-{cfg.hash('agent')}"
+
+
 def latent_keys(seed: int):
     """(train, held-out) keys with which `run_arm` encodes the Phase-2/3 latents of seed `seed`."""
     return tuple(jax.random.split(_key(seed, "latents")))
@@ -215,10 +223,9 @@ def run_arm(cfg: Config, arm: str, task: str, dataset: str, seed: int, data_root
 
     cache = ArtifactCache(Path(cache_root))
     wm_cfg = cfg if ARMS[arm].ranked else replace(cfg, w_rank=0.0)  # `base`, `no_rank`: an unranked world model
-    base = f"{task}-{dataset}-s{seed}"
     keys = cache_keys(cfg, arm, task, dataset, seed)
     clock = _PhaseClock()
-    run_id = f"{base}-{arm}-{cfg.hash('agent')}"
+    rid = run_id(cfg, arm, task, dataset, seed)
     stamp = run_stamp(cfg)
     rows: list[dict] = []
     try:
@@ -272,11 +279,11 @@ def run_arm(cfg: Config, arm: str, task: str, dataset: str, seed: int, data_root
         hours = {p: clock.seconds.get(p, 0.0) / 3600.0 for p in PHASES}
         if ledger is not None:
             for phase, h in hours.items():
-                ledger.record(run_id, phase, h, cfg.gpu_usd_per_hour)
+                ledger.record(rid, phase, h, cfg.gpu_usd_per_hour)
 
     if not rows:
         raise ValueError(f"no checkpoint was logged (agent_steps={cfg.agent_steps}); nothing to summarise")
-    log.info("%s: score %.2f, gap %.2f after %d checkpoints", run_id, rows[-1]["score"], rows[-1]["gap"], len(rows))
+    log.info("%s: score %.2f, gap %.2f after %d checkpoints", rid, rows[-1]["score"], rows[-1]["gap"], len(rows))
     return RunSummary(out_dir, rows[-1]["score"], rows[-1]["gap"], len(rows), hours)
 
 

@@ -1,0 +1,274 @@
+"""Pure BC on frozen world-model latents, swept over actor feature noise, with a flip metric at each checkpoint.
+
+    python scripts/bc_frozen_latents.py --task cheetah_run --dataset medium --seed 0 \
+        --data-root /data/vd4rl --cache-root /cache --csv runs/bc_noise/s0.csv \
+        [--feat-noise 0 0.1 0.3] [--steps 10000 25000 50000 100000] [--eval-episodes 30] \
+        [--arm ours] [--flip-zz 0.5] [--save-dir runs/bc_noise/s0] [--ledger runs/ledger.csv] [--tiny]
+
+The R14 experiment (plan2-rulings R14: pure BC with the agent's net and optimiser on frozen latents) extended to
+test open question 2 of docs/superpowers/findings/2026-11-12-cheetah-flips.md: does the flip rate rise with BC
+steps (actor overfitting / OOD drift), and does `actor_feat_noise` flatten it?
+
+It needs the arm's world model already cached (it never builds one) and trains nothing else. The train / held-out
+split and the latent keys are the ones `run_arm` uses for this seed, so the latents are the ones the agent saw. For
+each sigma in `--feat-noise`, one actor (TD3+BC's actor net and init, Adam at `cfg.agent_lr`, batch
+`cfg.batch_real`) is trained on
+
+    loss = mean_{B,A} (pi(actor_input(f, sigma, k)) - a_data)^2     (the TD3+BC BC term, noise as in the agent)
+
+and evaluated at every step in `--steps` for `--eval-episodes` episodes in the simulator, through the same online
+filter as `bcwm.eval.evaluate`. Every sigma and checkpoint is evaluated with the same eval seed, so all cells start
+from the same initial states (paired comparison). An untrained critic is attached only because `evaluate` reports a
+value gap; the gap is meaningless here and is not written. `train_bc_mse` / `held_bc_mse` are the noise-free BC
+errors on all train / held-out latents (the overfitting signal; R14 measured 0.004 on train latents).
+
+Flip metric. After every agent step the wrapper records the torso's `zz` (z of the body's up axis: +1 upright, -1
+on its back). An episode counts as flipped when the median `zz` over its last `TAIL` agent steps is below
+`--flip-zz` (default 0.5, the findings' "not upright at end" rule, which also catches the dataset's near-vertical
+rear-up pose at zz ~ 0.07). `on_back_rate` (tail median < 0) is reported too, for comparison with a `zz < 0` rule.
+Rows give the mean score, the flip rate, and the mean score of unflipped / flipped episodes (NaN when a group is
+empty). Once `bcwm/eval/flips.py` lands, its rule should replace `flipped_episode` here.
+
+Feature scales. `actor_feat_noise` is one isotropic sigma over agent_feat's two blocks, deter (`cfg.deter` columns)
+and class probabilities (`stoch * classes` columns, mean 1 / classes). Their scales differ, so a given sigma can swamp
+the probability block. Before training, the script prints and writes `{csv stem}.scales.json`, holding each block's
+mean per-column std on the held-out latents and the per-block RMS of (re-encoded - logged) held-out features. The
+re-encode uses a different posterior-sampling key. That is the latent jitter the eval filter adds on a seen frame
+(R14: changing only the sampling key moved the actions by 0.056). Read the sigmas against these numbers, but treat
+`*_resample_rms` as a lower bound on the eval-filter gap, not an estimate of it: it covers sampling-key jitter only,
+not the shift in frames the online filter sees as the policy drifts off the data (the drift the flips are about).
+Do not tune sigma to equal it.
+
+With `--save-dir`, every cell also writes `zz_sigma{s}_{step}.npz`: one torso-zz trace per eval episode
+(`ep0000`, ...) plus `score`. A different flip rule (e.g. `bcwm/eval/flips.py`) can then be applied by re-scoring,
+with no rerun.
+
+Exit code 0 = done, 2 = the world model is not cached.
+"""
+import argparse
+import csv
+import json
+import math
+import pickle
+import sys
+import time
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import optax
+
+from bcwm.agent.latents import encode_episodes
+from bcwm.agent.td3bc import _pi, actor_input, init_train_state
+from bcwm.config import Config
+from bcwm.data.vd4rl import _AUTO, load_episodes, resolve_dir, split_episodes
+from bcwm.envs.dmc import make_env, normalized_score
+from bcwm.eval.evaluate import evaluate
+from bcwm.pipeline.artifacts import ArtifactCache
+from bcwm.pipeline.costlog import CostLedger
+from bcwm.pipeline.run import cache_keys, latent_keys
+
+TAIL = 50  # agent steps at the end of an episode whose median torso zz decides "flipped"
+DEFAULT_STEPS = (10_000, 25_000, 50_000, 100_000)
+CSV_FIELDS = ("task", "dataset", "seed", "arm", "feat_noise", "step", "n_episodes", "score", "flip_rate",
+              "on_back_rate", "score_unflipped", "score_flipped", "n_unflipped", "bc_loss", "train_bc_mse",
+              "held_bc_mse")
+
+
+class ZZRecorder:
+    """Wraps an env from `make_env` and records the torso zz after every agent step, one list per episode.
+    Uses `env.torso_zz()` when the wrapped env defines it (test fakes), else the dm_control physics."""
+
+    def __init__(self, env):
+        self._env = env
+        self.action_dim = env.action_dim
+        self.episodes: list[list[float]] = []
+
+    def _zz(self) -> float:
+        if hasattr(self._env, "torso_zz"):
+            return float(self._env.torso_zz())
+        return float(self._env._env.physics.named.data.xmat["torso", "zz"])
+
+    def reset(self):
+        frame = self._env.reset()
+        self.episodes.append([])
+        return frame
+
+    def step(self, a):
+        out = self._env.step(a)
+        self.episodes[-1].append(self._zz())
+        return out
+
+
+def flipped_episode(zz, flip_zz: float, tail: int = TAIL) -> tuple[bool, bool]:
+    """(flipped, on_back) for one episode's per-step torso zz: tail median below `flip_zz` / below 0."""
+    zz = np.asarray(zz, np.float64)
+    if zz.size == 0:
+        raise ValueError("episode has no steps")
+    med = float(np.median(zz[-tail:]))
+    return med < flip_zz, med < 0.0
+
+
+def summarize(scores, flags) -> dict:
+    """Per-checkpoint row fields from episode scores and (flipped, on_back) flags."""
+    scores = np.asarray(scores, np.float64)
+    flipped = np.array([f for f, _ in flags], bool)
+    on_back = np.array([b for _, b in flags], bool)
+    if scores.size != flipped.size:
+        raise ValueError(f"{scores.size} scores but {flipped.size} flip flags")
+    mean = lambda x: float(x.mean()) if x.size else math.nan
+    return {"n_episodes": int(scores.size), "score": mean(scores), "flip_rate": float(flipped.mean()),
+            "on_back_rate": float(on_back.mean()), "score_unflipped": mean(scores[~flipped]),
+            "score_flipped": mean(scores[flipped]), "n_unflipped": int((~flipped).sum())}
+
+
+def make_bc_step(cfg: Config, sigma: float, action_dim: int, n: int):
+    """(optimiser, jitted BC update) on device-resident (feat, action); the update draws its own batch indices
+    and feature noise from `key`."""
+    tx = optax.adam(cfg.agent_lr)
+
+    def loss_fn(actor, f, a, k):
+        return jnp.mean((_pi(actor, action_dim, actor_input(f, sigma, k)) - a) ** 2)
+
+    @jax.jit
+    def step(actor, opt, feat, action, key):
+        k_idx, k_noise = jax.random.split(key)
+        idx = jax.random.randint(k_idx, (cfg.batch_real,), 0, n)
+        loss, g = jax.value_and_grad(loss_fn)(actor, feat[idx], action[idx], k_noise if sigma > 0 else None)
+        updates, opt = tx.update(g, opt, actor)
+        return optax.apply_updates(actor, updates), opt, loss
+
+    return tx, step
+
+
+def bc_mse(actor, action_dim: int, lat, chunk: int = 4096) -> float:
+    """Noise-free BC error of `actor` on all of `lat` (mean over transitions and action dims)."""
+    pi_fn = jax.jit(lambda f: _pi(actor, action_dim, f))
+    total = sum(float(((np.asarray(pi_fn(jnp.asarray(lat.feat[i:i + chunk]))) - lat.action[i:i + chunk]) ** 2).sum())
+                for i in range(0, len(lat.action), chunk))
+    return total / lat.action.size
+
+
+def feature_scales(cfg: Config, wm, held_eps, held_lat, key) -> dict:
+    """Per-block scale of agent_feat (deter vs class probabilities): mean per-column std on `held_lat`, and the RMS
+    of (re-encoded with `key` - `held_lat`) features, i.e. the posterior-sampling jitter the eval filter adds."""
+    again = encode_episodes(wm, held_eps, key)
+    out = {}
+    for name, cols in (("deter", slice(0, cfg.deter)), ("probs", slice(cfg.deter, None))):
+        f, g = np.asarray(held_lat.feat[:, cols], np.float64), np.asarray(again.feat[:, cols], np.float64)
+        out[f"{name}_dim"] = int(f.shape[1])
+        out[f"{name}_col_std"] = float(f.std(axis=0).mean())
+        out[f"{name}_resample_rms"] = float(np.sqrt(np.mean((g - f) ** 2)))
+    return out
+
+
+def run_sigma(cfg: Config, args, wm, train_lat, held_lat, sigma: float, steps, eval_seed: int, env_factory):
+    """Train one BC actor at `sigma` up to max(steps), evaluating at each of `steps`. Returns the rows."""
+    action_dim, n = train_lat.action.shape[-1], len(train_lat.action)
+    key = jax.random.fold_in(jax.random.PRNGKey(args.seed), 7919)  # the same init and batches for every sigma
+    state = init_train_state(cfg, key, train_lat.feat.shape[-1], action_dim)
+    tx, step_fn = make_bc_step(cfg, sigma, action_dim, n)
+    actor, opt = state.params.actor, tx.init(state.params.actor)
+    feat, action = jnp.asarray(train_lat.feat), jnp.asarray(train_lat.action)
+    k_loop = jax.random.fold_in(key, 1)
+    rows, done, loss_sum, loss_n = [], 0, 0.0, 0
+    for target in steps:
+        for i in range(done, target):
+            actor, opt, loss = step_fn(actor, opt, feat, action, jax.random.fold_in(k_loop, i))
+            loss_sum, loss_n = loss_sum + loss, loss_n + 1  # device-side adds: no per-step sync
+        done = target
+        params = state.params.replace(actor=actor)
+        recorders = []
+
+        def factory(task, seed, action_repeat=2):
+            rec = ZZRecorder(env_factory(task, seed, action_repeat=action_repeat))
+            recorders.append(rec)
+            return rec
+
+        res = evaluate(cfg, args.task, wm, params, eval_seed, args.eval_episodes, factory)
+        scores = [normalized_score(float(np.sum(ep["reward"]))) for ep in res.episodes]  # reward[0] is 0
+        flags = [flipped_episode(zz, args.flip_zz) for zz in recorders[0].episodes]
+        row = {"task": args.task, "dataset": args.dataset, "seed": args.seed, "arm": args.arm, "feat_noise": sigma,
+               "step": target, **summarize(scores, flags), "bc_loss": float(loss_sum) / max(loss_n, 1),
+               "train_bc_mse": bc_mse(actor, action_dim, train_lat), "held_bc_mse": bc_mse(actor, action_dim, held_lat)}
+        loss_sum, loss_n = 0.0, 0
+        rows.append(row)
+        print(f"sigma {sigma:<5g} step {target:>7}  score {row['score']:6.2f}  flip {row['flip_rate']:.2f} "
+              f"(on back {row['on_back_rate']:.2f})  unflipped {row['score_unflipped']:6.2f}  "
+              f"BC mse train {row['train_bc_mse']:.4f} held {row['held_bc_mse']:.4f}", flush=True)
+        if args.save_dir is not None:
+            args.save_dir.mkdir(parents=True, exist_ok=True)
+            with open(args.save_dir / f"bc_sigma{sigma:g}_{target:07d}.pkl", "wb") as f:
+                pickle.dump(jax.device_get(params), f)
+            np.savez(args.save_dir / f"zz_sigma{sigma:g}_{target:07d}.npz", score=np.asarray(scores),
+                     **{f"ep{j:04d}": np.asarray(zz, np.float32) for j, zz in enumerate(recorders[0].episodes)})
+    return rows
+
+
+def main(argv=None, env_factory=make_env) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--task", required=True)
+    ap.add_argument("--dataset", required=True)
+    ap.add_argument("--seed", required=True, type=int)
+    ap.add_argument("--data-root", required=True, type=Path)
+    ap.add_argument("--cache-root", required=True, type=Path)
+    ap.add_argument("--csv", required=True, type=Path)
+    ap.add_argument("--arm", default="ours", help="whose cached world model (default ours)")
+    ap.add_argument("--feat-noise", type=float, nargs="+", default=[0.0], help="actor feature-noise sigmas")
+    ap.add_argument("--steps", type=int, nargs="+", default=list(DEFAULT_STEPS), help="BC steps to evaluate at")
+    ap.add_argument("--eval-episodes", type=int, default=30)
+    ap.add_argument("--flip-zz", type=float, default=0.5, help="tail-median torso zz below this = flipped")
+    ap.add_argument("--save-dir", type=Path, help="also pickle the actor params at every checkpoint here")
+    ap.add_argument("--ledger", type=Path, help="record the wall-clock GPU-hours to this cost ledger")
+    ap.add_argument("--tiny", action="store_true", help="Config.tiny() and no episode-length check")
+    args = ap.parse_args(argv)
+    if any(s < 0 for s in args.feat_noise):
+        ap.error("--feat-noise values must be >= 0")
+    if any(s < 1 for s in args.steps) or args.eval_episodes < 1:
+        ap.error("--steps and --eval-episodes must be >= 1")
+    steps = sorted(set(args.steps))
+
+    t0 = time.perf_counter()
+    cfg = Config.tiny() if args.tiny else Config.default()
+    key = cache_keys(cfg, args.arm, args.task, args.dataset, args.seed)["world_model"]
+    path = ArtifactCache(args.cache_root).path("world_model", key)
+    if not path.is_file():
+        print(f"error: world model not cached at {path}; this script never builds one", file=sys.stderr)
+        return 2
+    with open(path, "rb") as f:
+        wm = pickle.load(f)
+    eps = load_episodes(resolve_dir(args.data_root, args.task, args.dataset), cfg.action_repeat,
+                        expected_len=None if args.tiny else _AUTO)
+    train_eps, held_eps = split_episodes(eps, cfg.heldout_frac, args.seed)
+    k_tr, k_ho = latent_keys(args.seed)
+    train_lat, held_lat = encode_episodes(wm, train_eps, k_tr), encode_episodes(wm, held_eps, k_ho)
+    print(f"{args.task}/{args.dataset} s{args.seed} ({args.arm} world model {key}): {len(train_lat.action)} train / "
+          f"{len(held_lat.action)} held-out transitions; sigmas {args.feat_noise}, steps {steps}, "
+          f"{args.eval_episodes} eval episodes, flipped if tail-median zz < {args.flip_zz}", flush=True)
+
+    args.csv.parent.mkdir(parents=True, exist_ok=True)
+    scales = feature_scales(cfg, wm, held_eps, held_lat, jax.random.fold_in(k_ho, 1))
+    args.csv.with_suffix(".scales.json").write_text(json.dumps(scales, indent=1) + "\n")
+    print("feature scales (held-out): " + ", ".join(f"{k} {v:.4g}" for k, v in scales.items()), flush=True)
+
+    eval_seed = args.seed * 1000 + 999  # one seed for every cell: paired initial states
+    rows = []
+    try:
+        for sigma in args.feat_noise:
+            rows += run_sigma(cfg, args, wm, train_lat, held_lat, sigma, steps, eval_seed, env_factory)
+            with open(args.csv, "w", newline="") as f:  # rewritten after every sigma: partial results survive
+                w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+                w.writeheader()
+                w.writerows(rows)
+    finally:
+        hours = (time.perf_counter() - t0) / 3600.0
+        print(f"wall clock {hours:.3f} h")
+        if args.ledger is not None:
+            CostLedger(args.ledger).record(f"{args.task}-{args.dataset}-s{args.seed}-bc_frozen_latents",
+                                           "bc_frozen_latents", hours, cfg.gpu_usd_per_hour)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -19,7 +19,7 @@ import bcwm.pipeline.run as run_mod
 from bcwm.config import Config
 from bcwm.pipeline.artifacts import ArtifactCache
 from bcwm.pipeline.costlog import BudgetExceeded, CostLedger
-from bcwm.pipeline.run import RunSummary, cache_keys, run_arm, run_stamp
+from bcwm.pipeline.run import RunSummary, cache_keys, run_arm, run_id, run_stamp
 from bcwm.stopping.ensemble import EnsParams, ens_predict, init_ensemble
 from bcwm.support.knn import KnnSupport
 from bcwm.teacher.iql import init_teacher, teacher_feat, teacher_q
@@ -203,6 +203,40 @@ def test_existing_arms_keep_their_cache_keys():
                   "ensemble": f"{TASK}-{DATASET}-s0-{wm_id}-{cfg.hash('ensemble')}-{cfg.hash('calibration')}"
                               f"-{run_mod._version_tag('ensemble', 'agent_feat')}"}
         assert _keys(cfg, arm) == expect, arm
+
+
+# Default-config cache keys for cheetah_run/medium seed 0, computed with the code at commit 9773b5f (before
+# `actor_feat_noise` existed). Pinning them shows that adding the field moved no cached artifact.
+_PRE_NOISE_WM = {True: "cheetah_run-medium-s0-28acc9e2d3-0688a586ef-v35913f", False: "cheetah_run-medium-s0-1a98d727c3-v9d7bcc"}
+_PRE_NOISE_KEYS = {ranked: {"teacher": "cheetah_run-medium-s0-b676a7c472-v5d1f14", "world_model": wm,
+                            "support": f"{wm}-0688a586ef-va5613b", "ensemble": f"{wm}-d9eb3fc7b1-d3350a35bd-v040c42"}
+                   for ranked, wm in _PRE_NOISE_WM.items()}
+_PRE_NOISE_AGENT_HASH = "2048a49e5e"
+
+
+@pytest.mark.parametrize("sigma", [0.0, 0.1, 0.3])
+def test_actor_feat_noise_leaves_every_cache_key_unchanged(sigma):
+    from bcwm.agent.td3bc import ARMS
+    cfg = replace(Config.default(), actor_feat_noise=sigma)
+    for arm in ARMS:
+        assert cache_keys(cfg, arm, "cheetah_run", "medium", 0) == _PRE_NOISE_KEYS[ARMS[arm].ranked], arm
+
+
+def test_actor_feat_noise_changes_only_the_agent_hash_stamp_and_run_id():
+    from bcwm.config import GROUPS
+    d = Config.default()
+    assert d.actor_feat_noise == 0.0 and Config.tiny().actor_feat_noise == d.actor_feat_noise
+    assert "actor_feat_noise" in GROUPS["agent"]
+    # Adding the field changes the agent hash even at its 0.0 default (the hash covers field names), so
+    # config_stamp / run_id of default-config runs written before it are stale; no cache key moves (above).
+    assert d.hash("agent") != _PRE_NOISE_AGENT_HASH
+    n = replace(d, actor_feat_noise=0.1)
+    for g in GROUPS:
+        assert (n.hash(g) != d.hash(g)) == (g == "agent"), g
+    assert run_stamp(n) != run_stamp(d)
+    assert run_stamp(n).split("-")[1:] == run_stamp(d).split("-")[1:]  # only the agent part moves
+    assert run_id(n, "ours", TASK, DATASET, 0) != run_id(d, "ours", TASK, DATASET, 0)
+    assert run_id(d, "ours", TASK, DATASET, 0) == f"{TASK}-{DATASET}-s0-ours-{d.hash('agent')}"
 
 
 def test_run_stamp_covers_the_agent_and_eval_settings_and_the_artifact_versions(monkeypatch):

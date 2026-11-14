@@ -39,6 +39,10 @@ really visits, i.e. where exchangeability can fail. It replays the policy's real
 in the model; it is not the closed-loop imagined rollout (where actions come from imagined latents).
 `scripts/check_coverage.py` runs it on a finished run's checkpoints (held-out control and policy episodes,
 episode-bootstrap CIs); see docs/cloud.md.
+
+Unflipped oracle errors (`unflipped_oracle_metrics`, `UNFLIPPED_KEYS`, not part of `KEYS`): the oracle Bellman
+and latent errors re-measured on the checkpoint's unflipped evaluation episodes (`bcwm.eval.flips`), for the
+post-hoc flip-separated re-test in `bcwm.pipeline.flip_report`.
 """
 from functools import partial
 
@@ -67,6 +71,8 @@ CI_LEVEL = 0.90
 KEYS = ("oracle_pixel_err", "oracle_latent_err", "oracle_bellman_err", "oracle_pred_err",
         "deploy_pixel_err", "deploy_latent_err", "deploy_bellman_err", "deploy_pred_err",
         "ens_disagreement", "oracle_td_residual", "deploy_td_residual")
+# Post-hoc, not in KEYS: the oracle 1-step errors on the checkpoint's unflipped evaluation episodes only.
+UNFLIPPED_KEYS = ("oracle_bellman_err_unflipped", "oracle_latent_err_unflipped")
 
 
 @partial(jax.jit, static_argnames=("burn_in",))
@@ -179,6 +185,25 @@ def checkpoint_metrics(cfg: Config, wm, agent, ctx, ens, eval_result: EvalResult
         f0 = agent_feat(start)
         out["ens_disagreement"] = float(np.asarray(ens_disagreement(ens, f0, act(agent, f0))).mean())
     return {k: out[k] for k in KEYS}
+
+
+def unflipped_oracle_metrics(cfg: Config, wm, agent, ctx, episodes: list[dict], flipped, key) -> dict[str, float]:
+    """`UNFLIPPED_KEYS`: `oracle_bellman_err` / `oracle_latent_err` measured exactly as in `checkpoint_metrics`
+    (same windows, same `feat`-space latent error) but on the episodes with `flipped[i]` False only; NaN when
+    every episode flipped. Post-hoc (`bcwm.pipeline.flip_report`): `oracle_*` in `KEYS` mix flipped-state
+    windows into the x-side, so swapping `gap` for `gap_unflipped` alone would not separate flips. Whole
+    episodes are dropped (a flipped episode's upright prefix goes too). The caller passes its own `key`, so
+    the `KEYS` metrics are unchanged by this call."""
+    flipped = np.asarray(flipped, bool).reshape(-1)
+    if flipped.size != len(episodes):
+        raise ValueError(f"need one flip label per episode, got {flipped.size} for {len(episodes)} episodes")
+    keep = [e for e, f in zip(episodes, flipped) if not f]
+    if not keep:
+        return {k: float("nan") for k in UNFLIPPED_KEYS}
+    k_rng, k_err = jax.random.split(key)
+    rng = np.random.default_rng(int(jax.random.randint(k_rng, (), 0, 2 ** 31 - 1)))
+    m = _one_step_metrics(cfg, wm, agent, ctx, keep, rng, k_err)
+    return {"oracle_bellman_err_unflipped": m["bellman_err"], "oracle_latent_err_unflipped": m["latent_err"]}
 
 
 def _rank_corr(x, y) -> float:

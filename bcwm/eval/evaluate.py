@@ -12,6 +12,11 @@ Per episode, `gap = q_min(f_0, act(f_0)) - sum_t gamma^t r_{t+1}` over all agent
 Each episode is also stored in `SeqBatch` field layout (Dreamer convention: `action[0]` is zeros,
 `reward[0]` is 0, `discount` is all ones since DMC has no terminal states, uint8 images), so the oracle
 metrics in `bcwm.eval.diagnostic` reuse `open_loop_errors` on it directly.
+
+If the env has a `torso_zz()` method (PixelDMC does), each episode also carries `torso_zz`, float32 [T + 1]:
+the torso's up-axis z-component at every entry, the canonical flip signal of `bcwm.eval.flips`. The key is
+absent otherwise; consumers of the SeqBatch layout read only `SeqBatch._fields`, so it is ignored there.
+`episode_gaps` keeps the per-episode gaps (whose mean is `gap`), so flipped episodes can be separated.
 """
 from dataclasses import dataclass
 from typing import Callable
@@ -33,6 +38,7 @@ class EvalResult:
     gap: float            # mean over episodes of q_min(f_0, pi(f_0)) - sum_t gamma^t r_{t+1}
     episodes: list[dict]  # SeqBatch-layout dicts (T + 1 entries per array), real transitions
     start_q: float = float("nan")  # mean over episodes of q_min(f_0, pi(f_0)) at the reset frame
+    episode_gaps: tuple = ()       # per-episode gaps, in episode order (mean = `gap`)
 
 
 @jax.jit
@@ -52,7 +58,9 @@ def _zero_state(cfg: Config) -> RSSMState:
 def _run_episode(cfg: Config, wm: WMParams, agent, env, key) -> tuple[dict, float, float, float]:
     """One episode: (SeqBatch-layout dict, raw return, gap, start-state Q)."""
     action_dim = env.action_dim
+    torso = getattr(env, "torso_zz", None)
     image = np.asarray(env.reset(), np.uint8)
+    zz = [] if torso is None else [float(torso())]
     state, a, q0 = _filter_and_act(wm, agent, _zero_state(cfg), jnp.zeros((1, action_dim)), image,
                                    jax.random.fold_in(key, 0))
     images, actions, rewards = [image], [np.zeros(action_dim, np.float32)], [0.0]
@@ -64,6 +72,8 @@ def _run_episode(cfg: Config, wm: WMParams, agent, env, key) -> tuple[dict, floa
         images.append(image)
         actions.append(a_np)
         rewards.append(float(r))
+        if torso is not None:
+            zz.append(float(torso()))
         raw += float(r)
         disc_return += cfg.gamma ** t * float(r)
         t += 1
@@ -74,6 +84,8 @@ def _run_episode(cfg: Config, wm: WMParams, agent, env, key) -> tuple[dict, floa
     is_first[0], is_last[-1] = True, True
     episode = {"image": np.stack(images), "action": np.stack(actions), "reward": np.asarray(rewards, np.float32),
                "discount": np.ones(n, np.float32), "is_first": is_first, "is_last": is_last}
+    if torso is not None:
+        episode["torso_zz"] = np.asarray(zz, np.float32)
     return episode, raw, float(q0) - disc_return, float(q0)
 
 
@@ -92,4 +104,5 @@ def evaluate(cfg: Config, task: str, wm: WMParams, agent, seed: int, n_episodes:
         scores.append(normalized_score(raw))
         gaps.append(gap)
         start_qs.append(q0)
-    return EvalResult(float(np.mean(scores)), float(np.mean(gaps)), episodes, float(np.mean(start_qs)))
+    return EvalResult(float(np.mean(scores)), float(np.mean(gaps)), episodes, float(np.mean(start_qs)),
+                      tuple(gaps))

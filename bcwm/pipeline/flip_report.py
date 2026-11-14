@@ -228,7 +228,15 @@ def build_flip_report(rows: list[dict], n_boot: int = 2000, title: str = "Diagno
           "| view | diff | row-bootstrap CI (as decide_pilot) | run-clustered CI | rows / runs |",
           "|---|---|---|---|---|"]
     L += [_view_row(VIEWS[name][0], s) for name, s in summary.items()]
-    L += ["", f"| metric | ρ vs flip_rate [{pct}% run-clustered CI] | rows | ρ vs gap_unflipped [{pct}% run-clustered CI]"
+    L += ["", "Reading the table:",
+          "- Row-bootstrap CI: resamples checkpoints; it is what `decide_pilot` consumes. Run-clustered CI: resamples "
+          "whole runs, the honest one given autocorrelated checkpoints within a run (undefined with a single run).",
+          "- The strata views are the less model-dependent read; the partial-ρ view assumes a rank-linear flip effect "
+          "on a discrete flip_rate with many ties at 0.",
+          "- The unflipped view drops whole flipped episodes, including their upright prefix, which holds the "
+          "entry-into-flip states where a Bellman error would most plausibly predict failure: a selection on the "
+          "outcome that may understate the Bellman side.",
+          "", f"| metric | ρ vs flip_rate [{pct}% run-clustered CI] | rows | ρ vs gap_unflipped [{pct}% run-clustered CI]"
           " | rows |", "|---|---|---|---|---|"]
     for k in (*KEYS, *UNFLIPPED_KEYS, "gap"):
         a, b = corr_stats(rows, k, "flip_rate", n_boot), corr_stats(rows, k, "gap_unflipped", n_boot)

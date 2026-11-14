@@ -86,12 +86,50 @@ def test_run_arm_rows_carry_flip_columns(run):
     for r in rows:
         assert set(FLIP_COLUMNS) <= set(r) and set(KEYS) <= set(r) and set(UNFLIPPED_KEYS) <= set(r)
         assert all(isinstance(r[k], float) for k in UNFLIPPED_KEYS)   # episode 0 of each eval is upright
+        if r["n_flipped"] == 0:          # same key and windows as the oracle KEYS: bit-identical
+            assert r["oracle_bellman_err_unflipped"] == r["oracle_bellman_err"]
+            assert r["oracle_latent_err_unflipped"] == r["oracle_latent_err"]
         assert r["flip_source"] == "torso" and r["n_eval_episodes"] == cfg.eval_episodes
         assert r["n_flipped"] == cfg.eval_episodes // 2      # odd episodes flip
     rdir = run / "out" / "ours" / f"s{SEED}"                  # the inline report, rewritten every checkpoint
     summary = json.loads((rdir / FLIP_SUMMARY_FILE).read_text())
     assert set(summary["views"]) == set(VIEWS) and summary["views"]["all"]["n"] == len(rows)
     assert "POST-HOC" in (rdir / FLIP_REPORT_FILE).read_text()
+
+
+def test_write_flip_report_survives_os_errors(tmp_path, monkeypatch, caplog):
+    from test_flip_report import flip_driven_rows
+
+    def full_disk(self, *a, **k):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(Path, "write_text", full_disk)
+    write_flip_report(tmp_path, flip_driven_rows(n_runs=2, per_run=5), "t", n_boot=20)   # must not raise
+    write_flip_report(tmp_path / "vanished", flip_driven_rows(n_runs=2, per_run=5), "t", n_boot=20)
+    assert "could not write" in caplog.text and "No space left" in caplog.text
+
+
+def test_unflipped_errors_use_the_checkpoint_metrics_windows(monkeypatch):
+    """With no flipped episode, `unflipped_oracle_metrics` must call the sampler on the same episodes, with the
+    same rng state and error key that `checkpoint_metrics` derives for its oracle population."""
+    import jax
+    from bcwm.eval import diagnostic
+
+    seen = {}
+
+    def fake(cfg, wm, agent, ctx, eps, rng, key):
+        seen.update(eps=eps, draw=rng.integers(0, 2 ** 31), key=np.asarray(key))
+        return {"pixel_err": 0.0, "latent_err": 1.0, "bellman_err": 2.0, "pred_err": 0.0}
+    monkeypatch.setattr(diagnostic, "_one_step_metrics", fake)
+    key = jax.random.fold_in(jax.random.PRNGKey(0), 3)
+    eps = [{"id": 0}, {"id": 1}]
+    out = diagnostic.unflipped_oracle_metrics(None, None, None, None, eps, [False, False], key)
+    k_rng, k_oracle, *_ = jax.random.split(key, 5)                      # checkpoint_metrics' derivation
+    want = np.random.default_rng(int(jax.random.randint(k_rng, (), 0, 2 ** 31 - 1))).integers(0, 2 ** 31)
+    assert seen["eps"] == eps and seen["draw"] == want
+    assert np.array_equal(seen["key"], np.asarray(k_oracle))
+    assert out == {"oracle_bellman_err_unflipped": 2.0, "oracle_latent_err_unflipped": 1.0}
+    nan = diagnostic.unflipped_oracle_metrics(None, None, None, None, eps, [True, True], key)
+    assert all(np.isnan(v) for v in nan.values())
 
 
 def test_write_flip_report_never_raises(tmp_path, monkeypatch):

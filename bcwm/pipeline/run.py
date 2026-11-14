@@ -28,7 +28,7 @@ rows only: it is not part of any cache key.
 
 Flip columns. Each row also carries `bcwm.eval.flips.FLIP_COLUMNS` (flip_rate, n_flipped, n_eval_episodes,
 gap_unflipped, flip_source, flip_rule) and `bcwm.eval.diagnostic.UNFLIPPED_KEYS` (the oracle Bellman / latent
-errors on unflipped episodes only, under their own PRNG key so the `KEYS` columns are unchanged): additive,
+errors on unflipped episodes only, from the same checkpoint key and windows as the oracle `KEYS`): additive,
 post-hoc columns for re-testing the diagnostic with flipped episodes separated. After every checkpoint `run_arm`
 also rewrites `flips.json` / `flips.md` in the run directory (`write_flip_report`: the `flip_report` views over
 the rows so far), so a new run yields the flip-separated statistic inline, with no checkpoint replay. They change no Config field, hash, cache key or `config_stamp`; `flip_rule` records the
@@ -206,10 +206,10 @@ def checkpoint_row(cfg: Config, arm: str, task: str, dataset: str, seed: int, st
     run's bookkeeping. `run_arm` writes it per checkpoint; `scripts/diag_flips.py` rebuilds it from a saved
     checkpoint with the same keys, so the two agree."""
     result = evaluate(cfg, task, wm, agent, seed * 1000 + step // cfg.ckpt_every, cfg.eval_episodes, env_factory)
-    diag = checkpoint_metrics(cfg, wm, agent, ctx, ens, result, held_eps,
-                              jax.random.fold_in(_key(seed, "checkpoint"), step), held_lat=held_lat)
-    unflipped = unflipped_oracle_metrics(cfg, wm, agent, ctx, result.episodes, flip_labels(result.episodes),
-                                         jax.random.fold_in(_key(seed, "checkpoint_unflipped"), step))
+    ck_key = jax.random.fold_in(_key(seed, "checkpoint"), step)
+    diag = checkpoint_metrics(cfg, wm, agent, ctx, ens, result, held_eps, ck_key, held_lat=held_lat)
+    # same key: the unflipped errors use the same windows as the oracle KEYS (bit-identical with no flips)
+    unflipped = unflipped_oracle_metrics(cfg, wm, agent, ctx, result.episodes, flip_labels(result.episodes), ck_key)
     row = {"arm": arm, "task": task, "dataset": dataset, "seed": seed, "step": step,
            "score": result.score, "gap": result.gap, "start_q": result.start_q,
            "v_scale": recalib.value_scale(cfg, target_value, agent, held_lat), "mean_len": ctx.mean_len,
@@ -236,9 +236,12 @@ def write_flip_report(out_dir: Path, rows: list[dict], title: str, n_boot: int =
     for name, content in ((FLIP_SUMMARY_FILE, payload), (FLIP_REPORT_FILE, text)):
         if content is None:
             continue
-        tmp = out_dir / f".{name}.tmp"
-        tmp.write_text(content if content.endswith("\n") else content + "\n")
-        tmp.replace(out_dir / name)
+        try:  # disk full, permissions, a vanished out_dir: log, never kill the run
+            tmp = out_dir / f".{name}.tmp"
+            tmp.write_text(content if content.endswith("\n") else content + "\n")
+            tmp.replace(out_dir / name)
+        except OSError as e:
+            log.warning("could not write %s after %d rows: %r", name, len(rows), e)
 
 
 def _fresh_log(cache: ArtifactCache, group: str, key: str) -> Path:

@@ -15,6 +15,10 @@ The report pools the checkpoint rows of all nine runs. Before every statistic, r
 is null are dropped, and the count is reported; fewer than 3 rows left means "insufficient data". The
 diagnostic table also lists the Bellman errors divided by `v_scale` (informational; the verdict uses the
 raw statistic).
+
+The report ends with a post-hoc section (`bcwm.pipeline.flip_report`, not pre-registered and not used by the
+verdict): the same statistic against `gap_unflipped` and each metric's ρ against `flip_rate`, with run-clustered
+CIs. It reads the flip columns of the rows and says so when they are absent.
 """
 import json
 import math
@@ -27,6 +31,7 @@ from bcwm.config import Config
 from bcwm.data.vd4rl import _AUTO
 from bcwm.eval.diagnostic import CI_LEVEL, KEYS, rho_diff_ci, spearman_ci
 from bcwm.pipeline.costlog import BudgetExceeded, CostLedger
+from bcwm.pipeline.flip_report import build_flip_report
 from bcwm.pipeline.run import METRICS_FILE, run_arm, run_stamp
 from bcwm.published import PUBLISHED
 
@@ -350,6 +355,8 @@ def build_report(runs, total_usd: float, agent_steps: int) -> str:
               "always truncated at step 1), so the agent is effectively real-data only." for a, z in flagged]
     else:
         L += [f"- No arm has mean zero_len_frac > {GATE_SHUT}."]
+    L += ["", build_flip_report(pooled, title="Post-hoc: diagnostic with flips separated (not pre-registered)",
+                                include_preregistered=False).rstrip("\n")]
     return "\n".join(L) + "\n"
 
 

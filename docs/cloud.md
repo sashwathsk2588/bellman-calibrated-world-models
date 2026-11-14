@@ -315,6 +315,45 @@ coverage well below heldout is the exchangeability failure the bound is exposed 
 environment; `--steps 125000 250000` restricts the checkpoints; `--eval-episodes 30` tightens the policy CI.
 Exit code 2 = world model or checkpoint missing.
 
+## Flip-separated diagnostic (post-hoc re-test)
+
+**No real-data result exists yet.** The pilot preview's ρ-difference failed (-0.15 [-0.43, 0.14]; -0.34 [-0.63,
+-0.04] without the 25k rows), the checkpoints and metrics behind it were lost with `/tmp`, and the code here is
+tested only on synthetic rows and a tiny fake run. `scripts/diag_flips.py` re-tests the diagnostic with flipped
+episodes separated (`bcwm.eval.flips`, `bcwm.pipeline.flip_report`): the pre-registered statistic unchanged, plus
+the post-hoc views (unflipped episodes on both sides, flip_rate as a partial-correlation covariate, flip strata),
+each with the row-bootstrap CI `decide_pilot` uses and the run-clustered CI.
+
+**No pilot checkpoint can be replayed.** Checked on the volume `hxahiqo0cn` on 2026-11-13: it holds only the stale
+pre-R13 `runs/pilot/ours/s0` (stamp `5c647b8297-cc7e6b1353-v9e4bd1`), whose agent params are meaningless under the
+current `act`. The cached s0 teacher and world model match the R14 keys, so a new run reuses Phases 0-1.
+
+**Inline, in a new run.** `run_arm` labels flips during each checkpoint's evaluation, logs the flip columns and
+`oracle_*_err_unflipped` per row, and after every checkpoint rewrites `flips.json` (every view as (diff, lo, hi))
+and `flips.md` next to `metrics.jsonl`. No replay step. Use a fresh out-root: the stale `runs/pilot/ours/s0`
+would make `launch` exit 2.
+
+```bash
+bcwm python scripts/pilot.py launch --data-root /data/vd4rl --cache-root /cache \
+    --out-root /workspace/runs/pilot-r14 --ledger /workspace/runs/ledger.csv --arms ours --seeds 0
+cat /workspace/runs/pilot-r14/ours/s0/flips.md                       # the answer, all rows
+# the "excluding 25k" variant, CPU only, from the run's rows:
+bcwm python scripts/diag_flips.py --out-root /workspace/runs/pilot-r14 --from-rows --arms ours --seeds 0 \
+    --exclude-steps 25000 --report /workspace/runs/flips-no25k.md --summary-json /workspace/runs/flips-no25k.json
+```
+
+Cost: one `ours/s0` run, ~4.2 GPU-h (~$2.4 at ~$0.57/h; ~$3.7 at the $0.89/h billed for the Secure Cloud Pod
+on 2026-11-07). The inline additions are one extra 2048-window observe pass and a few seconds of CPU bootstrap per
+checkpoint, 10 checkpoints: well under 0.05 GPU-h (estimate, not measured).
+
+What one run can show: 10 rows (9 without 25k) from a single run. The run-clustered CI needs at least 2 runs, so
+it reads n/a; only the row bootstrap (the one `decide_pilot` uses) is defined, over correlated checkpoints, so
+its CI is optimistic. A stratum with fewer than 3 rows reads "insufficient data". Treat the result as a
+direction for the full pilot, not as a test.
+
+`scripts/diag_flips.py` without `--from-rows` replays saved checkpoints of runs from current code (needs their
+`ckpt_*.pkl` and the cached world model); not applicable to anything on the volume today.
+
 ## Running the pilot
 
 **Not yet executed.** The code (`bcwm/pipeline/pilot.py`, `scripts/pilot.py`) is tested on the laptop with mocked

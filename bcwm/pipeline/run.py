@@ -25,6 +25,14 @@ Run stamp. Every metrics row carries `config_stamp = run_stamp(cfg)`: the `agent
 `ARTIFACT_VERSION` entries. It identifies which config and code produced a run, so the launchers can refuse
 to reuse (and the reports can flag) runs that another config or code version wrote. It is written into
 rows only: it is not part of any cache key.
+
+Flip columns. Each row also carries `bcwm.eval.flips.FLIP_COLUMNS` (flip_rate, n_flipped, n_eval_episodes,
+gap_unflipped, flip_source, flip_rule) and `bcwm.eval.diagnostic.UNFLIPPED_KEYS` (the oracle Bellman / latent
+errors on unflipped episodes only, under their own PRNG key so the `KEYS` columns are unchanged): additive,
+post-hoc columns for re-testing the diagnostic with flipped episodes separated. After every checkpoint `run_arm`
+also rewrites `flips.json` / `flips.md` in the run directory (`write_flip_report`: the `flip_report` views over
+the rows so far), so a new run yields the flip-separated statistic inline, with no checkpoint replay. They change no Config field, hash, cache key or `config_stamp`; `flip_rule` records the
+detector's definition in the row instead.
 """
 import hashlib
 import json
@@ -46,8 +54,10 @@ from bcwm.agent.td3bc import ARMS, AgentContext, target_value, train_agent
 from bcwm.config import Config
 from bcwm.data.vd4rl import _AUTO, load_episodes, resolve_dir, split_episodes
 from bcwm.envs.dmc import make_env
-from bcwm.eval.diagnostic import checkpoint_metrics
+from bcwm.eval.diagnostic import checkpoint_metrics, unflipped_oracle_metrics
 from bcwm.eval.evaluate import evaluate
+from bcwm.eval.flips import flip_columns, flip_labels
+from bcwm.pipeline.flip_report import build_flip_report, flip_summary, summary_to_json
 from bcwm.pipeline.artifacts import ArtifactCache, atomic_pickle
 from bcwm.pipeline.costlog import CostLedger
 from bcwm.stopping import train_dyn_ensemble
@@ -61,6 +71,8 @@ log = logging.getLogger(__name__)
 
 PHASES = ("phase0_teacher", "phase1_world_model", "phase2_support", "phase3_agent")
 METRICS_FILE = "metrics.jsonl"
+FLIP_SUMMARY_FILE = "flips.json"   # rewritten after every checkpoint by `write_flip_report` (post-hoc views)
+FLIP_REPORT_FILE = "flips.md"
 
 # Code version of each cached artifact group, salted into the cache keys (see `cache_keys`). Bump an
 # entry when a code change alters what that group builds; Config fields are covered by `cfg.hash`.
@@ -187,6 +199,48 @@ def _save_checkpoint(out_dir: Path, step: int, agent, ctx: AgentContext) -> Path
     return path
 
 
+def checkpoint_row(cfg: Config, arm: str, task: str, dataset: str, seed: int, step: int, wm, agent,
+                   ctx: AgentContext, ens, held_eps: list[dict], held_lat, env_factory: Callable, stamp: str) -> dict:
+    """The strict-JSON metrics row of one checkpoint: evaluate the policy (eval seed
+    `seed * 1000 + step // ckpt_every`), the diagnostic `KEYS`, the flip columns (`bcwm.eval.flips`), and the
+    run's bookkeeping. `run_arm` writes it per checkpoint; `scripts/diag_flips.py` rebuilds it from a saved
+    checkpoint with the same keys, so the two agree."""
+    result = evaluate(cfg, task, wm, agent, seed * 1000 + step // cfg.ckpt_every, cfg.eval_episodes, env_factory)
+    diag = checkpoint_metrics(cfg, wm, agent, ctx, ens, result, held_eps,
+                              jax.random.fold_in(_key(seed, "checkpoint"), step), held_lat=held_lat)
+    unflipped = unflipped_oracle_metrics(cfg, wm, agent, ctx, result.episodes, flip_labels(result.episodes),
+                                         jax.random.fold_in(_key(seed, "checkpoint_unflipped"), step))
+    row = {"arm": arm, "task": task, "dataset": dataset, "seed": seed, "step": step,
+           "score": result.score, "gap": result.gap, "start_q": result.start_q,
+           "v_scale": recalib.value_scale(cfg, target_value, agent, held_lat), "mean_len": ctx.mean_len,
+           "zero_len_frac": ctx.zero_len_frac,
+           "threshold": None if ctx.threshold is None else float(ctx.threshold), **diag,
+           **flip_columns(result.episodes, result.episode_gaps), **unflipped,
+           "config_stamp": stamp,
+           **_agent_columns(ctx.metrics), "warnings": list(ctx.metrics.get("warnings", []))}
+    return _jsonable_row(row)
+
+
+def write_flip_report(out_dir: Path, rows: list[dict], title: str, n_boot: int = 2000) -> None:
+    """Rewrite `out_dir/FLIP_SUMMARY_FILE` (`flip_summary` as JSON) and `FLIP_REPORT_FILE` (markdown) from the
+    run's rows so far; `run_arm` calls it after every checkpoint, so the flip-separated diagnostic of a run needs
+    no replay and a crashed run keeps a partial one. CPU only (a few seconds per call). Secondary output: any
+    failure is logged and written into the report, never raised, so it cannot kill the run."""
+    try:
+        summary = flip_summary(rows, n_boot)
+        payload = json.dumps({"views": summary_to_json(summary), "excluded_steps": []}, indent=1, allow_nan=False)
+        text = build_flip_report(rows, n_boot=n_boot, title=title, summary=summary)
+    except Exception as e:  # noqa: BLE001 - a post-hoc report must not cost a GPU run
+        log.warning("flip report failed after %d rows: %r", len(rows), e)
+        payload, text = None, f"## {title}\n\nflip report failed after {len(rows)} rows: {e!r}\n"
+    for name, content in ((FLIP_SUMMARY_FILE, payload), (FLIP_REPORT_FILE, text)):
+        if content is None:
+            continue
+        tmp = out_dir / f".{name}.tmp"
+        tmp.write_text(content if content.endswith("\n") else content + "\n")
+        tmp.replace(out_dir / name)
+
+
 def _fresh_log(cache: ArtifactCache, group: str, key: str) -> Path:
     """The training-log path next to the artifact, emptied: only a build writes it, and a rebuild
     (after a crash or a corrupt pickle) starts a new log rather than appending to the old one."""
@@ -249,21 +303,12 @@ def run_arm(cfg: Config, arm: str, task: str, dataset: str, seed: int, data_root
 
         def on_checkpoint(step: int, agent, ctx: AgentContext) -> None:
             _save_checkpoint(out_dir, step, agent, ctx)
-            result = evaluate(cfg, task, wm, agent, seed * 1000 + step // cfg.ckpt_every, cfg.eval_episodes,
-                              env_factory)
-            diag = checkpoint_metrics(cfg, wm, agent, ctx, ens, result, held_eps,
-                                      jax.random.fold_in(_key(seed, "checkpoint"), step), held_lat=held_lat)
-            row = {"arm": arm, "task": task, "dataset": dataset, "seed": seed, "step": step,
-                   "score": result.score, "gap": result.gap, "start_q": result.start_q,
-                   "v_scale": recalib.value_scale(cfg, target_value, agent, held_lat), "mean_len": ctx.mean_len,
-                   "zero_len_frac": ctx.zero_len_frac,
-                   "threshold": None if ctx.threshold is None else float(ctx.threshold), **diag,
-                   "config_stamp": stamp,
-                   **_agent_columns(ctx.metrics), "warnings": list(ctx.metrics.get("warnings", []))}
-            row = _jsonable_row(row)
+            row = checkpoint_row(cfg, arm, task, dataset, seed, step, wm, agent, ctx, ens, held_eps, held_lat,
+                                 env_factory, stamp)
             rows.append(row)
             with open(metrics_path, "a") as f:
                 f.write(json.dumps(row, allow_nan=False) + "\n")
+            write_flip_report(out_dir, rows, f"Diagnostic with flips separated: {task} / {dataset}, {arm} s{seed}")
 
         with clock.phase("phase3_agent"):
             train_agent(cfg, ARMS[arm], wm, train_eps, held_eps, support, ens, _key(seed, "agent"),

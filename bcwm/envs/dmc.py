@@ -26,6 +26,14 @@ class PixelDMC:
     def _render(self) -> np.ndarray:
         return self._env.physics.render(IMAGE_SIZE, IMAGE_SIZE, camera_id=CAMERA_ID)
 
+    def torso_zz(self) -> float:
+        """z-component of the torso's up axis (~+1 upright, -1 on its back); NaN if the model has no `torso`
+        body. Recorded per entry by `bcwm.eval.evaluate` as the flip signal (`bcwm.eval.flips`)."""
+        try:
+            return float(self._env.physics.named.data.xmat["torso", "zz"])
+        except KeyError:
+            return float("nan")
+
     def reset(self) -> np.ndarray:
         self._env.reset()
         return self._render()

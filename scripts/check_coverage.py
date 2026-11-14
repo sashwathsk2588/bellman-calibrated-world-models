@@ -15,8 +15,8 @@ enough. Given explicitly, each must agree with the rows (else exit 2: the wrong 
 eval seeds, the wrong arm the wrong world model). Without rows recording them, task / dataset / seed are required
 and `--arm` defaults to `ours`.
 
-The flipped / unflipped split needs `bcwm.eval.flips` (the flips work, not yet merged). When it cannot be imported
-the script warns and reports `heldout`, `policy` and `policy_pooled` only.
+The flipped / unflipped split uses `bcwm.eval.flips`. The import is guarded only for older checkouts (a run's own
+commit, predating the module): there the script warns and reports `heldout`, `policy` and `policy_pooled` only.
 
 Needs the world model cached for (task, dataset, seed, arm) and the run's `ckpt_*.pkl` files (written by
 `run_arm`). It loads them (never builds them). For each checkpoint it rebuilds the estimator context

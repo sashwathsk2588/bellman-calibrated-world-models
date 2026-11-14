@@ -345,7 +345,7 @@ horizon k it prints the fraction of windows with realised k-step Bellman error a
   policy does.
 - `policy`: the checkpoint's own evaluation episodes, same eval seed as the run, so the first `eval_episodes`
   are the ones it scored. Policy coverage well below heldout is the exchangeability failure the bound is exposed to.
-- `policy_flipped` / `policy_unflipped` (only where `bcwm.eval.flips` from the flips work is present; otherwise the
+- `policy_flipped` / `policy_unflipped` (uses `bcwm.eval.flips`; on an older checkout that predates it, the
   script warns and skips the split): `policy` split by `bcwm.eval.flips.flip_labels`; the `policy` line
   names the detector's source (`torso`, or the `reward` proxy). A `(0 eps)` line means no episode in that half.
   The label is per episode, but windows are drawn over the whole episode, so a late flip contributes mostly

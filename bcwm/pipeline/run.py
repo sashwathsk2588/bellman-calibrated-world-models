@@ -38,7 +38,9 @@ detector's definition in the row instead.
 
 Checkpoint rows also carry the exploratory `diagnostic.COVERAGE_KEYS` columns (`coverage_metrics`, under its own
 `_key(seed, "coverage")`, so the `KEYS` values and every RNG stream before it are unchanged). They add no config
-field and no artifact version, so neither the run stamp nor any cache key moves.
+field and no artifact version, so neither the run stamp nor any cache key moves. Each of these post-hoc groups
+(flip columns, `UNFLIPPED_KEYS`, `COVERAGE_KEYS`) is computed under a guard: an exception is logged and the group's
+keys are written as null, so an exploratory column cannot kill a GPU run.
 """
 import hashlib
 import json
@@ -60,9 +62,9 @@ from bcwm.agent.td3bc import ARMS, AgentContext, target_value, train_agent
 from bcwm.config import Config
 from bcwm.data.vd4rl import _AUTO, load_episodes, resolve_dir, split_episodes
 from bcwm.envs.dmc import make_env
-from bcwm.eval.diagnostic import checkpoint_metrics, coverage_metrics, unflipped_oracle_metrics
+from bcwm.eval.diagnostic import COVERAGE_KEYS, UNFLIPPED_KEYS, checkpoint_metrics, coverage_metrics, unflipped_oracle_metrics
 from bcwm.eval.evaluate import evaluate
-from bcwm.eval.flips import flip_columns, flip_labels
+from bcwm.eval.flips import FLIP_COLUMNS, flip_columns, flip_labels
 from bcwm.pipeline.flip_report import build_flip_report, flip_summary, summary_to_json
 from bcwm.pipeline.artifacts import ArtifactCache, atomic_pickle
 from bcwm.pipeline.costlog import CostLedger
@@ -216,22 +218,35 @@ def checkpoint_row(cfg: Config, arm: str, task: str, dataset: str, seed: int, st
     """The strict-JSON metrics row of one checkpoint: evaluate the policy (eval seed
     `seed * 1000 + step // ckpt_every`), the diagnostic `KEYS`, the flip columns (`bcwm.eval.flips`), the exploratory
     `COVERAGE_KEYS` (own key `_key(seed, "coverage")`), and the run's bookkeeping. `run_arm` writes it per checkpoint; `scripts/diag_flips.py` rebuilds it from a saved
-    checkpoint with the same keys, so the two agree."""
+    checkpoint with the same keys, so the two agree. The three post-hoc groups (flip columns, `UNFLIPPED_KEYS`,
+    `COVERAGE_KEYS`) go through `_secondary`: a failure in one is logged and fills that group with NaN (null in
+    the row), so an exploratory column cannot kill a GPU run."""
     result = evaluate(cfg, task, wm, agent, seed * 1000 + step // cfg.ckpt_every, cfg.eval_episodes, env_factory)
     ck_key = jax.random.fold_in(_key(seed, "checkpoint"), step)
     diag = checkpoint_metrics(cfg, wm, agent, ctx, ens, result, held_eps, ck_key, held_lat=held_lat)
+    flips = _secondary("flip columns", step, FLIP_COLUMNS, lambda: flip_columns(result.episodes, result.episode_gaps))
     # same key: the unflipped errors use the same windows as the oracle KEYS (bit-identical with no flips)
-    unflipped = unflipped_oracle_metrics(cfg, wm, agent, ctx, result.episodes, flip_labels(result.episodes), ck_key)
+    unflipped = _secondary("unflipped oracle errors", step, UNFLIPPED_KEYS, lambda: unflipped_oracle_metrics(
+        cfg, wm, agent, ctx, result.episodes, flip_labels(result.episodes), ck_key))
+    coverage = _secondary("coverage", step, COVERAGE_KEYS, lambda: coverage_metrics(
+        cfg, wm, agent, ctx, result, held_eps, jax.random.fold_in(_key(seed, "coverage"), step)))
     row = {"arm": arm, "task": task, "dataset": dataset, "seed": seed, "step": step,
            "score": result.score, "gap": result.gap, "start_q": result.start_q,
            "v_scale": recalib.value_scale(cfg, target_value, agent, held_lat), "mean_len": ctx.mean_len,
            "zero_len_frac": ctx.zero_len_frac,
            "threshold": None if ctx.threshold is None else float(ctx.threshold), **diag,
-           **flip_columns(result.episodes, result.episode_gaps), **unflipped,
-           **coverage_metrics(cfg, wm, agent, ctx, result, held_eps, jax.random.fold_in(_key(seed, "coverage"), step)),
-           "config_stamp": stamp,
+           **flips, **unflipped, **coverage, "config_stamp": stamp,
            **_agent_columns(ctx.metrics), "warnings": list(ctx.metrics.get("warnings", []))}
     return _jsonable_row(row)
+
+
+def _secondary(name: str, step: int, keys: tuple, fn: Callable[[], dict]) -> dict:
+    """`fn()` for a post-hoc column group of `checkpoint_row`; on any exception, log it and return `keys` all NaN."""
+    try:
+        return fn()
+    except Exception as e:  # noqa: BLE001 - an exploratory column must not cost a GPU run
+        log.warning("%s failed at step %d: %r; logging NaN", name, step, e)
+        return dict.fromkeys(keys, float("nan"))
 
 
 def write_flip_report(out_dir: Path, rows: list[dict], title: str, n_boot: int = 2000) -> None:

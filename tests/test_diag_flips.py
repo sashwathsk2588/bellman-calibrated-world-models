@@ -11,7 +11,7 @@ from conftest import write_synthetic_dataset
 
 from bcwm.agent import recalib
 from bcwm.config import Config
-from bcwm.eval.diagnostic import KEYS, UNFLIPPED_KEYS
+from bcwm.eval.diagnostic import COVERAGE_KEYS, KEYS, UNFLIPPED_KEYS
 from bcwm.eval.flips import FLIP_COLUMNS
 from bcwm.pipeline.flip_report import VIEWS
 from bcwm.pipeline.run import FLIP_REPORT_FILE, FLIP_SUMMARY_FILE, run_arm, write_flip_report
@@ -141,6 +141,46 @@ def test_write_flip_report_never_raises(tmp_path, monkeypatch):
     write_flip_report(tmp_path, [{"arm": "ours", "seed": 0}], "t")
     assert "flip report failed after 1 rows" in (tmp_path / FLIP_REPORT_FILE).read_text()
     assert not (tmp_path / FLIP_SUMMARY_FILE).exists()
+
+
+_POST_HOC = {"flip_columns": FLIP_COLUMNS, "unflipped_oracle_metrics": UNFLIPPED_KEYS,
+             "coverage_metrics": COVERAGE_KEYS}
+
+
+@pytest.mark.parametrize("target", sorted(_POST_HOC))
+def test_checkpoint_row_survives_a_failing_post_hoc_group(monkeypatch, caplog, target):
+    """Review A1: an exception in one exploratory column group is logged and fills that group with NaN (null in
+    the strict-JSON row); every other column is still written."""
+    import logging
+    from types import SimpleNamespace
+
+    import bcwm.pipeline.run as run_mod
+    from bcwm.eval.evaluate import EvalResult
+
+    result = EvalResult(score=0.5, gap=1.0, episodes=[{"id": 0}], start_q=2.0, episode_gaps=(1.0,))
+    monkeypatch.setattr(run_mod, "evaluate", lambda *a, **k: result)
+    monkeypatch.setattr(run_mod, "checkpoint_metrics", lambda *a, **k: dict.fromkeys(KEYS, 1.0))
+    monkeypatch.setattr(run_mod.recalib, "value_scale", lambda *a, **k: 1.0)
+    monkeypatch.setattr(run_mod, "flip_labels", lambda eps: np.zeros(len(eps), bool))
+    for name, keys in _POST_HOC.items():
+        monkeypatch.setattr(run_mod, name, lambda *a, _keys=keys, **k: dict.fromkeys(_keys, 0.0))
+
+    def boom(*a, **k):
+        raise RuntimeError("synthetic failure")
+    monkeypatch.setattr(run_mod, target, boom)
+    ctx = SimpleNamespace(mean_len=1.0, zero_len_frac=0.0, threshold=None, metrics={})
+    cfg = Config.tiny()
+    with caplog.at_level(logging.WARNING, logger=run_mod.__name__):
+        row = run_mod.checkpoint_row(cfg, "ours", "t", "medium", 0, cfg.ckpt_every, None, None, ctx, None, [], None,
+                                     None, "stamp")
+    assert "synthetic failure" in caplog.text
+    assert all(row[k] == 1.0 for k in KEYS) and row["config_stamp"] == "stamp"
+    for name, keys in _POST_HOC.items():
+        for k in keys:
+            if name == target:
+                assert k in row and row[k] is None and k in row["nonfinite"], k
+            else:
+                assert row[k] == 0.0, k
 
 
 @pytest.mark.slow

@@ -168,12 +168,18 @@ def test_checkpoint_row_survives_a_failing_post_hoc_group(monkeypatch, caplog, t
     def boom(*a, **k):
         raise RuntimeError("synthetic failure")
     monkeypatch.setattr(run_mod, target, boom)
-    ctx = SimpleNamespace(mean_len=1.0, zero_len_frac=0.0, threshold=None, metrics={})
+    ctx = SimpleNamespace(mean_len=1.0, zero_len_frac=0.0, threshold=None, metrics={"warnings": ["agent warning"]})
     cfg = Config.tiny()
     with caplog.at_level(logging.WARNING, logger=run_mod.__name__):
         row = run_mod.checkpoint_row(cfg, "ours", "t", "medium", 0, cfg.ckpt_every, None, None, ctx, None, [], None,
                                      None, "stamp")
     assert "synthetic failure" in caplog.text
+    group = {"flip_columns": "flip columns", "unflipped_oracle_metrics": "unflipped oracle errors",
+             "coverage_metrics": "coverage"}[target]
+    # review adv-4: the failure is visible from metrics.jsonl alone, after the agent's own warnings
+    assert row["warnings"] == ["agent warning", f"{group} failed at step {cfg.ckpt_every}: RuntimeError"]
+    assert ctx.metrics["warnings"] == ["agent warning"]              # the agent's list is not mutated
+    json.dumps(row, allow_nan=False)                                 # still strict JSON
     assert all(row[k] == 1.0 for k in KEYS) and row["config_stamp"] == "stamp"
     for name, keys in _POST_HOC.items():
         for k in keys:

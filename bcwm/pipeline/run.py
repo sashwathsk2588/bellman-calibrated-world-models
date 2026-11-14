@@ -40,7 +40,8 @@ Checkpoint rows also carry the exploratory `diagnostic.COVERAGE_KEYS` columns (`
 `_key(seed, "coverage")`, so the `KEYS` values and every RNG stream before it are unchanged). They add no config
 field and no artifact version, so neither the run stamp nor any cache key moves. Each of these post-hoc groups
 (flip columns, `UNFLIPPED_KEYS`, `COVERAGE_KEYS`) is computed under a guard: an exception is logged and the group's
-keys are written as null, so an exploratory column cannot kill a GPU run.
+keys are written as null, with a "<group> failed at step <n>: <ExcType>" entry in the row's `warnings`, so an
+exploratory column cannot kill a GPU run and the failure shows in `metrics.jsonl`.
 """
 import hashlib
 import json
@@ -219,16 +220,18 @@ def checkpoint_row(cfg: Config, arm: str, task: str, dataset: str, seed: int, st
     `seed * 1000 + step // ckpt_every`), the diagnostic `KEYS`, the flip columns (`bcwm.eval.flips`), the exploratory
     `COVERAGE_KEYS` (own key `_key(seed, "coverage")`), and the run's bookkeeping. `run_arm` writes it per checkpoint; `scripts/diag_flips.py` rebuilds it from a saved
     checkpoint with the same keys, so the two agree. The three post-hoc groups (flip columns, `UNFLIPPED_KEYS`,
-    `COVERAGE_KEYS`) go through `_secondary`: a failure in one is logged and fills that group with NaN (null in
-    the row), so an exploratory column cannot kill a GPU run."""
+    `COVERAGE_KEYS`) go through `_secondary`: a failure in one is logged, appended to the row's `warnings` (after the
+    agent's own) as "<group> failed at step <n>: <ExcType>", and fills that group with NaN (null in the row), so an
+    exploratory column cannot kill a GPU run and the failure is visible from `metrics.jsonl` alone."""
     result = evaluate(cfg, task, wm, agent, seed * 1000 + step // cfg.ckpt_every, cfg.eval_episodes, env_factory)
     ck_key = jax.random.fold_in(_key(seed, "checkpoint"), step)
     diag = checkpoint_metrics(cfg, wm, agent, ctx, ens, result, held_eps, ck_key, held_lat=held_lat)
-    flips = _secondary("flip columns", step, FLIP_COLUMNS, lambda: flip_columns(result.episodes, result.episode_gaps))
+    warnings = list(ctx.metrics.get("warnings", []))
+    flips = _secondary("flip columns", step, FLIP_COLUMNS, warnings, lambda: flip_columns(result.episodes, result.episode_gaps))
     # same key: the unflipped errors use the same windows as the oracle KEYS (bit-identical with no flips)
-    unflipped = _secondary("unflipped oracle errors", step, UNFLIPPED_KEYS, lambda: unflipped_oracle_metrics(
+    unflipped = _secondary("unflipped oracle errors", step, UNFLIPPED_KEYS, warnings, lambda: unflipped_oracle_metrics(
         cfg, wm, agent, ctx, result.episodes, flip_labels(result.episodes), ck_key))
-    coverage = _secondary("coverage", step, COVERAGE_KEYS, lambda: coverage_metrics(
+    coverage = _secondary("coverage", step, COVERAGE_KEYS, warnings, lambda: coverage_metrics(
         cfg, wm, agent, ctx, result, held_eps, jax.random.fold_in(_key(seed, "coverage"), step)))
     row = {"arm": arm, "task": task, "dataset": dataset, "seed": seed, "step": step,
            "score": result.score, "gap": result.gap, "start_q": result.start_q,
@@ -236,16 +239,18 @@ def checkpoint_row(cfg: Config, arm: str, task: str, dataset: str, seed: int, st
            "zero_len_frac": ctx.zero_len_frac,
            "threshold": None if ctx.threshold is None else float(ctx.threshold), **diag,
            **flips, **unflipped, **coverage, "config_stamp": stamp,
-           **_agent_columns(ctx.metrics), "warnings": list(ctx.metrics.get("warnings", []))}
+           **_agent_columns(ctx.metrics), "warnings": warnings}
     return _jsonable_row(row)
 
 
-def _secondary(name: str, step: int, keys: tuple, fn: Callable[[], dict]) -> dict:
-    """`fn()` for a post-hoc column group of `checkpoint_row`; on any exception, log it and return `keys` all NaN."""
+def _secondary(name: str, step: int, keys: tuple, warnings: list, fn: Callable[[], dict]) -> dict:
+    """`fn()` for a post-hoc column group of `checkpoint_row`; on any exception, log it, append
+    "<name> failed at step <step>: <ExcType>" to `warnings` (the row's list) and return `keys` all NaN."""
     try:
         return fn()
     except Exception as e:  # noqa: BLE001 - an exploratory column must not cost a GPU run
         log.warning("%s failed at step %d: %r; logging NaN", name, step, e)
+        warnings.append(f"{name} failed at step {step}: {type(e).__name__}")
         return dict.fromkeys(keys, float("nan"))
 
 

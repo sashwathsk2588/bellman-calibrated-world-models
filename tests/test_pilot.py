@@ -149,6 +149,21 @@ def test_report_renders_from_fake_metrics(tmp_path):
     assert "$12.50" in text
 
 
+def test_coverage_section_is_exploratory_and_leaves_the_verdict_and_diag_table_unchanged(tmp_path):
+    from bcwm.eval.diagnostic import COVERAGE_KEYS
+    base = make_report(tmp_path / "a")
+    cov = {k: 0.5 for k in COVERAGE_KEYS}
+    text = make_report(tmp_path / "b", ours=cov)
+    head = lambda t: t.split("## Coverage (exploratory)")[0]
+    assert head(text) == head(base)  # scores, diagnostic table, decision statistic and verdict are unchanged
+    assert not any(k in head(text) for k in COVERAGE_KEYS)
+    lines = text.split("## Coverage (exploratory)")[1].split("## Watch")[0].splitlines()
+    assert "nominal 1 − alpha = 0.90" in "\n".join(lines)
+    assert next(l for l in lines if l.startswith("| ours |")) == "| ours | 0.500 | 0.500 | 0.500 | 0.500 | 6 / 6 |"
+    # runs written before the columns existed: n/a, no crash
+    assert next(l for l in lines if l.startswith("| base |")) == "| base | n/a | n/a | n/a | n/a | 0 / 6 |"
+
+
 def test_report_adds_v_scale_normalized_bellman_correlations_but_decides_on_the_raw_one(tmp_path):
     from bcwm.eval.diagnostic import spearman_ci
     text = make_report(tmp_path)

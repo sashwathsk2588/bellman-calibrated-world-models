@@ -25,7 +25,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
                     "warmup_steps", "head_hidden", "head_steps"),
     "ensemble": ("n_heads", "ens_steps"),
     "agent": ("agent_steps", "batch_real", "batch_img", "agent_lr", "agent_tau",
-              "bc_alpha", "policy_noise", "noise_clip", "policy_delay"),
+              "bc_alpha", "policy_noise", "noise_clip", "policy_delay", "actor_feat_noise"),
     "eval": ("eval_episodes", "ckpt_every"),
     "budget": ("budget_usd", "reserve_usd", "gpu_usd_per_hour", "max_gpu_hours_per_run"),
 }
@@ -106,6 +106,9 @@ class Config:
     policy_noise: float = 0.2
     noise_clip: float = 0.5
     policy_delay: int = 2
+    # std of the N(0, sigma^2) noise added to agent_feat at the actor's input in the actor loss only (never the
+    # critic, the TD target or the rollout); 0.0 = off. Fix 1 of docs/superpowers/findings/2026-11-12-cheetah-flips.md
+    actor_feat_noise: float = 0.0
     # eval
     eval_episodes: int = 10
     ckpt_every: int = 25_000

@@ -33,6 +33,10 @@ post-hoc columns for re-testing the diagnostic with flipped episodes separated. 
 also rewrites `flips.json` / `flips.md` in the run directory (`write_flip_report`: the `flip_report` views over
 the rows so far), so a new run yields the flip-separated statistic inline, with no checkpoint replay. They change no Config field, hash, cache key or `config_stamp`; `flip_rule` records the
 detector's definition in the row instead.
+
+Checkpoint rows also carry the exploratory `diagnostic.COVERAGE_KEYS` columns (`coverage_metrics`, under its own
+`_key(seed, "coverage")`, so the `KEYS` values and every RNG stream before it are unchanged). They add no config
+field and no artifact version, so neither the run stamp nor any cache key moves.
 """
 import hashlib
 import json
@@ -54,7 +58,7 @@ from bcwm.agent.td3bc import ARMS, AgentContext, target_value, train_agent
 from bcwm.config import Config
 from bcwm.data.vd4rl import _AUTO, load_episodes, resolve_dir, split_episodes
 from bcwm.envs.dmc import make_env
-from bcwm.eval.diagnostic import checkpoint_metrics, unflipped_oracle_metrics
+from bcwm.eval.diagnostic import checkpoint_metrics, coverage_metrics, unflipped_oracle_metrics
 from bcwm.eval.evaluate import evaluate
 from bcwm.eval.flips import flip_columns, flip_labels
 from bcwm.pipeline.flip_report import build_flip_report, flip_summary, summary_to_json
@@ -202,8 +206,8 @@ def _save_checkpoint(out_dir: Path, step: int, agent, ctx: AgentContext) -> Path
 def checkpoint_row(cfg: Config, arm: str, task: str, dataset: str, seed: int, step: int, wm, agent,
                    ctx: AgentContext, ens, held_eps: list[dict], held_lat, env_factory: Callable, stamp: str) -> dict:
     """The strict-JSON metrics row of one checkpoint: evaluate the policy (eval seed
-    `seed * 1000 + step // ckpt_every`), the diagnostic `KEYS`, the flip columns (`bcwm.eval.flips`), and the
-    run's bookkeeping. `run_arm` writes it per checkpoint; `scripts/diag_flips.py` rebuilds it from a saved
+    `seed * 1000 + step // ckpt_every`), the diagnostic `KEYS`, the flip columns (`bcwm.eval.flips`), the exploratory
+    `COVERAGE_KEYS` (own key `_key(seed, "coverage")`), and the run's bookkeeping. `run_arm` writes it per checkpoint; `scripts/diag_flips.py` rebuilds it from a saved
     checkpoint with the same keys, so the two agree."""
     result = evaluate(cfg, task, wm, agent, seed * 1000 + step // cfg.ckpt_every, cfg.eval_episodes, env_factory)
     ck_key = jax.random.fold_in(_key(seed, "checkpoint"), step)
@@ -216,6 +220,7 @@ def checkpoint_row(cfg: Config, arm: str, task: str, dataset: str, seed: int, st
            "zero_len_frac": ctx.zero_len_frac,
            "threshold": None if ctx.threshold is None else float(ctx.threshold), **diag,
            **flip_columns(result.episodes, result.episode_gaps), **unflipped,
+           **coverage_metrics(cfg, wm, agent, ctx, result, held_eps, jax.random.fold_in(_key(seed, "coverage"), step)),
            "config_stamp": stamp,
            **_agent_columns(ctx.metrics), "warnings": list(ctx.metrics.get("warnings", []))}
     return _jsonable_row(row)

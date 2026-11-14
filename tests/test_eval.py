@@ -350,6 +350,68 @@ def test_coverage_samples_upper_is_the_calibrated_bound(cfg, wm, agent, world):
     assert np.all(diagnostic.coverage_rate(err, up_tiny) < 0.1)
 
 
+# synthetic calibration checks: a split-conformal bound fit on exchangeable data reaches its nominal 1 - alpha,
+# and a deliberately shrunk one under-covers (the failure the diagnostic is meant to detect)
+def test_conformal_bound_fit_on_exchangeable_data_reaches_nominal_coverage():
+    rng = np.random.default_rng(0)
+    alpha, K, M, T = 0.1, 3, 2000, 50_000
+    scale = np.array([0.5, 1.0, 2.0])                       # errors grow with horizon
+    def draw(n):
+        pred = rng.lognormal(0.0, 0.5, (n, K)) * scale        # an imperfect predictor ...
+        return pred, pred * rng.lognormal(0.0, 0.7, (n, K))   # ... with multiplicative noise
+    calib = ConformalCalibrator.fit(*draw(M), alpha)
+    pred, err = draw(T)
+    rate = diagnostic.coverage_rate(err, np.asarray(calib.upper(pred, np.arange(1, K + 1))))
+    # conformal: 1 - alpha <= E[rate] <= 1 - alpha + 1 / (M + 1); +-0.015 covers the finite-M and test-set noise
+    np.testing.assert_allclose(rate, 1 - alpha, atol=0.015)
+    shrunk = ConformalCalibrator(calib.q * 0.6)
+    under = diagnostic.coverage_rate(err, np.asarray(shrunk.upper(pred, np.arange(1, K + 1))))
+    assert np.all(under < 1 - alpha - 0.1), under
+
+
+def test_coverage_samples_reach_nominal_on_exchangeable_windows_and_a_shrunk_bound_undercovers(cfg, wm, agent, world):
+    """End to end through the model: calibrate the (fixed) head on one draw of held-out windows, measure
+    `coverage_samples` on a fresh draw of the same episodes. Windows of 2 short episodes overlap heavily, so the
+    tolerance is loose; the shrunk bound must sit clearly below it."""
+    unit = _ctx(world.head, ConformalCalibrator(jnp.ones(cfg.H_max)))
+    err_fit, pred_fit = diagnostic.coverage_samples(cfg, wm, agent, unit, world.held, np.random.default_rng(1), KEY(11),
+                                                    n=1500)
+    calib = ConformalCalibrator.fit(pred_fit, err_fit, cfg.alpha)
+    err, upper = diagnostic.coverage_samples(cfg, wm, agent, _ctx(world.head, calib), world.held,
+                                             np.random.default_rng(2), KEY(12), n=1500)
+    rate = diagnostic.coverage_rate(err, upper)
+    np.testing.assert_allclose(rate, 1 - cfg.alpha, atol=0.06)
+    _, up_shrunk = diagnostic.coverage_samples(cfg, wm, agent, _ctx(world.head, ConformalCalibrator(calib.q * 0.5)),
+                                               world.held, np.random.default_rng(2), KEY(12), n=1500)
+    under = diagnostic.coverage_rate(err, up_shrunk)
+    assert np.all(under < rate - 0.1), (rate, under)
+
+
+def test_coverage_metrics_are_the_coverage_keys_nan_without_head_and_deterministic(cfg, wm, agent, world):
+    ctx = _ctx(world.head, world.calib)
+    result = EvalResult(0.0, 0.0, [world.held[0]])  # long enough for an H_max window, unlike fake-env episodes
+    out = diagnostic.coverage_metrics(cfg, wm, agent, ctx, result, world.held, KEY(9), n=32)
+    assert tuple(out) == diagnostic.COVERAGE_KEYS
+    assert all(0.0 <= v <= 1.0 for v in out.values()), out
+    for pop in ("oracle", "deploy"):
+        assert out[f"{pop}_coverage_min"] <= out[f"{pop}_coverage"]
+    assert diagnostic.coverage_metrics(cfg, wm, agent, ctx, result, world.held, KEY(9), n=32) == out
+    # it is coverage_rate of coverage_samples, under fold_in(key, 1) for the deploy population
+    k_rng, k_err = jax.random.split(jax.random.fold_in(KEY(9), 1))
+    rng = np.random.default_rng(int(jax.random.randint(k_rng, (), 0, 2 ** 31 - 1)))
+    ref = diagnostic.coverage_rate(*diagnostic.coverage_samples(cfg, wm, agent, ctx, world.held, rng, k_err, 32))
+    assert out["deploy_coverage"] == pytest.approx(float(ref.mean())) and out["deploy_coverage_min"] == float(ref.min())
+    assert all(np.isnan(v) for v in diagnostic.coverage_metrics(cfg, wm, agent, _ctx(), result, world.held,
+                                                                KEY(9), n=32).values())
+    short = diagnostic.coverage_metrics(cfg, wm, agent, ctx, world.result, world.held, KEY(9), n=32)
+    if not any(len(e["action"]) >= cfg.burn_in + cfg.H_max + 1 for e in world.result.episodes):
+        assert np.isnan(short["oracle_coverage"]) and np.isfinite(short["deploy_coverage"])
+
+
+def test_coverage_keys_are_disjoint_from_the_pre_registered_keys():
+    assert not set(diagnostic.COVERAGE_KEYS) & set(diagnostic.KEYS)
+
+
 def test_coverage_samples_needs_the_bellman_head(cfg, wm, agent, world):
     with pytest.raises(ValueError):
         diagnostic.coverage_samples(cfg, wm, agent, _ctx(), world.held, np.random.default_rng(0), KEY(8), n=8)

@@ -350,13 +350,15 @@ def test_ours_runs_all_phases_fast_and_logs_checkpoints(runs):
     lines = (summary.out_dir / "metrics.jsonl").read_text().splitlines()
     assert len(lines) >= 2 and summary.n_checkpoints == len(lines) == 2
     rows = [json.loads(l, parse_constant=lambda c: pytest.fail(f"bare {c} in JSON")) for l in lines]
-    from bcwm.eval.diagnostic import KEYS
+    from bcwm.eval.diagnostic import COVERAGE_KEYS, KEYS
     for row, step in zip(rows, (10, 20)):
         assert {"arm", "task", "dataset", "seed", "step", "score", "gap", "mean_len", "zero_len_frac",
                 "threshold", "warnings", "nonfinite", "v_scale", "start_q", *KEYS} <= set(row)
         assert isinstance(row["v_scale"], float) and row["v_scale"] > 0 and isinstance(row["start_q"], float)
         assert (row["arm"], row["task"], row["dataset"], row["seed"], row["step"]) == ("ours", TASK, DATASET, 3, step)
         assert all(row[k] is None or isinstance(row[k], (int, float)) for k in KEYS)
+        assert set(COVERAGE_KEYS) <= set(row)
+        assert all(row[k] is None or 0.0 <= row[k] <= 1.0 for k in COVERAGE_KEYS)
         # C1: every scalar of ctx.metrics is logged as agent_*
         assert {"agent_critic_loss", "agent_actor_loss", "agent_real_td", "agent_img_td",
                 "agent_td_target_mean"} <= set(row)

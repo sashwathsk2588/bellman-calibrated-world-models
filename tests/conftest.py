@@ -14,14 +14,14 @@ N_EPISODES = 6
 EP_LEN = 20  # arrays carry EP_LEN + 1 entries (Dreamer layout)
 
 
-def write_synthetic_dataset(directory: Path, drop: tuple[str, ...] = ()) -> Path:
+def write_synthetic_dataset(directory: Path, drop: tuple[str, ...] = (), action_dim: int = 2) -> Path:
     """Write N_EPISODES npz files in the Offline-DV2 layout, named
-    {timestamp}-{uuid}-{length}.npz. Keys in `drop` are omitted."""
+    {timestamp}-{uuid}-{length}.npz. Keys in `drop` are omitted. `action_dim` 6 matches cheetah_run."""
     directory.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(1234)
     n = EP_LEN + 1
     for i in range(N_EPISODES):
-        action = rng.uniform(-1.0, 1.0, size=(n, 2)).astype(np.float32)
+        action = rng.uniform(-1.0, 1.0, size=(n, action_dim)).astype(np.float32)
         action[0] = 0.0
         reward = -np.sum((action - 0.5) ** 2, axis=-1).astype(np.float32)
         discount = np.ones(n, np.float32)

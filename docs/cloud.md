@@ -314,9 +314,10 @@ the checkpoints there is nothing to measure, and regenerating them is a full Pha
 **CPU Pod setup.** Same as Section 1 (Secure Cloud, the volume `hxahiqo0cn` at `/workspace`, `/data` and `/cache`
 symlinked, the repo cloned from the bundle **at the commit that produced the run**), except: install plain
 `pip install --no-cache-dir -c constraints.txt "jax==0.10.2"` instead of `jax[cuda12]`, and export
-`JAX_PLATFORMS=cpu MUJOCO_GL=osmesa` (no EGL without a GPU; `libosmesa6` is in the apt line). Not yet verified
-that a CPU Pod can attach this volume in its data center: if it cannot, the fallback is the cheapest GPU Pod there,
-run the same way.
+`JAX_PLATFORMS=cpu MUJOCO_GL=osmesa` (no EGL without a GPU; `libosmesa6` is in the apt line). A CPU Pod can
+attach this volume: verified 2026-11-13 with a `cpu3c` Pod in EU-RO-1, volume mounted read-write at `/workspace`.
+`--wait` timed out on create, but `pod get` then showed the mapped SSH ip:port, so check with `pod get` rather than
+relying on `--wait`.
 
 **For future runs.** As of 2026-11-13 the volume holds no R14 pilot checkpoints: `/workspace/runs` has only the stale
 pre-R13 `runs/pilot/ours/s0` (stamp `5c647b8297-cc7e6b1353-v9e4bd1`, gate shut at zero_len_frac 0.94), so the

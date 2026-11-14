@@ -25,6 +25,8 @@ Definition (one definition, shared with the flip investigation and the coverage 
 `flip_source` says which signal decided. Episodes shorter than `FLIP_TAIL` entries use all their entries.
 The rule is written into every row as `flip_rule`, so rows remain interpretable if the constants change;
 nothing here is in a Config hash group, the config_stamp or a cache key.
+Not the same rule as `scripts/bc_frozen_latents.py` (median zz < 0.5 over the last 50 steps = not upright), so
+re-score both on one common rule before comparing their flip rates.
 """
 import math
 

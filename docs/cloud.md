@@ -355,7 +355,8 @@ horizon k it prints the fraction of windows with realised k-step Bellman error a
   checkpoint, so `policy_flipped_pooled` is the flipped number to read.
 
 Runs launched from this commit on also log a cheap version on every checkpoint row (`diagnostic.COVERAGE_KEYS`:
-mean and worst-horizon coverage on the oracle and deploy populations, 512 windows each, no episode CI), shown in
+mean and worst-horizon coverage on the oracle and deploy populations, 512 windows each, no episode CI; deploy is
+the calibrator's own held-out population, an in-sample control, so read oracle), shown in
 an exploratory coverage table in `results/pilot.md` and `diagnostic.md`. They add no config field or artifact
 version, so `config_stamp` and the cache keys are unchanged; they are outside `KEYS`, the verdict and every
 correlation table. Old runs show `n/a`. This script remains the tool with episode CIs and the flipped split.

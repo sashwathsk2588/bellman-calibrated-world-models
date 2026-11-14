@@ -42,7 +42,8 @@ in the model; it is not the closed-loop imagined rollout (where actions come fro
 `scripts/check_coverage.py` runs it on a finished run's checkpoints (held-out control and policy episodes,
 the latter also split flipped / unflipped by `bcwm.eval.flips`, episode-bootstrap CIs); see docs/cloud.md.
 `coverage_metrics` is the cheap secondary version a run logs on every checkpoint row (`COVERAGE_KEYS`: the mean
-and the worst over k = 1..H_max of the coverage rate, on the oracle and deploy populations, `N_COVERAGE` windows
+and the worst over k = 1..H_max of the coverage rate, on the oracle and deploy populations (deploy resamples the
+held-out episodes the calibrator was fit on, so it is an in-sample control; oracle is the test), `N_COVERAGE` windows
 each). It is a separate call under its own key, so `checkpoint_metrics` and every `KEYS` value are unchanged by it,
 and it is kept out of `KEYS` so the pilot's and the sweep report's correlation tables are unchanged too; the
 reports show it in a coverage table of its own. Nominal is 1 - cfg.alpha.

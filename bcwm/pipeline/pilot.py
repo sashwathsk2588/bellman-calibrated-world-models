@@ -302,8 +302,11 @@ def coverage_table(groups, alpha: float = Config.alpha) -> list[str]:
     before the columns existed show `n/a`). Nominal is 1 - `alpha`. Not part of any verdict."""
     lines = [f"Empirical coverage of the calibrated Bellman bound (nominal 1 − alpha = {1 - alpha:.2f}); post-hoc and"
              " exploratory, not pre-registered, and not used by the verdict. `*_coverage` is the mean over horizons"
-             " k = 1..H_max, `*_coverage_min` the worst horizon; oracle = the policy's own evaluation episodes, deploy"
-             " = held-out dataset episodes. Means over checkpoint rows.", "",
+             " k = 1..H_max, `*_coverage_min` the worst horizon; oracle = the policy's own evaluation episodes (where"
+             " exchangeability can fail: the number to read), deploy = held-out dataset episodes at the logged actions,"
+             " the calibrator's own population (an in-sample control: near nominal by construction, and a shortfall"
+             " there is drift of the value function since the last refit, not a generalization gap). Means over"
+             " checkpoint rows.", "",
              "| group | " + " | ".join(COVERAGE_KEYS) + " | rows with coverage |", "|---" * (len(COVERAGE_KEYS) + 2) + "|"]
     for label, rows in groups:
         cells = []

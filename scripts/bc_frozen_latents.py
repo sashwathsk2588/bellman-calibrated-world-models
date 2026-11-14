@@ -29,7 +29,8 @@ rear-up pose at zz ~ 0.07). `on_back_rate` (tail median < 0) is reported too, fo
 Rows give the mean score, the flip rate, and the mean score of unflipped / flipped episodes (NaN when a group is
 empty). This rule deliberately stays the findings' one, not `bcwm.eval.flips`'s (median zz < 0.3 over 100 steps):
 with `--save-dir` the per-episode zz traces are saved, so episodes can be re-scored on the `bcwm.eval.flips` rule
-afterwards when the two are compared.
+afterwards when the two are compared. A saved trace has T entries per episode (one per agent step, no reset frame),
+where `bcwm.eval.flips`' `torso_zz` has T + 1, so align them before re-scoring.
 
 Feature scales. `actor_feat_noise` is one isotropic sigma over agent_feat's two blocks, deter (`cfg.deter` columns)
 and class probabilities (`stoch * classes` columns, mean 1 / classes). Their scales differ, so a given sigma can swamp
@@ -221,7 +222,8 @@ def main(argv=None, env_factory=make_env) -> int:
     ap.add_argument("--steps", type=int, nargs="+", default=list(DEFAULT_STEPS), help="BC steps to evaluate at")
     ap.add_argument("--eval-episodes", type=int, default=30)
     ap.add_argument("--flip-zz", type=float, default=0.5, help="tail-median torso zz below this = flipped")
-    ap.add_argument("--save-dir", type=Path, help="also pickle the actor params at every checkpoint here")
+    ap.add_argument("--save-dir", type=Path, help="also save here, at every checkpoint, the actor params (bc_sigma*.pkl) and the "
+                                                    "per-episode torso-zz traces (zz_sigma{s}_{step}.npz)")
     ap.add_argument("--ledger", type=Path, help="record the wall-clock GPU-hours to this cost ledger")
     ap.add_argument("--tiny", action="store_true", help="Config.tiny() and no episode-length check")
     args = ap.parse_args(argv)

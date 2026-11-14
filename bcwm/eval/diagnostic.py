@@ -30,7 +30,9 @@ r + gamma * d * V(f'), so it is the model-induced target error. Logging both let
 ours does. Oracle: the policy's own evaluation episodes (at the policy's real actions); deploy: the whole
 held-out set (at the logged actions).
 
-Coverage (`coverage_samples` / `coverage_rate`, not part of `KEYS` or the per-checkpoint row). The conformal
+Coverage (`coverage_samples` / `coverage_rate` / `coverage_metrics`; post-hoc and exploratory, added after the R14
+pilot, not pre-registered, and outside `KEYS`, `decide_pilot` and the rho(bellman, gap) - rho(latent, gap)
+statistic). The conformal
 bound `calib.upper(pred_k, k)` is fit on held-out dataset windows at the logged actions, so its 1 - alpha
 guarantee holds only for data exchangeable with those. `coverage_samples` measures the realised k-step
 Bellman error (exactly the calibrator's target) against that bound on any episode set: on the policy's own
@@ -38,7 +40,12 @@ evaluation episodes it is the empirical coverage under the learned policy's acti
 really visits, i.e. where exchangeability can fail. It replays the policy's real action sequence open-loop
 in the model; it is not the closed-loop imagined rollout (where actions come from imagined latents).
 `scripts/check_coverage.py` runs it on a finished run's checkpoints (held-out control and policy episodes,
-episode-bootstrap CIs); see docs/cloud.md.
+the latter also split flipped / unflipped by `bcwm.eval.flips`, episode-bootstrap CIs); see docs/cloud.md.
+`coverage_metrics` is the cheap secondary version a run logs on every checkpoint row (`COVERAGE_KEYS`: the mean
+and the worst over k = 1..H_max of the coverage rate, on the oracle and deploy populations, `N_COVERAGE` windows
+each). It is a separate call under its own key, so `checkpoint_metrics` and every `KEYS` value are unchanged by it,
+and it is kept out of `KEYS` so the pilot's and the sweep report's correlation tables are unchanged too; the
+reports show it in a coverage table of its own. Nominal is 1 - cfg.alpha.
 
 Unflipped oracle errors (`unflipped_oracle_metrics`, `UNFLIPPED_KEYS`, not part of `KEYS`): the oracle Bellman
 and latent errors re-measured on the checkpoint's unflipped evaluation episodes (`bcwm.eval.flips`), for the
@@ -67,12 +74,15 @@ N_START_EPS = 16     # held-out episodes filtered for imagination start states
 N_STARTS = 1024      # start states for deploy_pred_err / ens_disagreement
 TD_CHUNK = 8192      # transitions per eager critic call in `td_residual` (bounds device memory)
 CI_LEVEL = 0.90
+N_COVERAGE = 512     # windows per population for the per-checkpoint coverage columns (`coverage_metrics`)
 
 KEYS = ("oracle_pixel_err", "oracle_latent_err", "oracle_bellman_err", "oracle_pred_err",
         "deploy_pixel_err", "deploy_latent_err", "deploy_bellman_err", "deploy_pred_err",
         "ens_disagreement", "oracle_td_residual", "deploy_td_residual")
 # Post-hoc, not in KEYS: the oracle 1-step errors on the checkpoint's unflipped evaluation episodes only.
 UNFLIPPED_KEYS = ("oracle_bellman_err_unflipped", "oracle_latent_err_unflipped")
+# secondary, exploratory columns (not part of KEYS, so not in any pre-registered or correlation table)
+COVERAGE_KEYS = ("oracle_coverage", "oracle_coverage_min", "deploy_coverage", "deploy_coverage_min")
 
 
 @partial(jax.jit, static_argnames=("burn_in",))
@@ -122,6 +132,27 @@ def coverage_rate(err, upper) -> np.ndarray:
     if err.shape != upper.shape or err.ndim != 2 or err.shape[0] == 0:
         raise ValueError(f"err and upper must be equal, non-empty [M, K] arrays; got {err.shape} and {upper.shape}")
     return (err <= upper).mean(axis=0)
+
+
+def coverage_metrics(cfg: Config, wm, agent, ctx, eval_result: EvalResult, heldout_eps: list[dict], key,
+                     n: int = N_COVERAGE) -> dict[str, float]:
+    """The secondary coverage columns for one checkpoint, exactly `COVERAGE_KEYS`: `{pop}_coverage` is the mean over
+    k = 1..H_max of `coverage_rate` on `n` windows of the population (oracle: `eval_result.episodes`, deploy:
+    `heldout_eps`), `{pop}_coverage_min` its worst horizon. All NaN while `ctx` has no Bellman head / calibrator;
+    a population with no episode long enough for one window (burn_in + H_max + 1 entries) is NaN. Population i
+    uses `fold_in(key, i)` only."""
+    out = dict.fromkeys(COVERAGE_KEYS, float("nan"))
+    if ctx.head is None or ctx.calib is None:
+        return out
+    length = cfg.burn_in + cfg.H_max + 1
+    for i, (pop, eps) in enumerate((("oracle", eval_result.episodes), ("deploy", heldout_eps))):
+        if not any(len(e["action"]) >= length for e in eps):
+            continue
+        k_rng, k_err = jax.random.split(jax.random.fold_in(key, i))
+        rng = np.random.default_rng(int(jax.random.randint(k_rng, (), 0, 2 ** 31 - 1)))
+        rate = coverage_rate(*coverage_samples(cfg, wm, agent, ctx, eps, rng, k_err, n))
+        out[f"{pop}_coverage"], out[f"{pop}_coverage_min"] = float(rate.mean()), float(rate.min())
+    return out
 
 
 def td_residual(agent, lat: LatentData, gamma: float) -> float:

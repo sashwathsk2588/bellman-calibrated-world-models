@@ -188,21 +188,26 @@ def checkpoint_metrics(cfg: Config, wm, agent, ctx, ens, eval_result: EvalResult
 
 
 def unflipped_oracle_metrics(cfg: Config, wm, agent, ctx, episodes: list[dict], flipped, key) -> dict[str, float]:
-    """`UNFLIPPED_KEYS`: `oracle_bellman_err` / `oracle_latent_err` measured exactly as in `checkpoint_metrics`
-    (same windows, same `feat`-space latent error) but on the episodes with `flipped[i]` False only; NaN when
+    """`UNFLIPPED_KEYS`: `oracle_bellman_err` / `oracle_latent_err` measured as in `checkpoint_metrics` (same
+    `feat`-space latent error, same window sampler) but on the episodes with `flipped[i]` False only; NaN when
     every episode flipped. Post-hoc (`bcwm.pipeline.flip_report`): `oracle_*` in `KEYS` mix flipped-state
-    windows into the x-side, so swapping `gap` for `gap_unflipped` alone would not separate flips. Whole
-    episodes are dropped (a flipped episode's upright prefix goes too). The caller passes its own `key`, so
-    the `KEYS` metrics are unchanged by this call."""
+    windows into the x-side, so swapping `gap` for `gap_unflipped` alone would not separate flips.
+
+    `key` must be the key passed to `checkpoint_metrics` for the same checkpoint: the window rng and the error
+    key are derived from it exactly as there (`split(key, 5)[0]` / `[1]`), so with no flipped episode the result
+    is bit-identical to the `oracle_*` columns, and with flips the only difference is the dropped episodes, not
+    fresh resampling noise. The call is pure, so the `KEYS` metrics are unchanged by it. Whole episodes are
+    dropped, including a flipped episode's upright prefix, which holds the entry-into-flip states: a selection
+    on the outcome that may understate the Bellman side (see the report)."""
     flipped = np.asarray(flipped, bool).reshape(-1)
     if flipped.size != len(episodes):
         raise ValueError(f"need one flip label per episode, got {flipped.size} for {len(episodes)} episodes")
     keep = [e for e, f in zip(episodes, flipped) if not f]
     if not keep:
         return {k: float("nan") for k in UNFLIPPED_KEYS}
-    k_rng, k_err = jax.random.split(key)
+    k_rng, k_oracle = jax.random.split(key, 5)[:2]      # as in checkpoint_metrics
     rng = np.random.default_rng(int(jax.random.randint(k_rng, (), 0, 2 ** 31 - 1)))
-    m = _one_step_metrics(cfg, wm, agent, ctx, keep, rng, k_err)
+    m = _one_step_metrics(cfg, wm, agent, ctx, keep, rng, k_oracle)
     return {"oracle_bellman_err_unflipped": m["bellman_err"], "oracle_latent_err_unflipped": m["latent_err"]}
 
 

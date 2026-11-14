@@ -24,7 +24,9 @@ Run stamp. Every metrics row carries `config_stamp = run_stamp(cfg)`: the `agent
 `agent` hash folds in the world-model, support, calibration and ensemble ones) plus the digest of all
 `ARTIFACT_VERSION` entries. It identifies which config and code produced a run, so the launchers can refuse
 to reuse (and the reports can flag) runs that another config or code version wrote. It is written into
-rows only: it is not part of any cache key.
+rows only: it is not part of any cache key. Adding or changing any `Config` field in the `agent` group changes
+`cfg.hash('agent')`, which restamps `config_stamp` and `run_id` for every existing run, so `pilot.py`'s stale
+check flags them all.
 """
 import hashlib
 import json

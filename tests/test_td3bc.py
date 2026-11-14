@@ -265,7 +265,7 @@ def test_zero_actor_feat_noise_is_bit_identical_to_the_pre_noise_step(world, ima
 
 
 def test_actor_feat_noise_reaches_the_actor_input_only(world):
-    """sigma > 0: the actor acts on f + sigma * N(0, 1) drawn from fold_in(key, 1); the critic scores Q_1(f, pi) at
+    """sigma > 0: the actor acts on f + sigma * N(0, 1) drawn from fold_in(key, 2); the critic scores Q_1(f, pi) at
     the clean f; the critic update (TD target, critic loss) is untouched; and the actor update changes."""
     sigma = 0.3
     cfg0 = world.cfg
@@ -289,10 +289,13 @@ def test_actor_feat_noise_reaches_the_actor_input_only(world):
     s0, _ = train_step(s0, world.wm, rb, None, None, jnp.float32(0.0), None, KEY(4), cfg=cfg0, imagine=False)
     s1, _ = train_step(s1, world.wm, rb, None, None, jnp.float32(0.0), None, KEY(4), cfg=cfg, imagine=False)
     assert not _leaves_equal(s0.params.actor, s1.params.actor)
-    # train_step derives the actor's noise key as fold_in(step key, 1): its actor_loss metric is the loss at that key
+    # train_step derives the actor's noise key as fold_in(step key, 2): its actor_loss metric is the loss at that key
+    k_actor = jax.random.fold_in(KEY(5), 2)
+    for k_used in jax.random.split(KEY(5)):  # (k_noise, k_img): the noise key must be neither
+        assert not np.array_equal(jax.random.key_data(k_actor), jax.random.key_data(k_used))
     _, m = train_step(s1, world.wm, rb, None, None, jnp.float32(0.0), None, KEY(5), cfg=cfg, imagine=False)
     s2, _ = train_step(s1, world.wm, rb, None, None, jnp.float32(0.0), None, KEY(5), cfg=cfg, imagine=False)
-    want = actor_loss(s1.params.actor, s2.params.critic, rb, cfg, ACTION_DIM, jax.random.fold_in(KEY(5), 1))
+    want = actor_loss(s1.params.actor, s2.params.critic, rb, cfg, ACTION_DIM, k_actor)
     np.testing.assert_allclose(m["actor_loss"], want, rtol=1e-6)
     assert not np.allclose(m["actor_loss"], actor_loss(s1.params.actor, s2.params.critic, rb, cfg, ACTION_DIM, KEY(5)))
 

@@ -17,8 +17,10 @@ an imagined batch from `imagine_truncated`:
                         Q_1(f, pi) at the clean f. The critic loss, TD target, rollout, evaluation and every
                         recalibration see clean features. It smooths the actor over the latent neighbourhood the
                         eval filter visits (fix 1 of docs/superpowers/findings/2026-11-12-cheetah-flips.md; R14's
-                        train / eval-filter BC error was 0.004 / 0.06). The noise key is `fold_in(key, 1)`, drawn
-                        only when sigma > 0 (cfg is static), so sigma = 0 compiles the unchanged step.
+                        train / eval-filter BC error was 0.004 / 0.06). The noise key is `fold_in(key, 2)`, drawn
+                        only when sigma > 0 (cfg is static), so sigma = 0 compiles the unchanged step. Not
+                        `fold_in(key, 1)`: on JAX 0.10.2 that equals `split(key)[1]` = k_img, which the imagined
+                        rollout already consumes; index 2 is disjoint from both halves of that split.
 
 Imagination uses the deterministic current actor as `policy_fn` and `target_value` (min target twin at
 pi_targ, no smoothing noise) as `q_target_fn`; `target_value` is also the value function the Bellman
@@ -214,7 +216,8 @@ def train_step(state: TrainState, wm: WMParams, real: RealBatch, start, signal, 
     updates, critic_opt = tx.update(g, state.critic_opt, p.critic)
     critic = optax.apply_updates(p.critic, updates)
 
-    k_actor = jax.random.fold_in(key, 1) if cfg.actor_feat_noise > 0 else None  # sigma = 0: no extra draw
+    # fold_in(key, 0 / 1) equal split(key)'s k_noise / k_img on this JAX, so 2 is the first index no other draw uses
+    k_actor = jax.random.fold_in(key, 2) if cfg.actor_feat_noise > 0 else None  # sigma = 0: no extra draw
     a_loss, g = jax.value_and_grad(actor_loss)(p.actor, critic, real, cfg, p.action_dim, k_actor)
     updates, actor_opt = tx.update(g, state.actor_opt, p.actor)
     actor = optax.apply_updates(p.actor, updates)

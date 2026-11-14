@@ -25,8 +25,8 @@ Run stamp. Every metrics row carries `config_stamp = run_stamp(cfg)`: the `agent
 `ARTIFACT_VERSION` entries. It identifies which config and code produced a run, so the launchers can refuse
 to reuse (and the reports can flag) runs that another config or code version wrote. It is written into
 rows only: it is not part of any cache key. Adding or changing any `Config` field in the `agent` group changes
-`cfg.hash('agent')`, which restamps `config_stamp` and `run_id` for every complete run in the plan, so
-`bcwm.pipeline.pilot`'s stale check flags them all.
+`cfg.hash('agent')`, which restamps `config_stamp` and `run_id`, so `bcwm.pipeline.pilot`'s stale check flags every
+complete run in the plan.
 
 Flip columns. Each row also carries `bcwm.eval.flips.FLIP_COLUMNS` (flip_rate, n_flipped, n_eval_episodes,
 gap_unflipped, flip_source, flip_rule) and `bcwm.eval.diagnostic.UNFLIPPED_KEYS` (the oracle Bellman / latent

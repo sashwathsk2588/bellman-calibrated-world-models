@@ -27,7 +27,9 @@ on its back). An episode counts as flipped when the median `zz` over its last `T
 `--flip-zz` (default 0.5, the findings' "not upright at end" rule, which also catches the dataset's near-vertical
 rear-up pose at zz ~ 0.07). `on_back_rate` (tail median < 0) is reported too, for comparison with a `zz < 0` rule.
 Rows give the mean score, the flip rate, and the mean score of unflipped / flipped episodes (NaN when a group is
-empty). Once `bcwm/eval/flips.py` lands, its rule should replace `flipped_episode` here.
+empty). This rule deliberately stays the findings' one, not `bcwm.eval.flips`'s (median zz < 0.3 over 100 steps):
+with `--save-dir` the per-episode zz traces are saved, so episodes can be re-scored on the `bcwm.eval.flips` rule
+afterwards when the two are compared.
 
 Feature scales. `actor_feat_noise` is one isotropic sigma over agent_feat's two blocks, deter (`cfg.deter` columns)
 and class probabilities (`stoch * classes` columns, mean 1 / classes). Their scales differ, so a given sigma can swamp

@@ -6,7 +6,7 @@ so the per-checkpoint mean gap mostly measured the flip rate. These columns let 
 with flipped episodes separated (post-hoc; the pre-registered statistic is unchanged, see
 `bcwm.pipeline.flip_report`).
 
-Definition (one definition, shared with the flip investigation and the coverage split):
+Definition (one definition, shared by the run rows, `scripts/diag_flips.py` and the coverage split):
   canonical  `torso_zz` = physics.named.data.xmat['torso', 'zz'], the z-component of the torso's z axis,
              recorded per entry by `bcwm.eval.evaluate` when the env exposes `torso_zz()` (PixelDMC does).
              ~+1 upright, -1 on its back. An episode is FLIPPED iff the median `torso_zz` over its last
@@ -25,8 +25,9 @@ Definition (one definition, shared with the flip investigation and the coverage 
 `flip_source` says which signal decided. Episodes shorter than `FLIP_TAIL` entries use all their entries.
 The rule is written into every row as `flip_rule`, so rows remain interpretable if the constants change;
 nothing here is in a Config hash group, the config_stamp or a cache key.
-Not the same rule as `scripts/bc_frozen_latents.py` (median zz < 0.5 over the last 50 steps = not upright), so
-re-score both on one common rule before comparing their flip rates.
+Not the rule of the flip investigation (its findings and `sim_absorbing.py`) or `scripts/bc_frozen_latents.py`:
+those call an episode upright iff median zz > 0.5 over the last 50 steps, so re-score on one common rule before
+comparing flip rates across them.
 """
 import math
 

@@ -3,6 +3,7 @@ import csv
 import importlib.util
 import json
 import math
+from dataclasses import replace
 from pathlib import Path
 
 import jax
@@ -226,3 +227,38 @@ def test_r15_freeze_uses_td3bc_constants_and_update():
     d = Config.default()
     assert mod.r15_check_every(d) == d.actor_es_every // d.policy_delay == 1_250
     assert mod.R15_PATIENCE == 4
+
+
+def test_curve_points_on_the_g1_grid_include_every_r15_check():
+    """G1's real grid, which tiny (check every 1 update) cannot exercise: the 500 grid misses 1_250-multiples."""
+    pts = _script().curve_points(500, 1_250, [1_000, 2_500, 5_000, 10_000, 20_000])
+    assert {1_250, 3_750, 6_250, 20_000} <= pts
+    assert set(range(500, 20_001, 500)) <= pts and set(range(1_250, 20_001, 1_250)) <= pts
+    assert pts == set(range(500, 20_001, 500)) | set(range(1_250, 20_001, 1_250))
+    assert _script().curve_points(0, 1_250, [1_000]) == set()
+
+
+def test_r15_summary_uses_only_the_r15_check_points():
+    """A hand-built curve at every = 1_250 (default cfg). The 500-only rows carry values that would trigger an early
+    freeze if read (rising at 500 / 1_000 / 1_500); at the check points the mse falls, so R15 never freezes."""
+    mod = _script()
+    cfg = Config.default()
+    held = {500: 0.1, 1_000: 0.9, 1_250: 0.50, 1_500: 0.95, 2_000: 0.99, 2_500: 0.40, 3_000: 0.999, 3_750: 0.30,
+            4_000: 0.9999, 5_000: 0.20}
+    curve = [{"feat_noise": 0.0, "step": s, "held_bc_mse": v} for s, v in held.items()]
+    curve.append({"feat_noise": 0.3, "step": 1_250, "held_bc_mse": 0.0})  # another sigma: ignored
+    line = mod.r15_summary(cfg, 0.0, curve)
+    assert "no freeze by BC step 5000 (4 checks)" in line and "BC step 5000 (held mse 0.2000)" in line
+    rising = [{"feat_noise": 0.0, "step": 1_250 * k, "held_bc_mse": 0.5 + 0.1 * k} for k in range(1, 7)]
+    line = mod.r15_summary(cfg, 0.0, rising + [{"feat_noise": 0.0, "step": 500, "held_bc_mse": 0.01}])
+    assert "freezes at BC step 6250 (~agent step 12500, check 5)" in line and "restoring BC step 1250" in line
+
+
+def test_bad_r15_interval_fails_before_loading_anything(tmp_path, monkeypatch, capsys):
+    """--held-every > 0 with actor_es_every not a multiple of policy_delay is a usage error, raised before the world
+    model is looked up (here none is cached: without the early check the script would exit 2 'never builds')."""
+    mod = _script()
+    monkeypatch.setattr(mod.Config, "tiny", classmethod(lambda cls: replace(cls(), actor_es_every=3)))
+    with pytest.raises(SystemExit) as e:
+        mod.main(_argv(tmp_path, "--held-every", "1"))
+    assert e.value.code == 2 and "not a multiple of policy_delay" in capsys.readouterr().err

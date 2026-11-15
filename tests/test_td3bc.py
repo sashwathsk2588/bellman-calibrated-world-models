@@ -683,3 +683,136 @@ def test_device_path_gives_identical_batches(world):
     assert seen == {"host": [0.0, 0.0], "device": [1.0, 1.0]}
     for x, y in zip(jax.tree_util.tree_leaves(out["host"]), jax.tree_util.tree_leaves(out["device"])):
         np.testing.assert_array_equal(np.asarray(x), np.asarray(y))
+
+
+# --------------------------------------------------------------------------- actor early stopping (R15)
+_ES_KEYS = ("actor_held_bc_mse", "actor_frozen_at", "actor_es_best")
+
+
+def _es_cfg(world, **kw):
+    """Real-only (warmup covers the run), so no refit; checks every 2 steps, checkpoints at 10 and 20."""
+    return replace(world.cfg, agent_steps=20, warmup_steps=20, ckpt_every=10, actor_es_every=2, **kw)
+
+
+def _run_es(world, cfg, arm="base"):
+    seen = []
+    out = train_agent(cfg, ARMS[arm], world.wm, world.train, world.held, world.support, None, KEY(0),
+                      lambda s, p, c: seen.append((s, p, c)), latents=(world.train_lat, world.held_lat),
+                      device_bytes=None)
+    return out, seen
+
+
+def test_actor_live_true_is_bit_identical_to_the_pre_noise_step(world):
+    """An explicit traced `actor_live=True` is the unchanged step (actor update on the 2nd, policy_delay = 2)."""
+    cfg, state, real = world.cfg, _state(world), _real(world)
+    rest = (world.wm, real, None, None, jnp.float32(0.0), None)
+    s_new, s_ref = state, state
+    for i in range(2):
+        s_new, m_new = train_step(s_new, *rest, KEY(11 + i), jnp.bool_(True), cfg=cfg, imagine=False)
+        s_ref, m_ref = _pre_noise_train_step(s_ref, *rest, KEY(11 + i), cfg=cfg, imagine=False)
+        assert _leaves_equal(s_new, s_ref) and _leaves_equal(m_new, m_ref), i
+    assert not _leaves_equal(s_new.params.actor, state.params.actor)
+
+
+def test_zero_patience_train_agent_is_bit_identical_to_the_pre_change_step(world, monkeypatch):
+    """Patience 0 (the default, off): train_agent passes actor_live=True on every step and its params equal a run
+    of the frozen pre-change `train_step` bit for bit, so the early-stop bookkeeping draws no RNG and moves nothing."""
+    cfg = _es_cfg(world)
+    assert cfg.actor_es_patience == 0 == Config.default().actor_es_patience
+    out, _ = _run_es(world, cfg)
+    lives = []
+
+    def pre(state, wm, real, start, signal, threshold, support, key, actor_live, *, cfg, imagine):
+        lives.append(bool(actor_live))
+        return _pre_noise_train_step(state, wm, real, start, signal, threshold, support, key, cfg=cfg, imagine=imagine)
+
+    monkeypatch.setattr(td3bc, "train_step", pre)
+    ref, _ = _run_es(world, cfg)
+    assert lives == [True] * cfg.agent_steps
+    assert _leaves_equal(out, ref)
+
+
+def test_actor_live_false_freezes_the_actor_side_and_trains_the_critic_side(world):
+    cfg, real = world.cfg, _real(world)
+    rest = (world.wm, real, None, None, jnp.float32(0.0), None)
+    s1, _ = train_step(_state(world), *rest, KEY(1), jnp.bool_(True), cfg=cfg, imagine=False)
+    # step 2 is a policy_delay step: live, it moves the actor, its target and the actor Adam state
+    on, _ = train_step(s1, *rest, KEY(2), jnp.bool_(True), cfg=cfg, imagine=False)
+    off, _ = train_step(s1, *rest, KEY(2), jnp.bool_(False), cfg=cfg, imagine=False)
+    actor_side = (lambda s: s.params.actor, lambda s: s.params.actor_targ, lambda s: s.actor_opt)
+    critic_side = (lambda s: s.params.critic, lambda s: s.params.critic_targ, lambda s: s.critic_opt)
+    for part in actor_side:
+        assert not _leaves_equal(part(on), part(s1))
+        assert _leaves_equal(part(off), part(s1))
+    for part in critic_side:  # the critic and its Polyak target still update on the delay step
+        assert not _leaves_equal(part(off), part(s1))
+        assert _leaves_equal(part(off), part(on))
+    assert int(off.step) == int(on.step) == 2
+
+
+def test_actor_live_is_traced_so_flipping_it_does_not_recompile(world):
+    cfg, real = world.cfg, _real(world)
+    rest = (world.wm, real, None, None, jnp.float32(0.0), None)
+    s = _state(world)
+    train_step(s, *rest, KEY(3), jnp.bool_(True), cfg=cfg, imagine=False)
+    n = train_step._cache_size()
+    train_step(s, *rest, KEY(3), jnp.bool_(False), cfg=cfg, imagine=False)
+    assert train_step._cache_size() == n
+
+
+@pytest.mark.parametrize("warmup", [20, 6])  # 6: the freeze also holds while imagining (refits at 6 and 16)
+def test_rising_held_mse_freezes_at_the_expected_step_and_restores_the_best_actor(world, small_calib,
+                                                                                  monkeypatch, warmup):
+    """Checks at 2, 4, 6, 8 with patience 2. 1.0 -> 0.5 is a >= 1% gain (resets the count); 0.498 is a new best
+    but under 1% (count 1); 0.7 is worse (count 2) -> freeze at 8, restoring the step-6 actor (the lowest mse) into
+    actor and actor_targ. No check runs after the freeze (the fake would raise StopIteration), and the critic side
+    keeps training."""
+    cfg = replace(_es_cfg(world, actor_es_patience=2), warmup_steps=warmup)
+    values, actors = iter([1.0, 0.5, 0.498, 0.7]), []
+
+    def fake(actor, action_dim, feat, action):
+        actors.append(actor)
+        return jnp.float32(next(values))
+
+    monkeypatch.setattr(td3bc, "held_bc_mse", fake)
+    out, seen = _run_es(world, cfg)
+    assert len(actors) == 4 and [s for s, _, _ in seen] == [10, 20]
+    best = actors[2]
+    assert not _leaves_equal(best, actors[3])
+    for _, p, c in seen:
+        assert _leaves_equal(p.actor, best) and _leaves_equal(p.actor_targ, best)
+        assert c.metrics["actor_frozen_at"] == 8.0
+        assert c.metrics["actor_es_best"] == pytest.approx(0.498)
+        assert c.metrics["actor_held_bc_mse"] == pytest.approx(0.498)  # the frozen actor is the best one
+    assert not _leaves_equal(seen[0][1].critic, seen[1][1].critic)
+    assert not _leaves_equal(seen[0][1].critic_targ, seen[1][1].critic_targ)
+    assert _leaves_equal(out, seen[-1][1])
+
+
+def test_zero_patience_never_freezes_on_a_rising_held_mse(world, monkeypatch):
+    values = iter(np.arange(1.0, 100.0))
+    monkeypatch.setattr(td3bc, "held_bc_mse", lambda actor, action_dim, feat, action: jnp.float32(next(values)))
+    _, seen = _run_es(world, _es_cfg(world))
+    assert [c.metrics["actor_frozen_at"] for _, _, c in seen] == [-1.0, -1.0]
+    assert [c.metrics["actor_es_best"] for _, _, c in seen] == [1.0, 1.0]
+    assert not _leaves_equal(seen[0][1].actor, seen[1][1].actor)
+
+
+def test_early_stop_metrics_appear_at_every_checkpoint(world):
+    out, seen = _run_es(world, _es_cfg(world))
+    assert [s for s, _, _ in seen] == [10, 20]
+    for _, _, c in seen:
+        assert set(_ES_KEYS) <= set(c.metrics)
+        assert all(isinstance(c.metrics[k], float) for k in _ES_KEYS)
+        assert c.metrics["actor_frozen_at"] == -1.0
+        assert 0.0 <= c.metrics["actor_es_best"] <= c.metrics["actor_held_bc_mse"]  # best over checks incl. this one
+    held = world.held_lat
+    want = float(np.mean((np.asarray(act(out, jnp.asarray(held.feat))) - held.action) ** 2))
+    assert seen[-1][2].metrics["actor_held_bc_mse"] == pytest.approx(want, rel=1e-5)
+    assert td3bc.ACTOR_ES_MIN_GAIN == 0.01
+
+
+@pytest.mark.parametrize("bad", [{"actor_es_every": 0}, {"actor_es_patience": -1}])
+def test_early_stop_settings_are_validated(world, bad):
+    with pytest.raises(ValueError, match="actor_es"):
+        _run_es(world, replace(_es_cfg(world), **bad))

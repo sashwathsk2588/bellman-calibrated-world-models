@@ -398,6 +398,28 @@ def _validate(arm: ArmSpec, support, ens):
 
 
 # --------------------------------------------------------------------------- training loop
+def actor_es_init() -> SimpleNamespace:
+    """Fresh early-stop state (R15): best mse / actor, patience reference, failing-check count, freeze step (-1 =
+    live), the traced `actor_live` flag, and the last check's (step, mse)."""
+    return SimpleNamespace(best=math.inf, best_actor=None, ref=math.inf, bad=0, frozen_at=-1, live=jnp.bool_(True),
+                           last=None)
+
+
+def actor_es_update(es, mse: float, actor, patience: int) -> bool:
+    """The R15 decision rule for one check with held-out BC mse `mse`, updating `es` in place; True when this check
+    freezes (patience > 0 and `patience` consecutive failing checks). The best actor and its mse follow any lower mse;
+    the patience reference `es.ref` moves only on a relative gain of at least ACTOR_ES_MIN_GAIN over it, and that gain
+    resets the count. Pure bookkeeping (no RNG, no device work): `train_agent` and
+    `scripts/bc_frozen_latents.py`'s freeze-point summary share it."""
+    if mse < es.best:
+        es.best, es.best_actor = mse, actor
+    if mse < es.ref * (1.0 - ACTOR_ES_MIN_GAIN):
+        es.ref, es.bad = mse, 0
+    else:
+        es.bad += 1
+    return patience > 0 and es.bad >= patience
+
+
 def _early_stop_check(cfg: Config, es, state: TrainState, done: int, held_feat, held_action) -> TrainState:
     """One actor early-stop check at agent step `done` (R15), updating `es` in place. min_delta semantics, with two
     quantities: the best actor and its mse follow any lower mse (that actor is the one restored), while the patience
@@ -408,13 +430,7 @@ def _early_stop_check(cfg: Config, es, state: TrainState, done: int, held_feat, 
     p = state.params
     mse = float(held_bc_mse(p.actor, p.action_dim, held_feat, held_action))
     es.last = (done, mse)
-    if mse < es.best:
-        es.best, es.best_actor = mse, p.actor
-    if mse < es.ref * (1.0 - ACTOR_ES_MIN_GAIN):
-        es.ref, es.bad = mse, 0
-    else:
-        es.bad += 1
-    if cfg.actor_es_patience > 0 and es.bad >= cfg.actor_es_patience:
+    if actor_es_update(es, mse, p.actor, cfg.actor_es_patience):
         es.frozen_at, es.live = done, jnp.bool_(False)
         log.info("actor early stop at step %d: restoring the best actor (held-out BC mse %.5f)", done, es.best)
         return state._replace(params=p.replace(actor=es.best_actor, actor_targ=es.best_actor))
@@ -467,8 +483,7 @@ def train_agent(cfg: Config, arm: ArmSpec, wm: WMParams, train_eps: list[dict], 
     sums, n_steps, n_img = {}, 0, 0
     # actor early stopping (R15): no RNG, so the real-batch / imagination streams are the same at any patience
     held_feat, held_action = jnp.asarray(held_lat.feat), jnp.asarray(held_lat.action)
-    es = SimpleNamespace(best=math.inf, best_actor=None, ref=math.inf, bad=0, frozen_at=-1, live=jnp.bool_(True),
-                         last=None)
+    es = actor_es_init()
     for i in range(cfg.agent_steps):
         imagine = i >= cfg.warmup_steps
         if imagine and (i - cfg.warmup_steps) % cfg.refit_every == 0:

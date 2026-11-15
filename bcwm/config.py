@@ -25,7 +25,8 @@ GROUPS: dict[str, tuple[str, ...]] = {
                     "warmup_steps", "head_hidden", "head_steps"),
     "ensemble": ("n_heads", "ens_steps"),
     "agent": ("agent_steps", "batch_real", "batch_img", "agent_lr", "agent_tau",
-              "bc_alpha", "policy_noise", "noise_clip", "policy_delay", "actor_feat_noise"),
+              "bc_alpha", "policy_noise", "noise_clip", "policy_delay", "actor_feat_noise",
+              "actor_es_every", "actor_es_patience"),
     "eval": ("eval_episodes", "ckpt_every"),
     "budget": ("budget_usd", "reserve_usd", "gpu_usd_per_hour", "max_gpu_hours_per_run"),
 }
@@ -109,6 +110,11 @@ class Config:
     # std of the N(0, sigma^2) noise added to agent_feat at the actor's input in the actor loss only (never the
     # critic, the TD target or the rollout); 0.0 = off. Fix 1 of docs/superpowers/findings/2026-11-12-cheetah-flips.md
     actor_feat_noise: float = 0.0
+    # actor early stopping (R15): every `actor_es_every` agent steps, check the actor's BC mse on the held-out
+    # latents; after `actor_es_patience` consecutive checks without a >= 1% relative gain, restore the best actor
+    # and freeze it (and its target). Patience 0 = off: the checks still run as a diagnostic, nothing freezes.
+    actor_es_every: int = 2_500
+    actor_es_patience: int = 0
     # eval
     eval_episodes: int = 10
     ckpt_every: int = 25_000
@@ -133,7 +139,7 @@ class Config:
             pca_dim=8, knn_k=3, burn_in=4,
             refit_every=10, rematch_every=5, warmup_steps=5, head_hidden=16, head_steps=20,
             ens_steps=20,
-            agent_steps=20, batch_real=8, batch_img=8,
+            agent_steps=20, batch_real=8, batch_img=8, actor_es_every=2,
             eval_episodes=1, ckpt_every=10,
         )
 

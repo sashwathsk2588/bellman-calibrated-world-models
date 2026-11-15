@@ -48,11 +48,24 @@ re-match recomputes the `ours` target length under the current params with the g
 calibrator and `err_threshold` (all unchanged until the next refit), then searches the arm's threshold
 against it again (`_match`, shared with the refit); `info["rematches"]` counts them since the last
 refit. Its keys come from `fold_in(k_refit, step)` and it never draws from the shared `rng`.
+
+Actor early stopping (R15 in docs/superpowers/plans/2026-10-23-bcwm-plan2-rulings.md; fix 2 of the cheetah-flips
+findings): every `actor_es_every` agent steps `train_agent` computes the actor's noise-free BC mse on the held-out
+latents (`held_bc_mse` on `held_lat`, offline data only). A lower mse becomes the best and its actor is kept; only a
+relative gain of at least `ACTOR_ES_MIN_GAIN` (1%) resets the count of failing checks. After `actor_es_patience`
+failing checks the best actor is restored into both `actor` and `actor_targ` (so the critic's TD target evaluates the
+deployed policy) and the actor is frozen: `train_step`'s traced `actor_live` goes False, which stops the actor, its
+target and the actor Adam state, while the critic and its target keep training. Patience 0 (the default) never
+freezes; the checks still run as a diagnostic and draw no RNG, so patience 0 is bit-identical to the pre-R15 loop.
+Each checkpoint's metrics carry `actor_held_bc_mse` (the current actor's; reused from a check at the same step, and
+`actor_es_best` once frozen), `actor_frozen_at` (-1 while live) and `actor_es_best` (NaN before the first check);
+`pipeline.run` logs them as `agent_actor_*` columns.
 """
 import logging
 import math
 from dataclasses import dataclass, field
 from functools import partial
+from types import SimpleNamespace
 from typing import Any, Callable, NamedTuple, Optional
 
 import flax.linen as nn
@@ -77,6 +90,9 @@ log = logging.getLogger(__name__)
 AGENT_HIDDEN = 256  # architecture constants (not in Config, like bcwm.teacher.iql)
 AGENT_LAYERS = 2
 LAMBDA_FLOOR = 1e-6  # guards bc_alpha / mean|Q| against an exactly-zero critic
+# Actor early stopping (R15): a check counts as progress only if it beats the best held-out BC mse by this relative
+# margin. Not a Config field and in no hash: changing it needs its own ruling and a stamp bump.
+ACTOR_ES_MIN_GAIN = 0.01
 
 _MATCHED = ("ensemble", "calibrated_pixel", "raw_bellman", "horizon")
 _KINDS = ("fixed", "calibrated_bellman") + _MATCHED
@@ -200,10 +216,21 @@ def actor_loss(actor, critic, real: RealBatch, cfg: Config, action_dim: int, key
     return -(lam * q.mean()) + jnp.mean((pi - real.action) ** 2)  # BC: mean over batch AND action dims
 
 
+@partial(jax.jit, static_argnames=("action_dim",))
+def held_bc_mse(actor, action_dim: int, feat, action):
+    """Noise-free BC error of `actor` on (feat, action): the mean over transitions and action dims, as the actor
+    loss's BC term. The early-stop statistic (R15), computed on the held-out latents."""
+    return jnp.mean((_pi(actor, action_dim, feat) - action) ** 2)
+
+
 @partial(jax.jit, static_argnames=("cfg", "imagine"))
 def train_step(state: TrainState, wm: WMParams, real: RealBatch, start, signal, threshold, support, key,
-               *, cfg: Config, imagine: bool):
-    """One update. With imagine=False (warmup) `start` / `signal` / `support` are ignored (pass None)."""
+               actor_live=True, *, cfg: Config, imagine: bool):
+    """One update. With imagine=False (warmup) `start` / `signal` / `support` are ignored (pass None).
+
+    `actor_live` is a traced bool (pass `jnp.bool_`, so both values share one compile): False (the actor is frozen
+    by early stopping) keeps the actor, `actor_targ` and the actor Adam state as they are, while the critic and its
+    Polyak target still update on their `policy_delay` steps."""
     p = state.params
     k_noise, k_img = jax.random.split(key)
     y = real_td_target(p, real, k_noise, cfg)
@@ -221,12 +248,14 @@ def train_step(state: TrainState, wm: WMParams, real: RealBatch, start, signal, 
     a_loss, g = jax.value_and_grad(actor_loss)(p.actor, critic, real, cfg, p.action_dim, k_actor)
     updates, actor_opt = tx.update(g, state.actor_opt, p.actor)
     actor = optax.apply_updates(p.actor, updates)
-    delayed = AgentParams(actor, critic, optax.incremental_update(actor, p.actor_targ, cfg.agent_tau),
-                          optax.incremental_update(critic, p.critic_targ, cfg.agent_tau), p.action_dim)
-    held = AgentParams(p.actor, critic, p.actor_targ, p.critic_targ, p.action_dim)
-    do_actor = (state.step + 1) % cfg.policy_delay == 0
-    pick = lambda new, old: jax.tree_util.tree_map(lambda n, o: jnp.where(do_actor, n, o), new, old)
-    new_state = TrainState(pick(delayed, held), critic_opt, pick(actor_opt, state.actor_opt), state.step + 1)
+    do_delay = (state.step + 1) % cfg.policy_delay == 0
+    do_actor = do_delay & actor_live  # actor_live = True: exactly do_delay, so the live step is unchanged
+    pick = lambda c, new, old: jax.tree_util.tree_map(lambda n, o: jnp.where(c, n, o), new, old)
+    new_params = AgentParams(pick(do_actor, actor, p.actor), critic,
+                             pick(do_actor, optax.incremental_update(actor, p.actor_targ, cfg.agent_tau), p.actor_targ),
+                             pick(do_delay, optax.incremental_update(critic, p.critic_targ, cfg.agent_tau),
+                                  p.critic_targ), p.action_dim)
+    new_state = TrainState(new_params, critic_opt, pick(do_actor, actor_opt, state.actor_opt), state.step + 1)
 
     metrics = {"critic_loss": c_loss, "actor_loss": a_loss, "real_td": real_td, "img_td": img_td,
                "td_target_mean": y.mean(), "mean_len": jnp.zeros(()), "zero_len_frac": jnp.zeros(())}
@@ -367,6 +396,25 @@ def _validate(arm: ArmSpec, support, ens):
 
 
 # --------------------------------------------------------------------------- training loop
+def _early_stop_check(cfg: Config, es, state: TrainState, done: int, held_feat, held_action) -> TrainState:
+    """One actor early-stop check at agent step `done` (R15), updating `es` in place. A lower held-out BC mse
+    becomes the best (its actor is kept); only a gain of at least ACTOR_ES_MIN_GAIN (relative) resets the count of
+    failing checks. At `actor_es_patience` failing checks (0 = never) the best actor is restored into `actor` and
+    `actor_targ` and `es.live` turns False, so `train_step` stops the actor side from then on."""
+    p = state.params
+    mse = float(held_bc_mse(p.actor, p.action_dim, held_feat, held_action))
+    es.last = (done, mse)
+    gain = mse < es.best * (1.0 - ACTOR_ES_MIN_GAIN)
+    if mse < es.best:
+        es.best, es.best_actor = mse, p.actor
+    es.bad = 0 if gain else es.bad + 1
+    if cfg.actor_es_patience > 0 and es.bad >= cfg.actor_es_patience:
+        es.frozen_at, es.live = done, jnp.bool_(False)
+        log.info("actor early stop at step %d: restoring the best actor (held-out BC mse %.5f)", done, es.best)
+        return state._replace(params=p.replace(actor=es.best_actor, actor_targ=es.best_actor))
+    return state
+
+
 _AUTO = object()  # sentinel: `device_bytes` defaults to `device_budget()`, which None would not express
 
 
@@ -387,6 +435,9 @@ def train_agent(cfg: Config, arm: ArmSpec, wm: WMParams, train_eps: list[dict], 
     same `rng` draws in the same order, so batches are identical to the host path. Refits, re-matches
     and diagnostics always use the host `LatentData`."""
     _validate(arm, support, ens)
+    if cfg.actor_es_every <= 0 or cfg.actor_es_patience < 0:
+        raise ValueError(f"need actor_es_every > 0 and actor_es_patience >= 0, got {cfg.actor_es_every!r} / "
+                         f"{cfg.actor_es_patience!r}")
     k_tr, k_ho, k_init, k_loop, k_refit, k_seed = jax.random.split(key, 6)
     if latents is None:
         train_lat, held_lat = encode_episodes(wm, train_eps, k_tr), encode_episodes(wm, heldout_eps, k_ho)
@@ -404,6 +455,9 @@ def train_agent(cfg: Config, arm: ArmSpec, wm: WMParams, train_eps: list[dict], 
     # shift the real-batch stream that arms of one seed share.
     horizon_rng = np.random.default_rng(int(jax.random.randint(jax.random.fold_in(k_seed, 1), (), 0, 2 ** 31 - 1)))
     sums, n_steps, n_img = {}, 0, 0
+    # actor early stopping (R15): no RNG, so the real-batch / imagination streams are the same at any patience
+    held_feat, held_action = jnp.asarray(held_lat.feat), jnp.asarray(held_lat.action)
+    es = SimpleNamespace(best=math.inf, best_actor=None, bad=0, frozen_at=-1, live=jnp.bool_(True), last=None)
     for i in range(cfg.agent_steps):
         imagine = i >= cfg.warmup_steps
         if imagine and (i - cfg.warmup_steps) % cfg.refit_every == 0:
@@ -419,18 +473,28 @@ def train_agent(cfg: Config, arm: ArmSpec, wm: WMParams, train_eps: list[dict], 
             else:
                 thr = jnp.float32(gate.threshold)
             state, m = train_step(state, wm, real, start, gate.signal, thr, gate_support,
-                                  jax.random.fold_in(k_loop, i), cfg=cfg, imagine=True)
+                                  jax.random.fold_in(k_loop, i), es.live, cfg=cfg, imagine=True)
         else:
             state, m = train_step(state, wm, real, None, None, jnp.float32(0.0), None,
-                                  jax.random.fold_in(k_loop, i), cfg=cfg, imagine=False)
+                                  jax.random.fold_in(k_loop, i), es.live, cfg=cfg, imagine=False)
         sums = {k: sums.get(k, 0.0) + v for k, v in m.items()}  # device-side adds: no per-step sync
         n_steps, n_img = n_steps + 1, n_img + int(imagine)
         done = i + 1
+        if es.frozen_at < 0 and done % cfg.actor_es_every == 0:
+            state = _early_stop_check(cfg, es, state, done, held_feat, held_action)
         if done % cfg.ckpt_every == 0 or done == cfg.agent_steps:
             metrics = {k: float(sums[k]) / n_steps for k in ("critic_loss", "actor_loss", "real_td", "img_td", "td_target_mean")}
             if not all(np.isfinite(v) for v in metrics.values()):
                 raise FloatingPointError(f"agent training diverged at step {done}: {metrics}")
             metrics["device_latents"] = float(dev_lat is not None)
+            if es.frozen_at >= 0:  # the frozen actor is the best one: its held-out mse is es.best
+                held_mse = es.best
+            elif es.last is not None and es.last[0] == done:  # a check ran at this step
+                held_mse = es.last[1]
+            else:
+                held_mse = float(held_bc_mse(state.params.actor, state.params.action_dim, held_feat, held_action))
+            metrics.update(actor_held_bc_mse=held_mse, actor_frozen_at=float(es.frozen_at),
+                           actor_es_best=es.best if es.best_actor is not None else math.nan)
             img_mean = lambda k: float(sums[k]) / n_img if n_img else 0.0
             if gate is not None:
                 metrics.update({**gate.info, "warnings": list(gate.info["warnings"])})

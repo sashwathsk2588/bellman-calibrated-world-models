@@ -239,6 +239,29 @@ def test_actor_feat_noise_changes_only_the_agent_hash_stamp_and_run_id():
     assert run_id(d, "ours", TASK, DATASET, 0) == f"{TASK}-{DATASET}-s0-ours-{d.hash('agent')}"
 
 
+# Default-config agent hash at commit a94ff35, before `actor_es_every` / `actor_es_patience` existed (R15).
+_PRE_ES_AGENT_HASH = "1d3390989d"
+
+
+@pytest.mark.parametrize("es", [{}, {"actor_es_patience": 4}, {"actor_es_every": 1_000, "actor_es_patience": 2}])
+def test_actor_early_stop_leaves_every_cache_key_unchanged(es):
+    """R15: `cache_keys()` never uses the agent hash, so the early-stop fields move no cached artifact."""
+    from bcwm.agent.td3bc import ARMS
+    cfg = replace(Config.default(), **es)
+    for arm in ARMS:
+        assert cache_keys(cfg, arm, "cheetah_run", "medium", 0) == _PRE_NOISE_KEYS[ARMS[arm].ranked], arm
+
+
+def test_actor_early_stop_restamps_every_agent_run():
+    """R15: adding the fields changes the agent hash even at patience 0 (off), so `config_stamp` and `run_id` of
+    every run written before them are stale; patience changes only the agent part of the stamp."""
+    d = Config.default()
+    assert d.hash("agent") != _PRE_ES_AGENT_HASH
+    n = replace(d, actor_es_patience=4)
+    assert run_stamp(n).split("-")[1:] == run_stamp(d).split("-")[1:] and run_stamp(n) != run_stamp(d)
+    assert run_id(n, "ours", TASK, DATASET, 0) != run_id(d, "ours", TASK, DATASET, 0)
+
+
 def test_run_stamp_covers_the_agent_and_eval_settings_and_the_artifact_versions(monkeypatch):
     cfg = Config.tiny()
     stamp = run_stamp(cfg)
@@ -397,6 +420,11 @@ def test_ours_runs_all_phases_fast_and_logs_checkpoints(runs):
         assert {"agent_critic_loss", "agent_actor_loss", "agent_real_td", "agent_img_td",
                 "agent_td_target_mean"} <= set(row)
         assert not any(k.startswith("agent_warnings") for k in row)
+        # R15: the actor early-stop columns, agent_-prefixed by _agent_columns; patience 0 (tiny) never freezes
+        assert row["agent_actor_frozen_at"] == -1.0
+        assert isinstance(row["agent_actor_held_bc_mse"], float) and row["agent_actor_held_bc_mse"] >= 0.0
+        assert isinstance(row["agent_actor_es_best"], float) and row["agent_actor_es_best"] >= 0.0
+        assert not any(k.startswith("agent_") and "held_bc" in k and k != "agent_actor_held_bc_mse" for k in row)
     assert "agent_err_threshold" not in rows[0] and isinstance(rows[1]["agent_err_threshold"], float)
     assert rows[0]["threshold"] is None and rows[1]["threshold"] is not None  # first refit at step 15
     ckpts = sorted(p.name for p in summary.out_dir.glob("ckpt_*.pkl"))

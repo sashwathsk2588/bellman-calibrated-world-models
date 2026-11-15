@@ -3,7 +3,11 @@
     python scripts/bc_frozen_latents.py --task cheetah_run --dataset medium --seed 0 \
         --data-root /data/vd4rl --cache-root /cache --csv runs/bc_noise/s0.csv \
         [--feat-noise 0 0.1 0.3] [--steps 10000 25000 50000 100000] [--eval-episodes 30] \
-        [--arm ours] [--flip-zz 0.5] [--save-dir runs/bc_noise/s0] [--ledger runs/ledger.csv] [--tiny]
+        [--arm ours] [--flip-zz 0.5] [--save-dir runs/bc_noise/s0] [--held-every 500] [--ledger runs/ledger.csv] \
+        [--tiny]
+
+    # G1 (docs/superpowers/plans/2026-11-15-actor-early-stop.md): sigma 0, early steps, held-out curve every 500
+    python scripts/bc_frozen_latents.py ... --feat-noise 0 --steps 1000 2500 5000 10000 20000 --held-every 500
 
 The R14 experiment (plan2-rulings R14: pure BC with the agent's net and optimiser on frozen latents) extended to
 test open question 2 of docs/superpowers/findings/2026-11-12-cheetah-flips.md: does the flip rate rise with BC
@@ -42,6 +46,22 @@ re-encode uses a different posterior-sampling key. That is the latent jitter the
 not the shift in frames the online filter sees as the policy drifts off the data (the drift the flips are about).
 Do not tune sigma to equal it.
 
+Held-out curve (`--held-every N`, BC updates; default 0 = off, which leaves every output as before). With N > 0 the
+script also writes `{csv stem}.curve.csv` (columns `CURVE_FIELDS`: task, dataset, seed, arm, feat_noise, step,
+train_bc_mse, held_bc_mse). It is rewritten after every sigma, like the main CSV. Rows are logged every N updates,
+at every R15 check point, and at every `--steps` checkpoint, where they reuse the main row's two values. The values
+come from the same `bc_mse` on the same latents as the main CSV's columns. Logging draws no RNG and leaves the
+batches and params unchanged; it only adds device syncs.
+
+R15 freeze point. After each sigma, with N > 0, the script prints one line: where R15's actor early-stop rule would
+freeze on this curve, and which step's actor it would restore. Step mapping: one BC update here ~ one actor update
+in TD3+BC, which updates the actor every `policy_delay` = 2 agent steps. So R15's `actor_es_every` = 2_500 agent
+steps is a check every 1_250 BC updates (`r15_check_every`), and those points are always logged, since a 500-step
+grid alone would miss 1_250. The rule is td3bc's own `actor_es_update` (min_delta semantics, `ACTOR_ES_MIN_GAIN`),
+replayed with `R15_PATIENCE` = 4, the ruling's patience; the Config default 0 means off. Training does not stop here:
+the line says only where the agent would have frozen. The script's `bc_mse` (chunked, summed on the host) and the
+agent's `held_bc_mse` (one device mean) compute the same statistic but may differ in the last float bits.
+
 With `--save-dir`, every cell also writes `zz_sigma{s}_{step}.npz`: one torso-zz trace per eval episode
 (`ep0000`, ...) plus `score`. A different flip rule (e.g. `bcwm/eval/flips.py`) can then be applied by re-scoring,
 with no rerun.
@@ -63,7 +83,7 @@ import numpy as np
 import optax
 
 from bcwm.agent.latents import encode_episodes
-from bcwm.agent.td3bc import _pi, actor_input, init_train_state
+from bcwm.agent.td3bc import ACTOR_ES_MIN_GAIN, _pi, actor_es_init, actor_es_update, actor_input, init_train_state
 from bcwm.config import Config
 from bcwm.data.vd4rl import _AUTO, load_episodes, resolve_dir, split_episodes
 from bcwm.envs.dmc import make_env, normalized_score
@@ -77,6 +97,8 @@ DEFAULT_STEPS = (10_000, 25_000, 50_000, 100_000)
 CSV_FIELDS = ("task", "dataset", "seed", "arm", "feat_noise", "step", "n_episodes", "score", "flip_rate",
               "on_back_rate", "score_unflipped", "score_flipped", "n_unflipped", "bc_loss", "train_bc_mse",
               "held_bc_mse")
+CURVE_FIELDS = ("task", "dataset", "seed", "arm", "feat_noise", "step", "train_bc_mse", "held_bc_mse")
+R15_PATIENCE = 4  # R15's patience (checks); the Config default 0 is "off", so the summary uses the ruling's value
 
 
 class ZZRecorder:
@@ -153,6 +175,28 @@ def bc_mse(actor, action_dim: int, lat, chunk: int = 4096) -> float:
     return total / lat.action.size
 
 
+def r15_check_every(cfg: Config) -> int:
+    """R15's check interval in BC updates: one BC update ~ one actor update = `policy_delay` agent steps, so
+    `actor_es_every` agent steps (2_500) = `actor_es_every / policy_delay` BC updates (1_250)."""
+    if cfg.actor_es_every % cfg.policy_delay:
+        raise ValueError(f"actor_es_every {cfg.actor_es_every} is not a multiple of policy_delay {cfg.policy_delay}")
+    return cfg.actor_es_every // cfg.policy_delay
+
+
+def r15_freeze(steps, values, patience: int = R15_PATIENCE) -> dict:
+    """Replay a held-out BC-mse curve at R15 check points (`steps`, `values`) through td3bc's own `actor_es_update`
+    (the agent's rule, not a copy; the step stands in for the actor, so "best actor" is the best step). Returns
+    frozen_at (the check step that would freeze, or None), best_step / best_mse (what a freeze there restores, or
+    the best so far) and n_checks (checks run; none after a freeze)."""
+    es, frozen_at, n = actor_es_init(), None, 0
+    for step, mse in zip(steps, values):
+        n += 1
+        if actor_es_update(es, float(mse), step, patience):
+            frozen_at = step
+            break
+    return {"frozen_at": frozen_at, "best_step": es.best_actor, "best_mse": es.best, "n_checks": n}
+
+
 def feature_scales(cfg: Config, wm, held_eps, held_lat, key) -> dict:
     """Per-block scale of agent_feat (deter vs class probabilities): mean per-column std on `held_lat`, and the RMS
     of (re-encoded with `key` - `held_lat`) features, i.e. the posterior-sampling jitter the eval filter adds."""
@@ -167,7 +211,9 @@ def feature_scales(cfg: Config, wm, held_eps, held_lat, key) -> dict:
 
 
 def run_sigma(cfg: Config, args, wm, train_lat, held_lat, sigma: float, steps, eval_seed: int, env_factory):
-    """Train one BC actor at `sigma` up to max(steps), evaluating at each of `steps`. Returns the rows."""
+    """Train one BC actor at `sigma` up to max(steps), evaluating at each of `steps`. Returns (rows, curve): curve
+    rows are logged only with `args.held_every` > 0, at `curve_points`, and never touch the RNG, the batches or the
+    params (the BC mse is a pure function of the current actor)."""
     action_dim, n = train_lat.action.shape[-1], len(train_lat.action)
     key = jax.random.fold_in(jax.random.PRNGKey(args.seed), 7919)  # the same init and batches for every sigma
     state = init_train_state(cfg, key, train_lat.feat.shape[-1], action_dim)
@@ -175,11 +221,16 @@ def run_sigma(cfg: Config, args, wm, train_lat, held_lat, sigma: float, steps, e
     actor, opt = state.params.actor, tx.init(state.params.actor)
     feat, action = jnp.asarray(train_lat.feat), jnp.asarray(train_lat.action)
     k_loop = jax.random.fold_in(key, 1)
-    rows, done, loss_sum, loss_n = [], 0, 0.0, 0
+    rows, curve, done, loss_sum, loss_n = [], [], 0, 0.0, 0
+    points = curve_points(args.held_every, r15_check_every(cfg), steps) if args.held_every else set()
+    curve_row = lambda step, tr, ho: {"task": args.task, "dataset": args.dataset, "seed": args.seed, "arm": args.arm,
+                                      "feat_noise": sigma, "step": step, "train_bc_mse": tr, "held_bc_mse": ho}
     for target in steps:
         for i in range(done, target):
             actor, opt, loss = step_fn(actor, opt, feat, action, jax.random.fold_in(k_loop, i))
             loss_sum, loss_n = loss_sum + loss, loss_n + 1  # device-side adds: no per-step sync
+            if i + 1 in points and i + 1 != target:  # a checkpoint's curve row reuses the main row's values below
+                curve.append(curve_row(i + 1, bc_mse(actor, action_dim, train_lat), bc_mse(actor, action_dim, held_lat)))
         done = target
         params = state.params.replace(actor=actor)
         recorders = []
@@ -197,6 +248,8 @@ def run_sigma(cfg: Config, args, wm, train_lat, held_lat, sigma: float, steps, e
                "train_bc_mse": bc_mse(actor, action_dim, train_lat), "held_bc_mse": bc_mse(actor, action_dim, held_lat)}
         loss_sum, loss_n = 0.0, 0
         rows.append(row)
+        if target in points:
+            curve.append(curve_row(target, row["train_bc_mse"], row["held_bc_mse"]))
         print(f"sigma {sigma:<5g} step {target:>7}  score {row['score']:6.2f}  flip {row['flip_rate']:.2f} "
               f"(on back {row['on_back_rate']:.2f})  unflipped {row['score_unflipped']:6.2f}  "
               f"BC mse train {row['train_bc_mse']:.4f} held {row['held_bc_mse']:.4f}", flush=True)
@@ -206,7 +259,32 @@ def run_sigma(cfg: Config, args, wm, train_lat, held_lat, sigma: float, steps, e
                 pickle.dump(jax.device_get(params), f)
             np.savez(args.save_dir / f"zz_sigma{sigma:g}_{target:07d}.npz", score=np.asarray(scores),
                      **{f"ep{j:04d}": np.asarray(zz, np.float32) for j, zz in enumerate(recorders[0].episodes)})
-    return rows
+    return rows, curve
+
+
+def curve_points(held_every: int, check_every: int, steps) -> set:
+    """BC updates at which the curve is logged: every `held_every`, every R15 check point (`check_every`) and every
+    `--steps` checkpoint, up to max(steps); empty when `held_every` is 0 (off)."""
+    if held_every == 0:
+        return set()
+    last = max(steps)
+    return set(range(held_every, last + 1, held_every)) | set(range(check_every, last + 1, check_every)) | set(steps)
+
+
+def r15_summary(cfg: Config, sigma: float, curve) -> str:
+    """One line: where R15's rule would freeze on this sigma's curve (its R15 check points only)."""
+    every = r15_check_every(cfg)
+    pts = [(r["step"], r["held_bc_mse"]) for r in curve if r["feat_noise"] == sigma and r["step"] % every == 0]
+    head = (f"R15 rule (check every {every} BC updates = {cfg.actor_es_every} agent steps, patience {R15_PATIENCE}, "
+            f"min gain {ACTOR_ES_MIN_GAIN:.0%}), sigma {sigma:g}: ")
+    if not pts:
+        return head + "no check point reached"
+    res = r15_freeze([s for s, _ in pts], [v for _, v in pts])
+    restore = f"BC step {res['best_step']} (held mse {res['best_mse']:.4f})"
+    if res["frozen_at"] is None:
+        return head + f"no freeze by BC step {pts[-1][0]} ({res['n_checks']} checks); best so far {restore}"
+    return (head + f"freezes at BC step {res['frozen_at']} (~agent step {res['frozen_at'] * cfg.policy_delay}, "
+            f"check {res['n_checks']}), restoring {restore}")
 
 
 def main(argv=None, env_factory=make_env) -> int:
@@ -224,6 +302,9 @@ def main(argv=None, env_factory=make_env) -> int:
     ap.add_argument("--flip-zz", type=float, default=0.5, help="tail-median torso zz below this = flipped")
     ap.add_argument("--save-dir", type=Path, help="also save here, at every checkpoint, the actor params (bc_sigma*.pkl) and the "
                                                     "per-episode torso-zz traces (zz_sigma{s}_{step}.npz)")
+    ap.add_argument("--held-every", type=int, default=0,
+                    help="also log train / held-out BC mse every N BC updates (and at R15 check points and every "
+                         "--steps checkpoint) to {csv stem}.curve.csv; 0 = off (default)")
     ap.add_argument("--ledger", type=Path, help="record the wall-clock GPU-hours to this cost ledger")
     ap.add_argument("--tiny", action="store_true", help="Config.tiny() and no episode-length check")
     args = ap.parse_args(argv)
@@ -231,6 +312,8 @@ def main(argv=None, env_factory=make_env) -> int:
         ap.error("--feat-noise values must be >= 0")
     if any(s < 1 for s in args.steps) or args.eval_episodes < 1:
         ap.error("--steps and --eval-episodes must be >= 1")
+    if args.held_every < 0:
+        ap.error("--held-every must be >= 0")
     steps = sorted(set(args.steps))
 
     t0 = time.perf_counter()
@@ -257,14 +340,15 @@ def main(argv=None, env_factory=make_env) -> int:
     print("feature scales (held-out): " + ", ".join(f"{k} {v:.4g}" for k, v in scales.items()), flush=True)
 
     eval_seed = args.seed * 1000 + 999  # one seed for every cell: paired initial states
-    rows = []
+    rows, curve = [], []
     try:
         for sigma in args.feat_noise:
-            rows += run_sigma(cfg, args, wm, train_lat, held_lat, sigma, steps, eval_seed, env_factory)
-            with open(args.csv, "w", newline="") as f:  # rewritten after every sigma: partial results survive
-                w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
-                w.writeheader()
-                w.writerows(rows)
+            new_rows, new_curve = run_sigma(cfg, args, wm, train_lat, held_lat, sigma, steps, eval_seed, env_factory)
+            rows, curve = rows + new_rows, curve + new_curve
+            _write_csv(args.csv, CSV_FIELDS, rows)  # rewritten after every sigma: partial results survive
+            if args.held_every > 0:
+                _write_csv(args.csv.with_suffix(".curve.csv"), CURVE_FIELDS, curve)
+                print(r15_summary(cfg, sigma, curve), flush=True)
     finally:
         hours = (time.perf_counter() - t0) / 3600.0
         print(f"wall clock {hours:.3f} h")
@@ -272,6 +356,13 @@ def main(argv=None, env_factory=make_env) -> int:
             CostLedger(args.ledger).record(f"{args.task}-{args.dataset}-s{args.seed}-bc_frozen_latents",
                                            "bc_frozen_latents", hours, cfg.gpu_usd_per_hour)
     return 0
+
+
+def _write_csv(path: Path, fields, rows) -> None:
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        w.writerows(rows)
 
 
 if __name__ == "__main__":

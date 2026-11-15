@@ -55,6 +55,7 @@ Confidence: **high** that flips are absorbing, and that recoveries are absent fr
 2. **Actor early stop / regularisation.** Freeze the actor (or decay `agent_lr` to 0 for the actor only) after a fixed step count chosen from the BC-on-frozen-latents curve, or add weight decay.
    - Cheaper to reason about, but the stopping step is a tuned hyperparameter, so it needs its own ruling.
    - It is likewise an `agent`-group field, with the same cache impact as fix 1.
+   - **Implemented as R15** (held-out BC mse with patience, not a fixed step). On the BC-only curve, its replay freezes at 7.5k BC updates and restores the 2.5k actor (§7).
 3. **Not a fix, but needed either way: an eval-side flip metric.** impl-b is adding it (`bcwm/eval/flips.py`, torso `zz`).
    - With a 10-episode final eval and an absorbing 13-21% failure mode, the final score is noise-dominated. Report the flip rate and the unflipped mean alongside the return.
    - Note that the dataset's stuck pose is near-vertical (zz ≈ 0.07 at `rooty` = -1.5), so a `zz < 0` rule can label a cheetah stuck on its haunches as unflipped.
@@ -121,3 +122,48 @@ Reading:
   - Fix 2 (actor early stop) is consistent with the σ = 0 curve. The best flip rate and score are at the earliest checkpoint, 10k. But 10k is only the earliest point measured; the true optimum may be earlier.
   - The full-confirmation TD3+BC run (§5) was conditioned on fix 1 helping, so it should not run as written.
 - **Not done.** No second seed. Episodes were not re-scored on the `bcwm.eval.flips` rule, though the saved traces allow it without a rerun. The within-σ = 0 trend is the only overfitting evidence, and it is one seed.
+- **Followed up in §7 (G1).** A held-out curve below 10k, plus the R15 early-stop replay on it.
+
+## 7. Results: G1, held-out curve below 10k and the R15 replay (2026-11-15)
+
+G1 of `docs/superpowers/plans/2026-11-15-actor-early-stop.md`. The question: does the held-out BC mse minimum line up with the flip rate below 10k BC updates, and where would R15's early-stop rule freeze on that curve?
+
+**Setup and cost (as reported by the lead; not checkable locally).** Pod `danan94g4uz5db` (RTX 4090, Secure Cloud, EU-RO-1, $0.89/h), created 22:42:27Z and deleted 22:51:29Z (~9 min, ~$0.13). Code at `gpu-run-2` @ `4737e04` (bundle SHA-256 `bf97e20d…29a16d`). The command was run A's (§6), with `--feat-noise 0 --steps 1000 2500 5000 10000 20000 --eval-episodes 30 --held-every 500`. The billing read before launch put spend at $23.50, so ~$23.64 of the $25 cap.
+
+The log (`runs/bc_g1/s0.log`) confirms commit `4737e049…`, jax 0.10.2 on a CUDA device, the same cached s0 `ours` world model as run A (`cheetah_run-medium-s0-28acc9e2d3-0688a586ef-v35913f`, 80,000 train / 9,000 held-out transitions), and a script wall clock of 0.092 h. The CSV, curve, feature scales and log were copied to `runs/bc_g1/` (`s0.csv`, `s0.curve.csv`, `s0.scales.json`, `s0.log`). The checkpoints and zz traces (38 MB) exist only on the volume, at `/workspace/runs/bc_g1`.
+
+The flip rule is §6's: tail-median torso zz < 0.5 over the last 50 steps. There are 30 eval episodes per cell, 1 seed, and σ = 0 only.
+
+| BC steps | Score | Flip rate | On back | Unflipped score (n) | Flipped score | Train BC mse | Held-out BC mse |
+|---|---|---|---|---|---|---|---|
+| 1k | 39.8 | 0.43 (13/30) | 0.43 | 47.2 (17) | 30.2 | 0.0403 | 0.0453 |
+| 2.5k | 49.4 | 0.03 (1/30) | 0.00 | 49.5 (29) | 47.9 | 0.0336 | 0.0432 |
+| 5k | 50.4 | 0.00 | 0.00 | 50.4 (30) | — | 0.0286 | 0.0440 |
+| 10k | 51.7 | 0.00 | 0.00 | 51.7 (30) | — | 0.0212 | 0.0482 |
+| 20k | 49.5 | 0.07 (2/30) | 0.07 | 51.2 (28) | 25.6 | 0.0132 | 0.0560 |
+
+**Held-out curve** (`s0.curve.csv`, 48 points every 500 updates plus the R15 check points). Train mse falls near-monotonically, 0.0444 → 0.0132, with small upticks at 3,750, 8,750, 12,000 and 18,000-19,000. Held-out mse falls to its minimum, **0.0428 at 2k**, stays flat to ~3k (0.0432 at 2.5k, 0.0432 at 3k), then rises roughly monotonically to **0.0560 at 20k**.
+
+| BC steps | 500 | 1k | 2k | 3k | 4k | 6k | 8k | 10k | 12k | 15k | 20k |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Held-out mse | 0.0477 | 0.0453 | **0.0428** | 0.0432 | 0.0443 | 0.0450 | 0.0469 | 0.0482 | 0.0514 | 0.0532 | 0.0560 |
+
+**R15 replay.** One BC update ≈ one actor update = 2 agent steps (`policy_delay`), so R15's check every 2,500 agent steps is every 1,250 BC updates. The replay uses patience 4 and a 1% min gain, through `td3bc.actor_es_update`. The check points and their held-out mse:
+
+| Check | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|
+| BC step | 1,250 | 2,500 | 3,750 | 5,000 | 6,250 | 7,500 |
+| Held-out mse | 0.04428 | 0.04320 | 0.04381 | 0.04405 | 0.04493 | 0.04677 |
+| Rule | reference | −2.4% vs ref: reset, best | fail 1 | fail 2 | fail 3 | fail 4 → **freeze** |
+
+It freezes at BC step 7,500 (~agent step 15,000, check 6) and restores the 2.5k actor (held-out mse 0.0432), matching the script's logged summary. The true curve minimum (2k, 0.0428) is not a check point. The restored 2.5k point is within 1.1% of it.
+
+**Eval sensitivity: near-identical actors, same eval seed, different flip counts.** G1's 10k actor and run A's σ = 0 10k actor come from the same training by construction. `run_sigma` keys init and batches as `fold_in(PRNGKey(seed), 7919)` and `fold_in(k_loop, i)` in both `4a6db1c` (run A) and `4737e04` (G1). The BC step, the actor net and `init_train_state` did not change between the two commits, and both evaluate with the same paired eval seed (`seed * 1000 + 999`), so both start from the same initial states and use the same filter keys.
+
+Their BC errors agree to 4-5 significant digits (train 0.021170 vs 0.021169, relative difference 3.6e-5; held-out 0.048222 vs 0.048230, 1.6e-4) but are not bit-identical. That is presumably GPU float nondeterminism across runs; the cause was not isolated. Yet G1's actor flipped 0/30 (score 51.7) and run A's 2/30 (50.0); Fisher exact p = 0.49 (0.4915). So a perturbation far below anything training controls moves the flip count by ~2/30, and flip-rate differences of that size are noise at 30 episodes. It is not "different eval randomness": the eval randomness was the same. Presumably the dynamics amplify tiny action differences into different episodes; that mechanism is untested.
+
+Reading:
+
+- **The low-flip window starts at the held-out minimum and extends past it.** Flips are frequent at 1k (13/30, underfit) and near zero from 2.5k to 10k (1, 0, 0 of 30). That window starts at the held-out minimum (2-3k) and extends well past it while held-out mse rises ~13% (0.0428 → 0.0482 at 10k). Flips reappear only by 20k (2/30), at ~30% above the minimum. So the curve does not show that the minimum marks where flips stop; on this curve, flips return only after a substantial rise. With run A's 25k-100k cells (§6: 5-7/30 flips as held-out mse reaches 0.059-0.072), that is one consistent within-σ = 0 picture: a held-out-mse valley with a low-flip window, at one seed.
+- **R15 picks a point inside the good window and does not stop too early.** Its freeze at BC 7.5k is conservative: it restores an actor from the start of the window (2.5k), not from the window's end. It restores the 2.5k actor (1/30 flips, 49.4; that one flip is not on its back and scores 47.9). It does not keep the 1k actor (13/30). The best score here is 10k (51.7), which is past the restored point but differs from 2.5k by ~2 points at 0-1 flips, within the noise shown above.
+- **Caveats.** This is BC only, not TD3+BC: the agent's actor also carries the Q term, so its held-out curve and freeze step will differ. As the plan says, the replayed freeze step is an estimate for choosing patience and the interval, not the agent's own freeze step. One seed; 30 episodes (and ±2/30 is noise, above); σ = 0 only. The flip rule is §6's, not `bcwm.eval.flips`'.

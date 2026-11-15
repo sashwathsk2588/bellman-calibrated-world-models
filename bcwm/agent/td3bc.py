@@ -51,8 +51,9 @@ refit. Its keys come from `fold_in(k_refit, step)` and it never draws from the s
 
 Actor early stopping (R15 in docs/superpowers/plans/2026-10-23-bcwm-plan2-rulings.md; fix 2 of the cheetah-flips
 findings): every `actor_es_every` agent steps `train_agent` computes the actor's noise-free BC mse on the held-out
-latents (`held_bc_mse` on `held_lat`, offline data only). A lower mse becomes the best and its actor is kept; only a
-relative gain of at least `ACTOR_ES_MIN_GAIN` (1%) resets the count of failing checks. After `actor_es_patience`
+latents (`held_bc_mse` on `held_lat`, offline data only). min_delta semantics: any lower mse becomes the best and its
+actor is kept (the one restored), while a separate patience reference moves only on a relative gain of at least
+`ACTOR_ES_MIN_GAIN` (1%) over it, which also resets the count of failing checks. After `actor_es_patience`
 failing checks the best actor is restored into both `actor` and `actor_targ` (so the critic's TD target evaluates the
 deployed policy) and the actor is frozen: `train_step`'s traced `actor_live` goes False, which stops the actor, its
 target and the actor Adam state, while the critic and its target keep training. Patience 0 (the default) never
@@ -230,7 +231,8 @@ def train_step(state: TrainState, wm: WMParams, real: RealBatch, start, signal, 
 
     `actor_live` is a traced bool (pass `jnp.bool_`, so both values share one compile): False (the actor is frozen
     by early stopping) keeps the actor, `actor_targ` and the actor Adam state as they are, while the critic and its
-    Polyak target still update on their `policy_delay` steps."""
+    Polyak target still update on their `policy_delay` steps. The `True` default exists only for backward-compatible
+    callers; `train_agent` always passes a `jnp.bool_`. An omitted argument may compile as a separate jit entry."""
     p = state.params
     k_noise, k_img = jax.random.split(key)
     y = real_td_target(p, real, k_noise, cfg)
@@ -397,17 +399,21 @@ def _validate(arm: ArmSpec, support, ens):
 
 # --------------------------------------------------------------------------- training loop
 def _early_stop_check(cfg: Config, es, state: TrainState, done: int, held_feat, held_action) -> TrainState:
-    """One actor early-stop check at agent step `done` (R15), updating `es` in place. A lower held-out BC mse
-    becomes the best (its actor is kept); only a gain of at least ACTOR_ES_MIN_GAIN (relative) resets the count of
-    failing checks. At `actor_es_patience` failing checks (0 = never) the best actor is restored into `actor` and
+    """One actor early-stop check at agent step `done` (R15), updating `es` in place. min_delta semantics, with two
+    quantities: the best actor and its mse follow any lower mse (that actor is the one restored), while the patience
+    reference `es.ref` moves only on a relative gain of at least ACTOR_ES_MIN_GAIN over it, which also resets the
+    count of failing checks. So a steady sub-1% creep accumulates against a fixed reference instead of freezing an
+    improving actor. At `actor_es_patience` failing checks (0 = never) the best actor is restored into `actor` and
     `actor_targ` and `es.live` turns False, so `train_step` stops the actor side from then on."""
     p = state.params
     mse = float(held_bc_mse(p.actor, p.action_dim, held_feat, held_action))
     es.last = (done, mse)
-    gain = mse < es.best * (1.0 - ACTOR_ES_MIN_GAIN)
     if mse < es.best:
         es.best, es.best_actor = mse, p.actor
-    es.bad = 0 if gain else es.bad + 1
+    if mse < es.ref * (1.0 - ACTOR_ES_MIN_GAIN):
+        es.ref, es.bad = mse, 0
+    else:
+        es.bad += 1
     if cfg.actor_es_patience > 0 and es.bad >= cfg.actor_es_patience:
         es.frozen_at, es.live = done, jnp.bool_(False)
         log.info("actor early stop at step %d: restoring the best actor (held-out BC mse %.5f)", done, es.best)
@@ -433,7 +439,11 @@ def train_agent(cfg: Config, arm: ArmSpec, wm: WMParams, train_eps: list[dict], 
     `device_bytes` caps a device copy of `train_lat` (default `device_budget()`; None keeps it on the
     host). When the copy fits, the per-step real batch and start states are gathered from it with the
     same `rng` draws in the same order, so batches are identical to the host path. Refits, re-matches
-    and diagnostics always use the host `LatentData`."""
+    and diagnostics always use the host `LatentData`.
+
+    The actor early-stop check (R15) always copies `held_lat.feat` and `held_lat.action` to the device once, about
+    |held| x feat_dim x 4 B (~55 MB at full size). That copy is outside `device_bytes` and happens even when
+    `device_bytes` is None."""
     _validate(arm, support, ens)
     if cfg.actor_es_every <= 0 or cfg.actor_es_patience < 0:
         raise ValueError(f"need actor_es_every > 0 and actor_es_patience >= 0, got {cfg.actor_es_every!r} / "
@@ -457,7 +467,8 @@ def train_agent(cfg: Config, arm: ArmSpec, wm: WMParams, train_eps: list[dict], 
     sums, n_steps, n_img = {}, 0, 0
     # actor early stopping (R15): no RNG, so the real-batch / imagination streams are the same at any patience
     held_feat, held_action = jnp.asarray(held_lat.feat), jnp.asarray(held_lat.action)
-    es = SimpleNamespace(best=math.inf, best_actor=None, bad=0, frozen_at=-1, live=jnp.bool_(True), last=None)
+    es = SimpleNamespace(best=math.inf, best_actor=None, ref=math.inf, bad=0, frozen_at=-1, live=jnp.bool_(True),
+                         last=None)
     for i in range(cfg.agent_steps):
         imagine = i >= cfg.warmup_steps
         if imagine and (i - cfg.warmup_steps) % cfg.refit_every == 0:

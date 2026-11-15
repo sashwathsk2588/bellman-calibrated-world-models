@@ -789,6 +789,45 @@ def test_rising_held_mse_freezes_at_the_expected_step_and_restores_the_best_acto
     assert _leaves_equal(out, seen[-1][1])
 
 
+def test_sub_threshold_creep_counts_patience_from_the_last_real_gain_and_restores_the_lowest(world, monkeypatch):
+    """min_delta semantics: the patience reference moves only on a >= 1% gain over it, while the best actor follows
+    any lower mse. Checks at 2..10, patience 2: 1.0 (ref); 0.991 (-0.9% vs ref: count 1); 0.982 (-1.8% vs ref 1.0:
+    reset, ref 0.982); 0.975 (-0.7%: count 1, new best); 0.976 (count 2) -> freeze at 10, restoring the 0.975 actor.
+    Moving the 1% target with every sub-1% gain would instead freeze at 6, while the actor was still improving."""
+    values, actors = iter([1.0, 0.991, 0.982, 0.975, 0.976]), []
+
+    def fake(actor, action_dim, feat, action):
+        actors.append(actor)
+        return jnp.float32(next(values))
+
+    monkeypatch.setattr(td3bc, "held_bc_mse", fake)
+    _, seen = _run_es(world, _es_cfg(world, actor_es_patience=2))
+    assert len(actors) == 5
+    for _, p, c in seen:
+        assert c.metrics["actor_frozen_at"] == 10.0
+        assert c.metrics["actor_es_best"] == pytest.approx(0.975)
+        assert _leaves_equal(p.actor, actors[3]) and _leaves_equal(p.actor_targ, actors[3])
+    assert not _leaves_equal(actors[3], actors[4])
+
+
+def test_zero_patience_checks_are_inert(world):
+    """Patience 0 with a check every 2 steps vs the same run with no check at all (actor_es_every > agent_steps):
+    the same params and the same checkpoint metrics, apart from the early-stop diagnostic keys."""
+    runs = [_run_es(world, _es_cfg(world)), _run_es(world, replace(_es_cfg(world), actor_es_every=1_000))]
+    (out_a, seen_a), (out_b, seen_b) = runs
+    assert _leaves_equal(out_a, out_b)
+    assert [s for s, _, _ in seen_a] == [s for s, _, _ in seen_b] == [10, 20]
+    for (_, pa, ca), (_, pb, cb) in zip(seen_a, seen_b):
+        assert _leaves_equal(pa, pb)
+        strip = lambda m: {k: v for k, v in m.items() if k not in _ES_KEYS}
+        assert strip(ca.metrics) == strip(cb.metrics)
+        assert (ca.head, ca.calib, ca.threshold, ca.mean_len, ca.zero_len_frac) == \
+               (cb.head, cb.calib, cb.threshold, cb.mean_len, cb.zero_len_frac)
+        assert ca.metrics["actor_held_bc_mse"] == pytest.approx(cb.metrics["actor_held_bc_mse"], rel=1e-6)
+    assert math.isnan(seen_b[0][2].metrics["actor_es_best"])  # no check ran yet: NaN
+    assert not math.isnan(seen_a[0][2].metrics["actor_es_best"])
+
+
 def test_zero_patience_never_freezes_on_a_rising_held_mse(world, monkeypatch):
     values = iter(np.arange(1.0, 100.0))
     monkeypatch.setattr(td3bc, "held_bc_mse", lambda actor, action_dim, feat, action: jnp.float32(next(values)))

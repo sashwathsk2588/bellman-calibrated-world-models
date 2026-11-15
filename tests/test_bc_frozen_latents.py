@@ -160,3 +160,69 @@ def test_refuses_to_build_a_missing_world_model(tmp_path, capsys):
 def test_rejects_negative_noise(root):
     with pytest.raises(SystemExit):
         _script().main(_argv(root, "--feat-noise", "-0.1"))
+
+
+# --------------------------------------------------------------------------- held-out curve (G1) and R15 freeze point
+def test_held_every_logs_a_curve_without_changing_training(root, capsys):
+    """--held-every 2 writes {stem}.curve.csv at every 2nd BC update, every R15 check point and every --steps
+    checkpoint, and leaves the main CSV rows and the saved actor params identical to --held-every 0."""
+    mod = _script()
+    out = {}
+    for every in (0, 2):
+        d = root / f"out{every}"
+        argv = _argv(root, "--feat-noise", "0", "0.3", "--steps", "3", "6", "--eval-episodes", "2",
+                     "--save-dir", str(d / "actors"), "--held-every", str(every))
+        argv[argv.index("--csv") + 1] = str(d / "bc.csv")
+        assert mod.main(argv, env_factory=ZZFakeEnv) == 0, capsys.readouterr().out
+        with open(d / "bc.csv") as f:
+            rows = list(csv.DictReader(f))
+        params = {p.name: p.read_bytes() for p in sorted((d / "actors").glob("bc_sigma*.pkl"))}
+        out[every] = (rows, params, d)
+    assert out[0][0] == out[2][0]  # main CSV rows, every column
+    assert out[0][1] == out[2][1] and len(out[0][1]) == 4  # actor params at every checkpoint, bit for bit
+    assert not (out[0][2] / "bc.curve.csv").exists()  # --held-every 0: no curve file, behaviour unchanged
+    with open(out[2][2] / "bc.curve.csv") as f:
+        curve = list(csv.DictReader(f))
+    assert list(curve[0]) == list(mod.CURVE_FIELDS) == ["task", "dataset", "seed", "arm", "feat_noise", "step",
+                                                        "train_bc_mse", "held_bc_mse"]
+    es_every = Config.tiny().actor_es_every // Config.tiny().policy_delay  # R15 check points, in BC updates
+    want = sorted({s for s in range(1, 7) if s % 2 == 0 or s % es_every == 0} | {3, 6})
+    for sigma in ("0.0", "0.3"):
+        assert [int(r["step"]) for r in curve if r["feat_noise"] == sigma] == want
+    main_rows = {(r["feat_noise"], r["step"]): r for r in out[2][0]}
+    for r in curve:  # the same function and latents as the main CSV columns
+        assert all(np.isfinite(float(r[k])) and float(r[k]) >= 0 for k in ("train_bc_mse", "held_bc_mse"))
+        if (r["feat_noise"], r["step"]) in main_rows:
+            m = main_rows[(r["feat_noise"], r["step"])]
+            assert (r["train_bc_mse"], r["held_bc_mse"]) == (m["train_bc_mse"], m["held_bc_mse"])
+    assert "R15" in capsys.readouterr().out  # the freeze-point summary is printed per sigma
+
+
+def test_rejects_negative_held_every(root, capsys):
+    with pytest.raises(SystemExit):
+        _script().main(_argv(root, "--held-every", "-1"))
+    assert "--held-every must be >= 0" in capsys.readouterr().err  # the option exists; the value is rejected
+
+
+@pytest.mark.parametrize("values, patience, frozen_idx, best_idx", [
+    ([1.0, 0.5, 0.498, 0.7], 2, 3, 2),             # test_td3bc's rising sequence: freeze at the 4th check
+    ([1.0, 0.991, 0.982, 0.975, 0.976], 2, 4, 3),  # test_td3bc's sub-1% creep: freeze at the 5th check
+    ([1.0, 0.9, 0.8, 0.7], 2, None, 3),            # always improving: no freeze, best is the last
+])
+def test_r15_freeze_point_reuses_the_agent_rule(values, patience, frozen_idx, best_idx):
+    """`r15_freeze` replays a held-out curve through td3bc's own early-stop update (the agent's rule, not a copy)."""
+    mod = _script()
+    steps = [1_250 * (k + 1) for k in range(len(values))]
+    res = mod.r15_freeze(steps, values, patience)
+    assert res["frozen_at"] == (None if frozen_idx is None else steps[frozen_idx])
+    assert res["best_step"] == steps[best_idx] and res["best_mse"] == pytest.approx(values[best_idx])
+    assert res["n_checks"] == (len(values) if frozen_idx is None else frozen_idx + 1)
+
+
+def test_r15_freeze_uses_td3bc_constants_and_update():
+    import bcwm.agent.td3bc as td3bc
+    mod = _script()
+    assert mod.actor_es_update is td3bc.actor_es_update and mod.ACTOR_ES_MIN_GAIN is td3bc.ACTOR_ES_MIN_GAIN
+    d = Config.default()
+    assert mod.r15_check_every(d) == d.actor_es_every // d.policy_delay == 1_250
+    assert mod.R15_PATIENCE == 4

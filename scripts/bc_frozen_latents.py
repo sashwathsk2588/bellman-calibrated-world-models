@@ -315,9 +315,14 @@ def main(argv=None, env_factory=make_env) -> int:
     if args.held_every < 0:
         ap.error("--held-every must be >= 0")
     steps = sorted(set(args.steps))
+    cfg = Config.tiny() if args.tiny else Config.default()
+    if args.held_every > 0:  # the R15 check interval, validated before any world model or data is loaded
+        try:
+            r15_check_every(cfg)
+        except ValueError as e:
+            ap.error(str(e))
 
     t0 = time.perf_counter()
-    cfg = Config.tiny() if args.tiny else Config.default()
     key = cache_keys(cfg, args.arm, args.task, args.dataset, args.seed)["world_model"]
     path = ArtifactCache(args.cache_root).path("world_model", key)
     if not path.is_file():

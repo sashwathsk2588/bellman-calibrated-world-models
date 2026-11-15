@@ -63,4 +63,5 @@ Out of scope: GPU work; changing the default patience away from 0.
 ## GPU validation (author-launched; not orchestrated)
 
 - **G1:** `bc_frozen_latents.py` at σ = 0, steps {1k, 2.5k, 5k, 10k, 20k}, with held-out mse every 500 steps. ~$0.25.
+  - The freeze step the script replays (`--held-every`, R15 rule at patience 4) comes from the BC-only curve. It is an estimate for choosing patience and the check interval, not the TD3+BC agent's own freeze step, because the agent's actor is also trained on the Q term and so has a different held-out curve.
 - **G2:** one `ours` arm, seed 0, with early stopping on. ~$3.7 at $0.89/h; needs the cap raised to ~$29.

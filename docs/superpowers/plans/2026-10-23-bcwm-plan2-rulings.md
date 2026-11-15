@@ -99,6 +99,28 @@ These are decisions the controller made on the author's behalf while running Pla
     - **Open, undecided by the author.** Whether "all arms freeze at about the same step" counts as a valid result or as a sign that early stopping has erased the comparison.
     - **Cost if wrong.** A headline result that reflects early stopping rather than the Bellman-calibrated signal. The per-arm freeze steps make this visible rather than silent.
   - **Evidence strength.** The case for early stopping is one trend at one seed: at σ = 0 the flip rate rose 2/30 → 7/30 (10k vs 100k), Fisher p ≈ 0.15, with 95% CIs of 1-22% and 10-42%. It is supportive, not established. This is why the `Config` default stays off and the plan validates on GPU (G1, G2) before any default changes.
+  - **Implementation decisions** (Phase 1, `bcwm/agent/td3bc.py`; not covered above, approved in review).
+    - **Best vs patience reference (min_delta semantics).** Two quantities are tracked. The best actor and its mse follow *any* lower mse, and that actor is the one restored. A separate patience reference moves only on a gain of at least `ACTOR_ES_MIN_GAIN` over the reference, and that gain resets the count of failing checks.
+      - **Why.** If the 1% target moved with every sub-1% gain, a steady 0.9%-per-check creep would freeze an actor that is still improving. With a fixed reference, cumulative gains count. Restoring the true best keeps the lowest-mse actor even when its own gain was under 1%.
+      - **Cost if wrong.** A slow creep delays the freeze, because each 1% of cumulative gain resets the count. The restored actor can be a later one than the one at the last reset.
+    - **Checks run at patience 0.** They act as a diagnostic: the mse is logged, nothing freezes, and no RNG is drawn.
+      - **Why.** Every run then logs the held-out BC curve, at the cost of one batched forward pass per `actor_es_every` steps. Pinned inert: a patience-0 run with checks equals a run with none, apart from the diagnostic keys.
+      - **Cost if wrong.** The negligible compute. "Off" means "never freezes", not "never measures".
+    - **Checkpoint mse source.** It reuses the check from the same step if one ran. Once frozen it is `actor_es_best`, because the frozen actor is the best one. Otherwise it is computed fresh.
+      - **Why.** No duplicate forward pass, and a deterministic value once frozen.
+      - **Cost if wrong.** None to training. Only the reported value's provenance changes.
+    - **`actor_es_best` is NaN before the first check.** It appears in a row as null, listed in `nonfinite`.
+      - **Why.** No check means no best. A sentinel number would read as a measurement.
+      - **Cost if wrong.** A null column. It does not occur at the default or tiny settings, where `ckpt_every` is a multiple of `actor_es_every`.
+    - **`held_lat` device copy.** `held_lat.feat` and `.action` are copied to the device once, about |held| × feat_dim × 4 B (~55 MB at full size). The copy is outside `device_bytes` and happens even when that is None.
+      - **Why.** It avoids a host-to-device transfer of the held-out set at every check.
+      - **Cost if wrong.** The extra device memory, which would matter only on a GPU already at its `device_budget()` limit.
+    - **`ValueError` on bad settings.** Raised for `actor_es_every` ≤ 0 or `actor_es_patience` < 0.
+      - **Why.** A modulo by zero, or a negative patience, would otherwise fail obscurely or silently mean "off".
+      - **Cost if wrong.** None. Loud failure before any training.
+    - **Actor Adam state kept at freeze.** It is not reset, and the actor is never unfrozen.
+      - **Why.** A frozen actor never reads its optimiser state again, so keeping it is the smallest change and stays bit-checkable.
+      - **Cost if wrong.** Unfreezing (not implemented) would resume with stale moments, and would need its own ruling.
 
 ## Deferred minors left in place (from the final review's triage)
 These are recorded so they are not lost. None blocks a correct pilot.

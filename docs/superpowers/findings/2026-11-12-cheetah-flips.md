@@ -56,6 +56,7 @@ Confidence: **high** that flips are absorbing, and that recoveries are absent fr
    - Cheaper to reason about, but the stopping step is a tuned hyperparameter, so it needs its own ruling.
    - It is likewise an `agent`-group field, with the same cache impact as fix 1.
    - **Implemented as R15** (held-out BC mse with patience, not a fixed step). On the BC-only curve, its replay freezes at 7.5k BC updates and restores the 2.5k actor (§7).
+   - **In the full agent (G2, §8):** `ours` froze at agent step 15k as predicted; that one fixed actor had 2-3/30 flips (rows' rule) and scores 50.6-53.2 at four eval seeds, but frozen that early, `ours` ≈ BC.
 3. **Not a fix, but needed either way: an eval-side flip metric.** impl-b is adding it (`bcwm/eval/flips.py`, torso `zz`).
    - With a 10-episode final eval and an absorbing 13-21% failure mode, the final score is noise-dominated. Report the flip rate and the unflipped mean alongside the return.
    - Note that the dataset's stuck pose is near-vertical (zz ≈ 0.07 at `rooty` = -1.5), so a `zz < 0` rule can label a cheetah stuck on its haunches as unflipped.
@@ -167,3 +168,60 @@ Reading:
 - **The low-flip window starts at the held-out minimum and extends past it.** Flips are frequent at 1k (13/30, underfit) and near zero from 2.5k to 10k (1, 0, 0 of 30). That window starts at the held-out minimum (2-3k) and extends well past it while held-out mse rises ~13% (0.0428 → 0.0482 at 10k). Flips reappear only by 20k (2/30), at ~30% above the minimum. So the curve does not show that the minimum marks where flips stop; on this curve, flips return only after a substantial rise. With run A's 25k-100k cells (§6: 5-7/30 flips as held-out mse reaches 0.059-0.072), that is one consistent within-σ = 0 picture: a held-out-mse valley with a low-flip window, at one seed.
 - **R15 picks a point inside the good window and does not stop too early.** Its freeze at BC 7.5k is conservative: it restores an actor from the start of the window (2.5k), not from the window's end. It restores the 2.5k actor (1/30 flips, 49.4; that one flip is not on its back and scores 47.9). It does not keep the 1k actor (13/30). The best score here is 10k (51.7), which is past the restored point but differs from 2.5k by ~2 points at 0-1 flips, within the noise shown above.
 - **Caveats.** This is BC only, not TD3+BC: the agent's actor also carries the Q term, so its held-out curve and freeze step will differ. As the plan says, the replayed freeze step is an estimate for choosing patience and the interval, not the agent's own freeze step. One seed; 30 episodes (and ±2/30 is noise, above); σ = 0 only. The flip rule is §6's, not `bcwm.eval.flips`'.
+- **Followed up in §8 (G2).** The full `ours` agent with R15 early stopping on.
+
+## 8. Results: G2, the `ours` arm with actor early stopping (2026-11-16)
+
+G2 of `docs/superpowers/plans/2026-11-15-actor-early-stop.md`. The question: with R15 on (patience 4), does the TD3+BC `ours` agent freeze early, and does that remove the late flip rise?
+
+**Setup and cost (as reported by the lead; not checkable locally).** Pod `y2ifobyoat0cuy`: A100 SXM 80 GB, Secure Cloud, EU-RO-1, $2.19/h. No RTX 4090 was available, and a retry loop got the A100 on its first try. Created 23:32:00Z, deleted 00:26:18Z (~54 min, ~$1.98). Total spend ~$25.6 of the $26 cap. Code `gpu-run-2` @ `4737e04` (bundle `bf97e20d…`). Command:
+
+    scripts/run_arm.py --arm ours --task cheetah_run --dataset medium --seed 0 --data-root /data/vd4rl \
+        --cache-root /cache --out /workspace/runs/g2/ours-s0 --ledger /workspace/runs/ledger.csv \
+        --override actor_es_patience=4 --override agent_steps=100000 --override eval_episodes=30
+
+The checkpoints (54 MB) exist only on the volume.
+
+**Checked locally** (`runs/g2/`: `summary.json`, `g2.log`, `ours-s0/metrics.jsonl`, `flips.json`, `flips.md`):
+- The log has commit `4737e049…` and jax 0.10.2 on a CUDA device.
+- Every row's `config_stamp` starts with agent hash `7213a3d0eb`.
+- `gpu_hours_by_phase`: world model 2.8e-5 h (~0.1 s), so the cached world model was loaded, not trained; support 0.0048 h (~17 s); agent 0.845 h.
+- The launcher's override warning ("new cache keys, so this run is NOT comparable with default-size runs") is its generic message. The overridden fields are `agent`- and `eval`-group, which `cache_keys()` does not use (R15), so no cache key changed. Whether the support index was loaded or rebuilt in those 17 s is not logged.
+- Eval: 30 episodes per checkpoint (`n_eval_episodes`). The flip rule is `bcwm.eval.flips`' (`flip_rule`: torso zz median < 0.3 over the last 100 steps; `flip_source` torso). That is **not** §6/§7's rule (< 0.5 over the last 50), so G2's flip counts are not directly comparable with run A or G1.
+
+| Agent step | Score | Flips | Gap | `actor_frozen_at` | `actor_held_bc_mse` | `mean_len` | `zero_len_frac` |
+|---|---|---|---|---|---|---|---|
+| 25k | 52.4 | 2/30 | -23.07 | 15,000 | 0.04316 | 4.47 | 0.020 |
+| 50k | 53.2 | 2/30 | -0.78 | 15,000 | 0.04316 | 4.50 | 0.018 |
+| 75k | 52.4 | 3/30 | 0.47 | 15,000 | 0.04316 | 3.31 | 0.128 |
+| 100k | 50.6 | 3/30 | -0.13 | 15,000 | 0.04316 | 2.52 | 0.200 |
+
+**All four rows evaluate one fixed actor.** `actor_held_bc_mse` is bit-identical at every checkpoint (0.0431557260453701), and evaluation acts with the actor and the frozen world model only (`_filter_and_act`: the critic enters only the gap). So every row is the same 15k actor, under eval seeds `seed * 1000 + step // ckpt_every` = 1, 2, 3, 4. The 50.6-53.2 score spread and the 2 vs 3 flips are therefore eval-seed noise of one policy. That reinforces §7's point that ±2/30 is noise. The mean score is 52.2, and `final_score` is 50.63. The rows have no unflipped-score column, so the unflipped score is not available. The 25k gap (-23.1) is the young critic's. `ens_disagreement` is null in every row, as expected: `ours` has no ensemble.
+
+**Verdict against the pre-registered criteria** (the author's, set before launch):
+
+| Criterion | Threshold | G2 | Met? |
+|---|---|---|---|
+| works: freeze step | ≤ 50k agent steps | 15k | yes |
+| works: flips of the frozen actor | ≤ 3/30 at every checkpoint | 2, 2, 3, 3 | yes (at the limit at 75k and 100k) |
+| works: score | ≥ 48 | 52.4, 53.2, 52.4, 50.6 | yes |
+| fails: no freeze | by 100k | froze at 15k | no |
+| fails: flips once frozen | ≥ 5/30 | max 3/30 | no |
+| masking: "ours ≈ BC" | freeze ≤ 25k | 15k | **holds** |
+
+**Result: works under the rows' flip rule (at the 3/30 limit at 75k/100k; not re-scored on §6's rule), and the masking case holds.** The criteria do not name a flip rule. The counts above use the rows' `bcwm.eval.flips` rule (median zz < 0.3 over the last 100 steps). The flip criterion sits exactly at its 3/30 limit at 75k and 100k, so §6's rule (< 0.5 over the last 50), which also counts the rear-vertical pose, could change the verdict. `run_arm` does not save per-episode zz traces, so re-scoring would need a checkpoint replay (`scripts/diag_flips.py` against the checkpoints on the volume). That was not done.
+
+**Pooled flip rate.** 10/120 = 8.3%, 95% Clopper-Pearson CI 4.1-14.8%. That is 120 episodes of one policy under 4 eval seeds; the CI does not cover training-seed or GPU variation. The R14 pilot's late figure (as recorded from the R14 pilot; raw rows lost) is ours 13% (ensemble 21%) on the s0 re-eval from 125k, at 30 episodes per checkpoint. Its exact counts are not recorded, and its flip rule predates `bcwm.eval.flips`, so the two are **not comparable precisely** and no p-value is given. In direction, G2's 8.3% is lower, but the R14 rate falls inside a CI this wide.
+
+**Freeze step matches the G1 replay.** The log says "actor early stop at step 15000: restoring the best actor (held-out BC mse 0.04316)". G1's BC-only replay (§7) froze at BC 7.5k ≈ agent 15k and restored a held-out mse of 0.0432 (BC 2.5k). The two mse values differ by 0.1% (0.043156 vs 0.043204). The step of the restored actor itself is not logged, only `frozen_at` and the best mse. So the restored actor matching G1's 2.5k point is inferred from the mse, not shown. Taken together, this suggests the Q term barely moves the actor's held-out curve over the first 15k agent steps here: the TD3+BC actor's early held-out curve tracks pure BC's. One seed, one pair of runs.
+
+**Rollouts shorten after the freeze.** `mean_len` stays at 4.5 through 50k, then falls to 3.3 (75k) and 2.5 (100k). `zero_len_frac` goes 0.02 → 0.13 → 0.20. The critic and the recalibration keep running while the actor is fixed, so the gate is refit on a critic still fitting a fixed policy. The gate threshold actually *rose* at the refit between 50k and 75k (`agent_err_threshold` 1.97 → 2.81), yet rollouts got shorter, so the calibrated bound grew faster than the threshold. Why it grew (e.g. the Bellman error of a critic moving under a fixed actor) is not diagnosed here.
+
+**`diag_win` is uninformative.** `flips.md` reports `diag_win` False and ρ diff 0.80 (row-bootstrap CI [0.00, 2.00]), from 4 rows of 1 run. The run-clustered CI is undefined with one run. Four rows of one fixed policy (only the critic-side columns move) cannot test the pre-registered statistic either way.
+
+Reading:
+
+- **The frozen 15k actor flips at 8.3% (4.1-14.8%), scoring 50.6-53.2 (mean 52.2).** No same-seed, same-GPU unfrozen control was run, so this does not show that early stopping removed a late flip rise in this agent. For reference (as recorded from the R14 pilot; raw rows lost): `ours` scored 44.4 final on s0 (48.5 / 38.0 on s1 / s2). The late mean over 125k-250k checkpoints was 48.0 for `ours`, pooled over the 3 seeds with 10-episode evals. Those figures come from different evals, runs and possibly flip rules, so they are context, not a measured improvement.
+- **But it makes `ours` ≈ BC.** The actor froze at 15k on a near-BC actor (R14: the actor is effectively BC), so for 85% of training the deployed policy is a fixed early BC policy. The critic, gate and rollouts no longer shape the actor. This run therefore says **nothing about the method's own contribution**. It shows only that a frozen early-BC actor does not flip much.
+- **Next step:** a per-arm comparison under the same early stop (e.g. `base`, `ensemble`, `ours`, at matched seeds), reporting `actor_frozen_at` per arm. Whether "all arms freeze at about the same step" is a valid result is still the author's call (R15).
+- **Caveats.** One seed. An A100, not the 4090 of run A and G1, so GPU nondeterminism differs (§7 shows ~2/30 flip-count sensitivity to tiny actor differences). 100k agent steps, not 250k: that limits only the critic, gate and rollout observations. For the policy, a 250k run would evaluate the same frozen actor. 30 eval episodes per checkpoint. The flip rule is `bcwm.eval.flips`', not §6/§7's.

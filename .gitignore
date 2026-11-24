@@ -6,3 +6,4 @@ __pycache__/
 results/raw/
 *.npz
 *.egg-info/
+/graphify-out/

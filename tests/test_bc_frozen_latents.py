@@ -145,6 +145,7 @@ def test_writes_a_row_per_sigma_and_checkpoint(root, capsys):
         assert float(r["flip_rate"]) == 0.5 and float(r["on_back_rate"]) == 0.5  # every other fake episode
         assert float(r["score"]) == pytest.approx(EP_STEPS * 0.5 / 10)
         assert all(np.isfinite(float(r[k])) for k in ("bc_loss", "train_bc_mse", "held_bc_mse"))
+        assert r["flip_rule"] == mod.flips.FLIP_RULE and r["flip_rule"]  # the rule rides in the row, not just the log
     by = {(float(r["feat_noise"]), int(r["step"])): r for r in rows}
     assert by[(0.0, 6)]["train_bc_mse"] != by[(0.3, 6)]["train_bc_mse"]  # the noise reached the actor update
     assert len(list((root / "out" / "actors").glob("bc_sigma*_*.pkl"))) == 4

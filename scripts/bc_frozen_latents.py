@@ -32,10 +32,12 @@ means. It replaces this script's own earlier rule (median zz below 0.5 over the 
 disagree: the threshold is lower and the tail twice as long, so the rates this script reports change. That is the
 point — comparability with the pipeline. `on_back_rate` (median zz below 0 over the same tail) is reported too,
 for comparison with a `zz < 0` rule. Rows give the mean score, the flip rate, and the mean score of unflipped /
-flipped episodes (NaN when a group is empty). The trace scored here has T entries (one per agent step, no reset
-frame) where `bcwm.eval.evaluate`'s `torso_zz` has T + 1, so for any episode longer than the 100-entry tail the
-two tails hold the same entries and the labels agree; they can differ only for a shorter episode, where the
-pipeline's median also covers the reset frame (`--tiny` runs, not a 500-step cheetah episode).
+flipped episodes (NaN when a group is empty), and `flip_rule` — `flips.FLIP_RULE`, the shared rule spelled out — so
+a CSV stays interpretable on its own if `flips.ZZ_MAX` or `flips.FLIP_TAIL` is ever retuned, as the run rows already
+do. The trace scored here has T entries (one per agent step, no reset frame) where `bcwm.eval.evaluate`'s `torso_zz`
+has T + 1, so for any episode longer than the 100-entry tail the two tails hold the same entries and the labels
+agree; they can differ only for a shorter episode, where the pipeline's median also covers the reset frame
+(`--tiny` runs, not a 500-step cheetah episode).
 
 Rows written before this change do not compare. `runs/bc_noise/s0` (run A) and `runs/bc_g1/s0` were scored with
 the old rule, as their startup lines record (`flipped if tail-median zz < 0.5`): their `flip_rate` is incomparable
@@ -108,7 +110,7 @@ from bcwm.pipeline.run import cache_keys, latent_keys
 DEFAULT_STEPS = (10_000, 25_000, 50_000, 100_000)
 CSV_FIELDS = ("task", "dataset", "seed", "arm", "feat_noise", "step", "n_episodes", "score", "flip_rate",
               "on_back_rate", "score_unflipped", "score_flipped", "n_unflipped", "bc_loss", "train_bc_mse",
-              "held_bc_mse")
+              "held_bc_mse", "flip_rule")  # flip_rule last: the other columns keep the order they had
 CURVE_FIELDS = ("task", "dataset", "seed", "arm", "feat_noise", "step", "train_bc_mse", "held_bc_mse")
 R15_PATIENCE = 4  # R15's patience (checks); the Config default 0 is "off", so the summary uses the ruling's value
 
@@ -259,7 +261,8 @@ def run_sigma(cfg: Config, args, wm, train_lat, held_lat, sigma: float, steps, e
         flags = [episode_flags(ep, zz) for ep, zz in zip(res.episodes, recorders[0].episodes, strict=True)]
         row = {"task": args.task, "dataset": args.dataset, "seed": args.seed, "arm": args.arm, "feat_noise": sigma,
                "step": target, **summarize(scores, flags), "bc_loss": float(loss_sum) / max(loss_n, 1),
-               "train_bc_mse": bc_mse(actor, action_dim, train_lat), "held_bc_mse": bc_mse(actor, action_dim, held_lat)}
+               "train_bc_mse": bc_mse(actor, action_dim, train_lat), "held_bc_mse": bc_mse(actor, action_dim, held_lat),
+               "flip_rule": flips.FLIP_RULE}
         loss_sum, loss_n = 0.0, 0
         rows.append(row)
         if target in points:

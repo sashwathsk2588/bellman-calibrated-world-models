@@ -20,6 +20,8 @@ Files:
 | `scripts/bench_timing.py` | runs 1% of each phase for the `ours` and `ensemble` arms, projects GPU-hours, PASS / FAIL / INVALID against `max_gpu_hours_per_run` |
 | `scripts/check_support.py` | after Phases 0-2 are cached: in-support rates of logged / perturbed / uniform-random actions on held-out latents, PASS / FAIL |
 | `scripts/check_coverage.py` | after a run: per-checkpoint, per-horizon empirical coverage of the calibrated Bellman bound on held-out and policy episodes (see "Coverage of the calibrated bound") |
+| `scripts/coverage_cpu_pod.py` | the above on a **CPU** Pod, held-out control by default (`--no-policy`; `--with-policy` adds the renderer-bound policy sets): preflights run dir, checkpoints, dataset and the world-model cache key, then writes `<out-dir>/<arm>-s<seed>.{csv,txt}`. `--dry-run` checks the inputs and prints the command without measuring |
+| `scripts/rescore_flips.py` | re-scores a run's checkpoint rows on the one shared `bcwm.eval.flips` rule from `metrics.jsonl` alone (no rebuild, no simulator) and checks every view against the run's recorded `flips.json`; exit 3 = they differ |
 
 ## 0. Pre-flight on the GPU box
 
@@ -334,6 +336,46 @@ for arm in ours ensemble; do for s in 0 1 2; do
 done; done
 ```
 
+### On a CPU Pod, via `scripts/coverage_cpu_pod.py` (held-out control by default)
+
+For a run whose checkpoints are still on the volume, `scripts/coverage_cpu_pod.py` is the launcher to use. It
+preflights every input — run dir, `metrics.jsonl`, the `ckpt_*.pkl`, the dataset directory and the **world-model
+cache key it derives from the run's own rows** — and exits 2 naming what is missing before an episode is loaded,
+so a wrong `--cache-root` costs seconds instead of a Pod-hour. `--dry-run` stops after that check.
+
+It passes `--no-policy` **by default, not always**. The held-out control needs no environment, so it cannot fail
+on rendering; the `policy` sets roll out and render every evaluation episode, which on a CPU Pod means the
+OSMesa software fallback this section's setup already contemplates, and on a GPU Pod means EGL. Default off
+because that is the expensive half — §1's fallback note warns "Do not silently keep the fallback for the
+benchmark: evaluation episodes in Phase 3 render every step", and g2 is 4 checkpoints x 30 episodes x ~500
+software-rendered steps on a paid Pod — and because the control is the one to read first: it is expected near
+1 - alpha = 0.90, and if it is already low the bound is stale whatever the policy does.
+
+`--with-policy` opts in, with `--eval-episodes` / `--pool-from` to size the sets. It warns that the renderer is
+needed and never sets `MUJOCO_GL` itself — export `MUJOCO_GL=osmesa` (CPU Pod) or `egl` (GPU Pod) first. Note
+the launcher defaults `JAX_PLATFORMS=cpu`, so on a GPU Pod set that yourself or call `check_coverage.py`
+directly. Honest caveat either way: **rendering on a CPU Pod has not been exercised in this project** — the
+2026-11-13 check verified only the volume attach, and the 2-3x CPU slowdown above is an estimate.
+
+Worth knowing that `policy` coverage well below `heldout` is the exchangeability failure the bound is exposed
+to, i.e. the most informative comparison this diagnostic offers — so `--with-policy` is the interesting run
+once the control holds. For g2's flip numbers, though, `runs/g2/ours-s0/flips.md` plus
+`scripts/rescore_flips.py` answer on CPU in seconds with no renderer, rather than the `policy_flipped` split.
+
+```bash
+# g2: the checkpoints are at /workspace/runs/g2/ours-s0 (only metrics.jsonl / flips.* came down)
+python scripts/coverage_cpu_pod.py --dry-run                      # inputs and the exact command, measures nothing
+python scripts/coverage_cpu_pod.py                                # -> /workspace/runs/g2/coverage/ours-s0.{csv,txt}
+
+# the policy sets too (slow on a CPU Pod; read the control first)
+export MUJOCO_GL=osmesa
+python scripts/coverage_cpu_pod.py --with-policy --eval-episodes 30 --name ours-s0-policy
+```
+
+Its defaults are the g2 layout (`--run-dir /workspace/runs/g2/ours-s0`, `--data-root /data/vd4rl`,
+`--cache-root /cache`, `--out-dir /workspace/runs/g2/coverage`); every path is a flag, so other runs just pass
+theirs. Importing it sets `JAX_PLATFORMS=cpu` unless already set, and never sets `MUJOCO_GL`.
+
 Task, dataset, seed and arm are read from the run's `metrics.jsonl` (pass `--task` etc. only for a run directory
 without one; given flags must agree with the rows). Add the run's `--override` items if `run_arm` got any. The
 `base` arm has no Bellman head, so it has nothing to measure. Per checkpoint and
@@ -415,6 +457,29 @@ direction for the full pilot, not as a test.
 
 `scripts/diag_flips.py` without `--from-rows` replays saved checkpoints of runs from current code (needs their
 `ckpt_*.pkl` and the cached world model); not applicable to anything on the volume today.
+
+### Re-scoring a finished run's rows: `scripts/rescore_flips.py`
+
+Local, CPU-only, seconds. It reads `metrics.jsonl` and re-scores the flip-separated views on the one shared
+`bcwm.eval.flips` rule, then compares every view against the `flips.json` the run itself wrote.
+
+```bash
+python scripts/rescore_flips.py                                   # default: runs/g2/ours-s0/metrics.jsonl
+python scripts/rescore_flips.py --rows runs/g2/ours-s0/metrics.jsonl --report /tmp/g2-rescore.md
+```
+
+Two things it deliberately will not do. It cannot recompute the flip *labels*: a row carries the flip columns,
+not the per-entry `torso_zz` series, so the rule is **enforced** — a row whose `flip_rule` is not this code's
+`FLIP_RULE` is refused (exit 2) rather than pooled, which is the cross-rule mix `bcwm/eval/flips.py` warns about
+(the flip investigation and `bc_frozen_latents.py` use median zz > 0.5 over the last 50). Re-scoring such rows
+needs the episodes back, i.e. `diag_flips.py` without `--from-rows`. And it does not overwrite anything:
+`flips.md` / `flips.json` are the system of record, so a view that fails to reproduce is exit 3, a finding to
+report. Verified on g2 (2026-11-26): all six views reproduce `runs/g2/ours-s0/flips.json` exactly, and the
+totals line reads "flipped episodes: 10 of 120", matching flips.md.
+
+Note for any run from a worktree: `python scripts/...` puts `scripts/` on `sys.path` rather than the repo root,
+so `bcwm` resolves to the editable install (the main checkout) and an unmerged module looks like
+`ModuleNotFoundError`. Set `PYTHONPATH=<worktree>` when running these scripts outside the main checkout.
 
 ## Running the pilot
 

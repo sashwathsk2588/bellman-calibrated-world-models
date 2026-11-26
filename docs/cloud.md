@@ -379,6 +379,24 @@ readable number for the flipped half — a run that pools nothing renders every 
 g2's steps are 25k–100k, all below the default, so the launcher's preflight **refuses** `--with-policy` when no
 checkpoint reaches the effective threshold, naming the steps it found and what to pass.
 
+**The general caveat, and why g2 escapes it.** On an ordinary run, pooling across checkpoints mixes policies
+from different points in training: the checkpoints hold different actors, so the pooled rate belongs to no
+single policy. Avoiding that is what the 125000 default is for, and there a low `--pool-from` is a genuine
+compromise. **g2 is exempt, because its actor never moved.** Under R15 actor early stopping, all four rows of
+`runs/g2/ours-s0/metrics.jsonl` record `agent_actor_frozen_at = 15000.0`, with
+`agent_actor_held_bc_mse = 0.0431557260453701` bit-identical across all four — and that held-out BC error
+depends only on the actor's parameters, so identical to the last bit means the same actor. (`agent_actor_loss`
+does drift slightly across the rows; it is scored against a critic that is still training, so it is not
+evidence against the freeze.) Only critic-side columns move between g2's checkpoints. Pooling them therefore
+pools **four evaluation seeds of one frozen policy** — the eval seed is `seed * 1000 + step // ckpt_every`, so
+each checkpoint rolls out fresh episodes of that same actor — which is what a readable flipped half wants, not
+a compromise.
+
+**Why 25000 and not a higher step.** g2's flipped-episode counts are 2, 2, 3, 3 per checkpoint of 30 evaluated.
+`--pool-from 25000` pools 10 flipped episodes, exactly `check_coverage`'s `MIN_EPISODES_CI` — the minimum for a
+bootstrap CI instead of a bare point rate — while `--pool-from 75000` pools only 3 + 3 = 6 and leaves the
+flipped half reported as "not tested". 25000 is the only setting that reaches the threshold at all.
+
 Its defaults are the g2 layout (`--run-dir /workspace/runs/g2/ours-s0`, `--data-root /data/vd4rl`,
 `--cache-root /cache`, `--out-dir /workspace/runs/g2/coverage`); every path is a flag, so other runs just pass
 theirs. Importing it sets `JAX_PLATFORMS=cpu` unless already set, and never sets `MUJOCO_GL`.

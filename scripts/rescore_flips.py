@@ -18,11 +18,21 @@ live in this repo (the flip investigation's, and `scripts/bc_frozen_latents.py`'
 50 entries), and mixing them is exactly the mistake this check exists to catch. Rescoring rows written under a
 different rule needs the episodes back, which means a replay: `scripts/diag_flips.py` without `--from-rows`.
 
+**What a CONSISTENT result does and does not establish.** It does not validate the flip labels. The views are
+recomputed from the same stored flip columns by the same seeded code, so the check catches a changed rule, a
+changed view definition or a corrupted row -- but *not* an error made when the episodes were first labelled.
+Validating that needs the episodes back (`diag_flips.py` without `--from-rows`), and for g2 they are not on
+this machine. Nor is every view that agrees worth the same: a view with no rows (`n=0`, `row` and `clustered`
+null -- `strat_none` whenever no checkpoint has flip_rate 0) reproduces *the absence of numbers*. The script
+labels those "vacuous" and counts only the rest, so the honest summary of g2 is **five substantive views plus
+one empty stratum**, never "all six views reproduce".
+
 A consistency check, not a redefinition. `runs/g2/ours-s0/flips.md` is the system of record for g2's flip
 numbers: `run_arm` wrote it inline after every checkpoint, already on the canonical rule. This script must
 REPRODUCE it. `--baseline` (default: the `flips.json` next to the rows -- the machine-readable twin of that
-flips.md, written by the same `flip_summary` call) compares every view's `n` and its (diff, lo, hi) under both
-bootstraps, and prints each as CONSISTENT or DIFFERS. The bootstraps are seeded
+flips.md, written by the same `flip_summary` call) compares **every** per-view field `flip_report` writes
+(`COMPARED`: `n`, `dropped`, `filtered`, `runs`, `row`, `clustered`, `why`, `clustered_why` -- numbers within
+`--tol`, reason strings exactly), and prints each view as CONSISTENT or DIFFERS. The bootstraps are seeded
 (`flip_report.partial_rho_diff_ci(seed=0)`), so at the baseline's own `--n-boot` (2000, the inline default, or
 whatever `--baseline-n-boot` says it was) and with no `--exclude-steps` the match should be exact; with either
 changed the numbers are not comparable, so the comparison is skipped and says why.
@@ -56,7 +66,11 @@ from bcwm.eval.flips import FLIP_COLUMNS, FLIP_RULE  # noqa: E402
 ROWS = Path("runs/g2/ours-s0/metrics.jsonl")      # g2 is flat: runs/g2/<arm>-s<seed>/
 BASELINE_NAME = "flips.json"                      # written next to metrics.jsonl by run_arm, every checkpoint
 BASELINE_N_BOOT = 2000                            # the inline default the baseline was written with
-COMPARED = ("n", "row", "clustered")              # the baseline fields that carry g2's recorded numbers
+# Every per-view field `flip_report.rho_diff_stats` writes, so no field goes unchecked: `n`/`row`/`clustered`
+# are the recorded numbers, `dropped`/`filtered`/`runs` the row accounting (a moved dropped count is one of the
+# corruptions this check is advertised as catching, so it is compared rather than assumed), and
+# `why`/`clustered_why` the reason strings.
+COMPARED = ("n", "dropped", "filtered", "runs", "row", "clustered", "why", "clustered_why")
 
 
 def read_rows(paths) -> tuple[list[dict], list[str]]:
@@ -110,10 +124,20 @@ def _one(rows, field):
     return vals.pop() if len(vals) == 1 else None
 
 
-def compare_views(new: dict, old: dict, tol: float) -> tuple[list[str], bool]:
-    """(lines, differs): per view, whether `new`'s numbers reproduce the baseline `old`'s within `tol`.
-    Both are the `views` mapping of a `--summary-json` file (`flip_report.summary_to_json`)."""
-    lines, differs = [], False
+def is_vacuous(view: dict) -> bool:
+    """True when `view` holds no statistic to compare: no rows kept and no interval under either bootstrap.
+    Reproducing such a view reproduces the ABSENCE of numbers, which is not evidence of agreement -- `strat_none`
+    on a run with no flip-free checkpoint is the live example, and it must not be counted as a substantive
+    view (see the module docstring)."""
+    return not view.get("n") and view.get("row") is None and view.get("clustered") is None
+
+
+def compare_views(new: dict, old: dict, tol: float) -> tuple[list[str], bool, int]:
+    """(lines, differs, substantive): per view, whether `new` reproduces the baseline `old` within `tol`, and
+    how many views that agreed actually carried a statistic. Both are the `views` mapping of a `--summary-json`
+    file (`flip_report.summary_to_json`). Every field in `COMPARED` is checked, numbers within `tol` and
+    strings exactly."""
+    lines, differs, substantive = [], False, 0
 
     def same(a, b):
         if a is None or b is None:
@@ -121,6 +145,8 @@ def compare_views(new: dict, old: dict, tol: float) -> tuple[list[str], bool]:
         if isinstance(a, (list, tuple)) or isinstance(b, (list, tuple)):
             return (isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)) and len(a) == len(b)
                     and all(same(x, y) for x, y in zip(a, b)))
+        if isinstance(a, str) or isinstance(b, str):
+            return a == b                      # reason strings: exact, no tolerance to apply
         return abs(float(a) - float(b)) <= tol
 
     for name in sorted(set(new) | set(old)):
@@ -133,9 +159,13 @@ def compare_views(new: dict, old: dict, tol: float) -> tuple[list[str], bool]:
             lines.append(f"  {name:<11} DIFFERS   " + "; ".join(
                 f"{f}: rescore {new[name].get(f)!r} vs recorded {old[name].get(f)!r}" for f in bad))
             differs = True
+        elif is_vacuous(new[name]):
+            lines.append(f"  {name:<11} CONSISTENT (vacuous: empty stratum, n=0, no statistic to compare -- "
+                         f"reproducing it is not evidence)")
         else:
+            substantive += 1
             lines.append(f"  {name:<11} CONSISTENT {new[name].get('row')!r} (n={new[name].get('n')})")
-    return lines, differs
+    return lines, differs, substantive
 
 
 def main(argv=None) -> int:
@@ -203,14 +233,21 @@ def main(argv=None) -> int:
               f"--n-boot {args.n_boot}")
         return 0
     old = json.loads(baseline.read_text())["views"]
-    lines, differs = compare_views(views, old, args.tol)
-    print(f"[rescore_flips] against {baseline} (the run's own recorded views, abs tol {args.tol:g}):")
+    lines, differs, substantive = compare_views(views, old, args.tol)
+    print(f"[rescore_flips] against {baseline} (the run's own recorded views, abs tol {args.tol:g}, every field "
+          f"of {', '.join(COMPARED)}):")
     print("\n".join(lines))
     if differs:
         print("[rescore_flips] the re-score does NOT reproduce the recorded views. The recorded numbers are "
               "the system of record: report this rather than overwriting them.", file=sys.stderr)
         return 3
-    print("[rescore_flips] every view reproduces the run's recorded numbers")
+    vacuous = len(lines) - substantive
+    print(f"[rescore_flips] {substantive} substantive view(s) reproduce the run's recorded numbers"
+          + (f", plus {vacuous} empty stratum/strata that carry no statistic" if vacuous else ""))
+    print("[rescore_flips] what this does NOT establish: the labels themselves. The views are recomputed from "
+          "the same stored flip columns by the same seeded code, so this catches a changed rule, a changed view "
+          "definition or a corrupted row -- not an error made when the episodes were first labelled, which "
+          "would need the episodes back (scripts/diag_flips.py without --from-rows).")
     return 0
 
 

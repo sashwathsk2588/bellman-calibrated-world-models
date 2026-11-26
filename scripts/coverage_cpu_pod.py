@@ -5,7 +5,7 @@
     python scripts/coverage_cpu_pod.py --run-dir /workspace/runs/g2/ours-s0 --data-root /data/vd4rl \
         --cache-root /cache --out-dir /workspace/runs/g2/coverage [--name ours-s0] [--steps 25000 50000] \
         [--windows-per-episode 64] [--n-boot 2000] [--override FIELD=VALUE ...] [--tiny] \
-        [--with-policy [--eval-episodes 30] [--pool-from 125000]]
+        [--with-policy [--eval-episodes 30] [--pool-from 25000]]
 
 Post-hoc and exploratory, like `scripts/check_coverage.py` it wraps: this diagnostic is not pre-registered and
 enters neither `decide_pilot` nor the rho(bellman, gap) - rho(latent, gap) statistic.
@@ -53,6 +53,15 @@ and adds the `policy`, `policy_flipped` / `policy_unflipped` and pooled sets, wi
 itself, since only the operator knows whether this Pod has OSMesa or EGL. Note `JAX_PLATFORMS` (see the last
 paragraph): on a GPU Pod, set it yourself or call `check_coverage.py` directly.
 
+**`--pool-from` is part of that promise, so the preflight enforces it.** `check_coverage` pools a checkpoint's
+policy episodes only when `step >= --pool-from`, whose default is 125000; below that it prints "(no checkpoint
+at or after this step)" and still exits 0. Since each checkpoint holds only a few flipped episodes, the pooled
+rate is the one readable number for the flipped half -- so a `--with-policy` run that pools nothing renders
+every episode and still cannot answer. g2 is exactly that case: its steps are 25k-100k, all below the default.
+This script therefore forwards the effective `--pool-from` explicitly (never inheriting the inner default) and
+**refuses, in the preflight, a `--with-policy` run where no checkpoint reaches it**, naming the steps it found
+and what to pass. For g2 that is `--pool-from 25000` to pool all four checkpoints.
+
 For g2's flip numbers, `runs/g2/ours-s0/flips.md` is the system of record and `scripts/rescore_flips.py`
 re-scores its views on CPU in seconds -- that needs no renderer at all, and is the cheaper answer whenever the
 question is about flips rather than about coverage.
@@ -86,6 +95,14 @@ RUN_DIR = Path("/workspace/runs/g2/ours-s0")      # the g2 layout on the volume 
 DATA_ROOT = Path("/data/vd4rl")
 CACHE_ROOT = Path("/cache")
 OUT_DIR = Path("/workspace/runs/g2/coverage")
+# Mirrors check_coverage.py's own --pool-from default. Under --with-policy we always forward the effective value
+# explicitly, so the inner default is never inherited silently and this constant cannot drift us into one.
+POOL_FROM_DEFAULT = 125_000
+
+
+def checkpoint_steps(paths) -> list[int]:
+    """The step of each `ckpt_NNNNNNN.pkl` path, in the order given."""
+    return [int(p.stem.removeprefix("ckpt_")) for p in paths]
 
 
 class _Tee:
@@ -104,11 +121,13 @@ class _Tee:
             st.flush()
 
 
-def preflight(run_dir: Path, data_root: Path, cache_root: Path, cfg: Config, steps) -> tuple[list[str], dict]:
+def preflight(run_dir: Path, data_root: Path, cache_root: Path, cfg: Config, steps, with_policy: bool = False,
+              pool_from: int | None = None) -> tuple[list[str], dict]:
     """(problems, found): one message per missing or unusable input, and what was resolved on the way.
 
-    Checks only existence and the run's identity -- never loads or builds an artifact. The config stamp is
-    `check_coverage.py`'s business (it owns the comparison and its error message)."""
+    Checks existence, the run's identity, and -- under `with_policy` -- that the checkpoints can actually fill
+    the pooled sets at `pool_from`. Never loads or builds an artifact. The config stamp is `check_coverage.py`'s
+    business (it owns the comparison and its error message)."""
     problems, found = [], {}
     if not run_dir.is_dir():
         return [f"run directory {run_dir} does not exist (the g2 checkpoints live on the volume, "
@@ -129,6 +148,20 @@ def preflight(run_dir: Path, data_root: Path, cache_root: Path, cfg: Config, ste
             problems.append(f"no ckpt_*.pkl in {run_dir}; there is nothing to measure, and regenerating them "
                             f"is a full Phase 3 run")
         found["checkpoints"] = ckpts
+        # The pooled sets are the readable number for the flipped half (check_coverage.py's docstring: each
+        # checkpoint holds only a few flipped episodes). check_coverage pools a checkpoint only when
+        # step >= --pool-from and otherwise just prints "(no checkpoint at or after this step)" and exits 0 --
+        # so without this check a fully rendered --with-policy run can hand back empty pooled sets. g2 is the
+        # case in point: its steps are 25k-100k, all below the 125000 default.
+        if with_policy and ckpts:
+            found["steps"] = have = checkpoint_steps(ckpts)
+            if pool_from is not None and not any(s >= pool_from for s in have):
+                problems.append(
+                    f"--with-policy would pool nothing: no checkpoint at or after --pool-from {pool_from}, "
+                    f"the steps in {run_dir} are {', '.join(map(str, have))}. The pooled sets are the readable "
+                    f"number for the flipped half, so this run would render every evaluation episode and still "
+                    f"not answer. Pass --pool-from {min(have)} to pool every checkpoint (or a higher step to "
+                    f"pool the later ones).")
     except FileNotFoundError as e:
         problems.append(str(e))
     try:
@@ -162,7 +195,9 @@ def main(argv=None) -> int:
     ap.add_argument("--eval-episodes", type=int,
                     help="policy episodes per checkpoint (default cfg.eval_episodes); --with-policy only")
     ap.add_argument("--pool-from", type=int,
-                    help="pool policy episodes of checkpoints at or after this step; --with-policy only")
+                    help=f"pool policy episodes of checkpoints at or after this step (default "
+                         f"{POOL_FROM_DEFAULT}, forwarded explicitly); --with-policy only, and the preflight "
+                         f"refuses a run where no checkpoint reaches it")
     ap.add_argument("--override", action="append", default=[], metavar="FIELD=VALUE",
                     help="the run's run_arm.py --override items (repeatable)")
     ap.add_argument("--tiny", action="store_true", help="Config.tiny() (tests only; not a real run's config)")
@@ -175,7 +210,9 @@ def main(argv=None) -> int:
     cfg = Config.tiny() if args.tiny else Config.default()
     if args.override:
         cfg = apply_overrides(cfg, parse_overrides(args.override))
-    problems, found = preflight(args.run_dir, args.data_root, args.cache_root, cfg, args.steps)
+    pool_from = (args.pool_from if args.pool_from is not None else POOL_FROM_DEFAULT) if args.with_policy else None
+    problems, found = preflight(args.run_dir, args.data_root, args.cache_root, cfg, args.steps,
+                                with_policy=args.with_policy, pool_from=pool_from)
     print(f"[coverage_cpu_pod] run dir     {args.run_dir}")
     if found.get("task"):
         print(f"[coverage_cpu_pod] identity    {found['task']}/{found['dataset']} seed {found['seed']}, "
@@ -198,9 +235,10 @@ def main(argv=None) -> int:
              "--windows-per-episode", str(args.windows_per_episode), "--n-boot", str(args.n_boot)]
     if not args.with_policy:
         inner.append("--no-policy")
-    for flag, value in (("--eval-episodes", args.eval_episodes), ("--pool-from", args.pool_from)):
-        if value is not None:
-            inner += [flag, str(value)]
+    if args.eval_episodes is not None:
+        inner += ["--eval-episodes", str(args.eval_episodes)]
+    if pool_from is not None:                 # explicit, so check_coverage's own default is never inherited
+        inner += ["--pool-from", str(pool_from)]
     if args.steps:
         inner += ["--steps", *(str(s) for s in args.steps)]
     for item in args.override:

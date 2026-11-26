@@ -3,8 +3,7 @@
     python scripts/bc_frozen_latents.py --task cheetah_run --dataset medium --seed 0 \
         --data-root /data/vd4rl --cache-root /cache --csv runs/bc_noise/s0.csv \
         [--feat-noise 0 0.1 0.3] [--steps 10000 25000 50000 100000] [--eval-episodes 30] \
-        [--arm ours] [--flip-zz 0.5] [--save-dir runs/bc_noise/s0] [--held-every 500] [--ledger runs/ledger.csv] \
-        [--tiny]
+        [--arm ours] [--save-dir runs/bc_noise/s0] [--held-every 500] [--ledger runs/ledger.csv] [--tiny]
 
     # G1 (docs/superpowers/plans/2026-11-15-actor-early-stop.md): sigma 0, early steps, held-out curve every 500
     python scripts/bc_frozen_latents.py ... --feat-noise 0 --steps 1000 2500 5000 10000 20000 --held-every 500
@@ -27,14 +26,28 @@ value gap; the gap is meaningless here and is not written. `train_bc_mse` / `hel
 errors on all train / held-out latents (the overfitting signal; R14 measured 0.004 on train latents).
 
 Flip metric. After every agent step the wrapper records the torso's `zz` (z of the body's up axis: +1 upright, -1
-on its back). An episode counts as flipped when the median `zz` over its last `TAIL` agent steps is below
-`--flip-zz` (default 0.5, the findings' "not upright at end" rule, which also catches the dataset's near-vertical
-rear-up pose at zz ~ 0.07). `on_back_rate` (tail median < 0) is reported too, for comparison with a `zz < 0` rule.
-Rows give the mean score, the flip rate, and the mean score of unflipped / flipped episodes (NaN when a group is
-empty). This rule deliberately stays the findings' one, not `bcwm.eval.flips`'s (median zz < 0.3 over 100 steps):
-with `--save-dir` the per-episode zz traces are saved, so episodes can be re-scored on the `bcwm.eval.flips` rule
-afterwards when the two are compared. A saved trace has T entries per episode (one per agent step, no reset frame),
-where `bcwm.eval.flips`' `torso_zz` has T + 1, so align them before re-scoring.
+on its back). Flips are scored with the one shared rule in `bcwm/eval/flips.py` — median `torso_zz` below 0.3 over
+an episode's last 100 entries — so `flip_rate` here means exactly what the eval pipeline's `flip_rate` column
+means. It replaces this script's own earlier rule (median zz below 0.5 over the last 50 agent steps), and the two
+disagree: the threshold is lower and the tail twice as long, so the rates this script reports change. That is the
+point — comparability with the pipeline. `on_back_rate` (median zz below 0 over the same tail) is reported too,
+for comparison with a `zz < 0` rule. Rows give the mean score, the flip rate, and the mean score of unflipped /
+flipped episodes (NaN when a group is empty). The trace scored here has T entries (one per agent step, no reset
+frame) where `bcwm.eval.evaluate`'s `torso_zz` has T + 1, so for any episode longer than the 100-entry tail the
+two tails hold the same entries and the labels agree; they can differ only for a shorter episode, where the
+pipeline's median also covers the reset frame (`--tiny` runs, not a 500-step cheetah episode).
+
+Rows written before this change do not compare. `runs/bc_noise/s0` (run A) and `runs/bc_g1/s0` were scored with
+the old rule, as their startup lines record (`flipped if tail-median zz < 0.5`): their `flip_rate` is incomparable
+with rows written after it because the threshold moved, and their `on_back_rate` is incomparable too because the
+tail moved 50 -> 100 entries (its own `zz < 0` threshold is unchanged). Neither run passed `--save-dir`, so no zz
+traces survive and neither can be re-scored without a GPU rerun. No ordering between the old and new rates is
+guaranteed either, because the two changes act in opposite directions: the stricter threshold removes flips, while
+the longer tail adds them for an episode that flips and then recovers over its final 50 entries (zz low across
+entries -100 to -50 and upright after gives a 50-entry median of 1.0 but a 100-entry median of 0.0). The findings
+measured such recovery as rare (0/20 from on-back, 10% from rear-vertical under logged actions), so on this data
+the threshold change is expected to dominate and run A's rates to fall rather than rise — an expectation about
+these episodes, not a property of the rules, and nobody has re-scored them.
 
 Feature scales. `actor_feat_noise` is one isotropic sigma over agent_feat's two blocks, deter (`cfg.deter` columns)
 and class probabilities (`stoch * classes` columns, mean 1 / classes). Their scales differ, so a given sigma can swamp
@@ -63,8 +76,7 @@ the line says only where the agent would have frozen. The script's `bc_mse` (chu
 agent's `held_bc_mse` (one device mean) compute the same statistic but may differ in the last float bits.
 
 With `--save-dir`, every cell also writes `zz_sigma{s}_{step}.npz`: one torso-zz trace per eval episode
-(`ep0000`, ...) plus `score`. A different flip rule (e.g. `bcwm/eval/flips.py`) can then be applied by re-scoring,
-with no rerun.
+(`ep0000`, ...) plus `score`. A different flip rule can then be applied by re-scoring, with no rerun.
 
 Exit code 0 = done, 2 = the world model is not cached.
 """
@@ -87,12 +99,12 @@ from bcwm.agent.td3bc import ACTOR_ES_MIN_GAIN, _pi, actor_es_init, actor_es_upd
 from bcwm.config import Config
 from bcwm.data.vd4rl import _AUTO, load_episodes, resolve_dir, split_episodes
 from bcwm.envs.dmc import make_env, normalized_score
+from bcwm.eval import flips
 from bcwm.eval.evaluate import evaluate
 from bcwm.pipeline.artifacts import ArtifactCache
 from bcwm.pipeline.costlog import CostLedger
 from bcwm.pipeline.run import cache_keys, latent_keys
 
-TAIL = 50  # agent steps at the end of an episode whose median torso zz decides "flipped"
 DEFAULT_STEPS = (10_000, 25_000, 50_000, 100_000)
 CSV_FIELDS = ("task", "dataset", "seed", "arm", "feat_noise", "step", "n_episodes", "score", "flip_rate",
               "on_back_rate", "score_unflipped", "score_flipped", "n_unflipped", "bc_loss", "train_bc_mse",
@@ -126,13 +138,15 @@ class ZZRecorder:
         return out
 
 
-def flipped_episode(zz, flip_zz: float, tail: int = TAIL) -> tuple[bool, bool]:
-    """(flipped, on_back) for one episode's per-step torso zz: tail median below `flip_zz` / below 0."""
+def episode_flags(ep: dict, zz) -> tuple[bool, bool]:
+    """(flipped, on_back) for one eval episode and its recorded per-step torso zz: the shared
+    `bcwm.eval.flips.is_flipped` rule, and the median over the same tail below 0 (the `zz < 0` comparison rule).
+    `ep` carries the episode's `reward`, which the shared rule falls back to when the zz trace is not finite."""
     zz = np.asarray(zz, np.float64)
     if zz.size == 0:
         raise ValueError("episode has no steps")
-    med = float(np.median(zz[-tail:]))
-    return med < flip_zz, med < 0.0
+    flipped = flips.is_flipped({"reward": ep["reward"], flips.TORSO_KEY: zz})
+    return flipped, bool(np.median(zz[-flips.FLIP_TAIL:]) < 0.0)
 
 
 def summarize(scores, flags) -> dict:
@@ -242,7 +256,7 @@ def run_sigma(cfg: Config, args, wm, train_lat, held_lat, sigma: float, steps, e
 
         res = evaluate(cfg, args.task, wm, params, eval_seed, args.eval_episodes, factory)
         scores = [normalized_score(float(np.sum(ep["reward"]))) for ep in res.episodes]  # reward[0] is 0
-        flags = [flipped_episode(zz, args.flip_zz) for zz in recorders[0].episodes]
+        flags = [episode_flags(ep, zz) for ep, zz in zip(res.episodes, recorders[0].episodes, strict=True)]
         row = {"task": args.task, "dataset": args.dataset, "seed": args.seed, "arm": args.arm, "feat_noise": sigma,
                "step": target, **summarize(scores, flags), "bc_loss": float(loss_sum) / max(loss_n, 1),
                "train_bc_mse": bc_mse(actor, action_dim, train_lat), "held_bc_mse": bc_mse(actor, action_dim, held_lat)}
@@ -299,7 +313,6 @@ def main(argv=None, env_factory=make_env) -> int:
     ap.add_argument("--feat-noise", type=float, nargs="+", default=[0.0], help="actor feature-noise sigmas")
     ap.add_argument("--steps", type=int, nargs="+", default=list(DEFAULT_STEPS), help="BC steps to evaluate at")
     ap.add_argument("--eval-episodes", type=int, default=30)
-    ap.add_argument("--flip-zz", type=float, default=0.5, help="tail-median torso zz below this = flipped")
     ap.add_argument("--save-dir", type=Path, help="also save here, at every checkpoint, the actor params (bc_sigma*.pkl) and the "
                                                     "per-episode torso-zz traces (zz_sigma{s}_{step}.npz)")
     ap.add_argument("--held-every", type=int, default=0,
@@ -337,7 +350,7 @@ def main(argv=None, env_factory=make_env) -> int:
     train_lat, held_lat = encode_episodes(wm, train_eps, k_tr), encode_episodes(wm, held_eps, k_ho)
     print(f"{args.task}/{args.dataset} s{args.seed} ({args.arm} world model {key}): {len(train_lat.action)} train / "
           f"{len(held_lat.action)} held-out transitions; sigmas {args.feat_noise}, steps {steps}, "
-          f"{args.eval_episodes} eval episodes, flipped if tail-median zz < {args.flip_zz}", flush=True)
+          f"{args.eval_episodes} eval episodes, flip rule {flips.FLIP_RULE}", flush=True)
 
     args.csv.parent.mkdir(parents=True, exist_ok=True)
     scales = feature_scales(cfg, wm, held_eps, held_lat, jax.random.fold_in(k_ho, 1))

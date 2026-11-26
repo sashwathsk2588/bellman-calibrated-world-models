@@ -55,13 +55,21 @@ class ZZFakeEnv:
 
 
 # --------------------------------------------------------------------------- flip metric
-def test_flipped_episode_uses_the_tail_median():
+def test_episode_flags_use_the_shared_flip_rule():
+    """The shared `bcwm.eval.flips` rule (median torso zz < 0.3 over the last 100 entries), not the script's old
+    one (< 0.5 over the last 50). Two cases pin it against drift in either constant: the [0.4] * 100 tail is a
+    flip only under the old threshold, and the [0.2] * 50 tail only under a 50-entry tail."""
     mod = _script()
-    assert mod.flipped_episode([1.0] * 100 + [-0.8] * 60, 0.5) == (True, True)       # flipped onto its back
-    assert mod.flipped_episode([1.0] * 100 + [0.07] * 60, 0.5) == (True, False)      # stuck rear-vertical
-    assert mod.flipped_episode([1.0] * 120 + [-0.5] * 10 + [1.0] * 40, 0.5) == (False, False)  # recovered dip
+    ep = {"reward": np.ones(160, np.float32)}
+    assert mod.episode_flags(ep, [1.0] * 60 + [-0.8] * 100) == (True, True)        # flipped onto its back
+    assert mod.episode_flags(ep, [1.0] * 60 + [0.07] * 100) == (True, False)       # stuck rear-vertical
+    assert mod.episode_flags(ep, [1.0] * 60 + [0.4] * 100) == (False, False)       # the old rule said flipped
+    assert mod.episode_flags(ep, [1.0] * 110 + [0.2] * 50) == (False, False)       # a 50-entry tail would too
+    assert mod.episode_flags(ep, [1.0] * 80 + [-0.5] * 20 + [1.0] * 60) == (False, False)  # recovered dip
+    nan_zz = mod.episode_flags({"reward": np.zeros(160, np.float32)}, [math.nan] * 160)
+    assert nan_zz == (True, False)  # no usable zz: the shared rule falls back to the reward proxy
     with pytest.raises(ValueError):
-        mod.flipped_episode([], 0.5)
+        mod.episode_flags(ep, [])
 
 
 def test_summarize_splits_scores_by_flip():

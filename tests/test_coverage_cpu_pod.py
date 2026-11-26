@@ -18,6 +18,7 @@ from bcwm.pipeline.run import cache_keys
 
 TASK, DATASET, SEED, ARM = "fake_task", "medium", 1, "ours"
 STEP = 10
+G2_STEPS = (25_000, 50_000, 75_000, 100_000)   # runs/g2/ours-s0's actual checkpoints
 
 
 def _script():
@@ -32,19 +33,31 @@ def _wm_path(root: Path, cfg: Config) -> Path:
     return root / "cache" / "world_model" / f"{cache_keys(cfg, ARM, TASK, DATASET, SEED)['world_model']}.pkl"
 
 
-@pytest.fixture
-def pod(tmp_path):
-    """A fake Pod layout that passes the preflight: a run dir with identity rows and one checkpoint, the
+def _make_pod(root: Path, steps=(STEP,)) -> Path:
+    """A fake Pod layout that passes the preflight: a run dir with identity rows and a checkpoint per step, the
     dataset directory, and an (empty) world-model artifact at the key `check_coverage` would load."""
-    (tmp_path / "run").mkdir()
-    (tmp_path / "run" / "metrics.jsonl").write_text(json.dumps(
-        {"task": TASK, "dataset": DATASET, "seed": SEED, "arm": ARM, "step": STEP, "config_stamp": "s"}) + "\n")
-    (tmp_path / "run" / f"ckpt_{STEP:07d}.pkl").write_bytes(b"")
-    (tmp_path / "data" / "main" / TASK / DATASET / "64px").mkdir(parents=True)
-    wm = _wm_path(tmp_path, Config.tiny())
+    (root / "run").mkdir()
+    (root / "run" / "metrics.jsonl").write_text("".join(json.dumps(
+        {"task": TASK, "dataset": DATASET, "seed": SEED, "arm": ARM, "step": s, "config_stamp": "s"}) + "\n"
+        for s in steps))
+    for s in steps:
+        (root / "run" / f"ckpt_{s:07d}.pkl").write_bytes(b"")
+    (root / "data" / "main" / TASK / DATASET / "64px").mkdir(parents=True)
+    wm = _wm_path(root, Config.tiny())
     wm.parent.mkdir(parents=True)
     wm.write_bytes(b"")
-    return tmp_path
+    return root
+
+
+@pytest.fixture
+def pod(tmp_path):
+    return _make_pod(tmp_path)
+
+
+@pytest.fixture
+def g2_pod(tmp_path):
+    """g2's real checkpoint steps: all four below check_coverage's 125000 --pool-from default."""
+    return _make_pod(tmp_path, steps=G2_STEPS)
 
 
 def _argv(root, *extra):
@@ -69,12 +82,61 @@ def test_with_policy_drops_no_policy_and_warns_about_the_renderer(pod, capsys):
     failure the bound is exposed to, so the launcher must not hide it -- it only refuses to reach for it
     unasked. The renderer stays the operator's call: this never sets MUJOCO_GL."""
     assert _script().main(_argv(pod, "--dry-run", "--with-policy", "--eval-episodes", "30",
-                                "--pool-from", "50")) == 0
+                                "--pool-from", str(STEP))) == 0       # reachable: the fixture's only step
     cap = capsys.readouterr()
     assert "--no-policy" not in cap.out
-    assert "--eval-episodes 30" in cap.out and "--pool-from 50" in cap.out
+    assert "--eval-episodes 30" in cap.out and f"--pool-from {STEP}" in cap.out
     assert "MUJOCO_GL=osmesa" in cap.err and "MUJOCO_GL=egl" in cap.err
     assert "does not set it" in cap.err and "JAX_PLATFORMS" in cap.err
+
+
+def test_with_policy_refuses_a_run_that_would_pool_nothing(g2_pod, capsys):
+    """Important 1. check_coverage defaults --pool-from to 125000 and pools only `step >= pool_from`; below it
+    the pooled sets come back empty and it still exits 0. Each checkpoint holds only a few flipped episodes, so
+    the pooled rate is the one readable number for the flipped half -- a --with-policy run that pools nothing
+    renders every episode and cannot answer. g2's steps are all below the default, and this is the launcher's
+    default run, so the preflight refuses it rather than spend the Pod time."""
+    assert _script().main(_argv(g2_pod, "--dry-run", "--with-policy")) == 2
+    err = capsys.readouterr().err
+    assert "would pool nothing" in err and "--pool-from 125000" in err
+    assert all(str(s) in err for s in G2_STEPS)            # names the steps it found
+    assert "Pass --pool-from 25000" in err                 # and the way out
+
+
+def test_an_explicit_pool_from_that_the_checkpoints_reach_is_accepted_and_forwarded(g2_pod, capsys):
+    """The effective value is always forwarded explicitly, so check_coverage's own default is never inherited
+    silently -- which is what made the empty-pool case invisible."""
+    assert _script().main(_argv(g2_pod, "--dry-run", "--with-policy", "--pool-from", "25000")) == 0
+    out = capsys.readouterr().out
+    assert "--pool-from 25000" in out and "--no-policy" not in out
+
+
+def test_the_pool_check_does_not_fire_without_with_policy(g2_pod, capsys):
+    """The default run measures no policy episodes, so it pools nothing by design and --pool-from is irrelevant:
+    it must not be forwarded, and the run must not be refused."""
+    assert _script().main(_argv(g2_pod, "--dry-run")) == 0
+    out = capsys.readouterr().out
+    assert "--no-policy" in out and "--pool-from" not in out and "would pool nothing" not in out
+
+
+def test_the_composed_argv_parses_under_check_coverages_real_parser(pod, monkeypatch, tmp_path):
+    """nit 4: every other test here either prints the argv (--dry-run) or monkeypatches cc.main, so an inner
+    flag check_coverage does not accept would pass this suite and fail only on the Pod. Feed the composed argv
+    to the real parser; pointing --run-dir at nothing stops it at check_coverage's own run-dir guard, which is
+    before any artifact is loaded -- so an accepted argv returns 2 and a rejected one raises SystemExit."""
+    mod = _script()
+    for extra in ((), ("--with-policy", "--pool-from", str(STEP), "--eval-episodes", "2")):
+        seen = {}
+
+        def capture(argv):
+            seen["argv"] = list(argv)
+            return 0
+        monkeypatch.setattr(mod.cc, "main", capture)
+        assert mod.main(_argv(pod, *extra)) == 0
+        monkeypatch.undo()                                 # restore the real parser for the round-trip
+        argv = seen["argv"]
+        argv[argv.index("--run-dir") + 1] = str(tmp_path / "gone")
+        assert mod.cc.main(argv) == 2, f"check_coverage rejected a flag for {extra}"
 
 
 def test_policy_sizing_flags_need_with_policy(pod):

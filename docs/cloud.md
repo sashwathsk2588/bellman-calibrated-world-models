@@ -20,8 +20,8 @@ Files:
 | `scripts/bench_timing.py` | runs 1% of each phase for the `ours` and `ensemble` arms, projects GPU-hours, PASS / FAIL / INVALID against `max_gpu_hours_per_run` |
 | `scripts/check_support.py` | after Phases 0-2 are cached: in-support rates of logged / perturbed / uniform-random actions on held-out latents, PASS / FAIL |
 | `scripts/check_coverage.py` | after a run: per-checkpoint, per-horizon empirical coverage of the calibrated Bellman bound on held-out and policy episodes (see "Coverage of the calibrated bound") |
-| `scripts/coverage_cpu_pod.py` | the above on a **CPU** Pod, held-out control by default (`--no-policy`; `--with-policy` adds the renderer-bound policy sets): preflights run dir, checkpoints, dataset and the world-model cache key, then writes `<out-dir>/<arm>-s<seed>.{csv,txt}`. `--dry-run` checks the inputs and prints the command without measuring |
-| `scripts/rescore_flips.py` | re-scores a run's checkpoint rows on the one shared `bcwm.eval.flips` rule from `metrics.jsonl` alone (no rebuild, no simulator) and checks every view against the run's recorded `flips.json`; exit 3 = they differ |
+| `scripts/coverage_cpu_pod.py` | the above on a **CPU** Pod, held-out control by default (`--no-policy`; `--with-policy` adds the renderer-bound policy sets, and is refused when no checkpoint reaches `--pool-from`): preflights run dir, checkpoints, dataset and the world-model cache key, then writes `<out-dir>/<arm>-s<seed>.{csv,txt}`. `--dry-run` checks the inputs and prints the command without measuring |
+| `scripts/rescore_flips.py` | re-scores a run's checkpoint rows on the one shared `bcwm.eval.flips` rule from `metrics.jsonl` alone (no rebuild, no simulator) and checks every field of every view against the run's recorded `flips.json`; exit 3 = they differ. Does not validate the labels themselves |
 
 ## 0. Pre-flight on the GPU box
 
@@ -369,8 +369,15 @@ python scripts/coverage_cpu_pod.py                                # -> /workspac
 
 # the policy sets too (slow on a CPU Pod; read the control first)
 export MUJOCO_GL=osmesa
-python scripts/coverage_cpu_pod.py --with-policy --eval-episodes 30 --name ours-s0-policy
+python scripts/coverage_cpu_pod.py --with-policy --pool-from 25000 --eval-episodes 30 --name ours-s0-policy
 ```
+
+`--pool-from 25000` is not optional padding here. `check_coverage` pools a checkpoint's policy episodes only
+when `step >= --pool-from`, whose default is 125000, and below that it prints "(no checkpoint at or after this
+step)" and still exits 0. Each checkpoint holds only a few flipped episodes, so the pooled rate is the one
+readable number for the flipped half — a run that pools nothing renders every episode and still cannot answer.
+g2's steps are 25k–100k, all below the default, so the launcher's preflight **refuses** `--with-policy` when no
+checkpoint reaches the effective threshold, naming the steps it found and what to pass.
 
 Its defaults are the g2 layout (`--run-dir /workspace/runs/g2/ours-s0`, `--data-root /data/vd4rl`,
 `--cache-root /cache`, `--out-dir /workspace/runs/g2/coverage`); every path is a flag, so other runs just pass
@@ -474,8 +481,18 @@ not the per-entry `torso_zz` series, so the rule is **enforced** — a row whose
 (the flip investigation and `bc_frozen_latents.py` use median zz > 0.5 over the last 50). Re-scoring such rows
 needs the episodes back, i.e. `diag_flips.py` without `--from-rows`. And it does not overwrite anything:
 `flips.md` / `flips.json` are the system of record, so a view that fails to reproduce is exit 3, a finding to
-report. Verified on g2 (2026-11-26): all six views reproduce `runs/g2/ours-s0/flips.json` exactly, and the
-totals line reads "flipped episodes: 10 of 120", matching flips.md.
+report. The comparison covers **every** per-view field `flip_report` writes — `n`, `dropped`, `filtered`,
+`runs`, `row`, `clustered`, `why`, `clustered_why` — numbers within `--tol`, reason strings exactly.
+
+Verified on g2 (2026-11-26): **five substantive views reproduce `runs/g2/ours-s0/flips.json` exactly, plus one
+empty stratum** (`strat_none`, which has no rows because no g2 checkpoint has flip_rate 0; it "agrees" only in
+having no numbers, so the script labels it vacuous and leaves it out of the count). The totals line reads
+"flipped episodes: 10 of 120", matching flips.md.
+
+**What that agreement does not establish.** It is not validation of g2's flip labels. The views are recomputed
+from the same stored flip columns by the same seeded code, so the check catches a changed rule, a changed view
+definition or a corrupted row — but not an error made when the episodes were first labelled. Validating that
+needs the episodes back (`diag_flips.py` without `--from-rows`), and for g2 they are not on this machine.
 
 Note for any run from a worktree: `python scripts/...` puts `scripts/` on `sys.path` rather than the repo root,
 so `bcwm` resolves to the editable install (the main checkout) and an unmerged module looks like

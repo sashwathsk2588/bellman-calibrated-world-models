@@ -1,6 +1,8 @@
 """scripts/rescore_flips.py: the g2 flip rescore. It reproduces a run's recorded views from `metrics.jsonl`
 alone -- no rebuild, no simulator, no cached artifacts -- refuses to pool rows scored under a different flip
 rule, and reports a mismatch with the recorded numbers as a finding (exit 3) rather than overwriting them.
+It also has to be honest about what agreement proves: an empty stratum that "agrees" is labelled vacuous and
+left out of the count, and every per-view field is compared, not just the three carrying numbers.
 
 Synthetic rows throughout (`test_flip_report.flip_driven_rows`), a small `--n-boot`, and no dataset or
 checkpoint anywhere: these tests touch neither the simulator nor the cache."""
@@ -59,9 +61,43 @@ def test_the_rescore_reproduces_the_recorded_views_exactly(tmp_path, capsys):
     capsys.readouterr()
     assert mod.main(["--rows", str(rows_file), "--baseline", str(baseline), *N_BOOT]) == 0
     out = capsys.readouterr().out
-    assert "every view reproduces the run's recorded numbers" in out
+    assert "substantive view(s) reproduce the run's recorded numbers" in out
     assert set(VIEWS) == {l.split()[0] for l in out.splitlines() if "CONSISTENT" in l}
     assert "DIFFERS" not in out
+    assert "does NOT establish: the labels themselves" in out       # I2a: stated in the output too
+
+
+def test_an_empty_stratum_is_labelled_vacuous_and_not_counted(tmp_path, capsys):
+    """I2b. A view with no rows has n=0 and both intervals null, so `same(None, None)` holds and it "agrees" --
+    but it reproduces the ABSENCE of numbers. `strat_none` is the live case whenever no checkpoint has
+    flip_rate 0, so the summary must say N substantive plus an empty stratum, never "all six views"."""
+    mod = _script()
+    rows = _rows(**{"flip_rate": 0.3, "n_flipped": 3})               # no row with flip_rate == 0
+    rows_file, baseline = _baseline(mod, tmp_path, rows)
+    capsys.readouterr()
+    assert mod.main(["--rows", str(rows_file), "--baseline", str(baseline), *N_BOOT]) == 0
+    out = capsys.readouterr().out
+    strat_none = next(l for l in out.splitlines() if l.strip().startswith("strat_none"))
+    assert "CONSISTENT" in strat_none and "vacuous" in strat_none and "not evidence" in strat_none
+    assert f"{len(VIEWS) - 1} substantive view(s)" in out and "plus 1 empty stratum" in out
+    assert mod.is_vacuous({"n": 0, "row": None, "clustered": None})
+    assert not mod.is_vacuous({"n": 4, "row": [0.8, 0.0, 2.0], "clustered": None})
+
+
+def test_a_moved_row_accounting_or_reason_string_is_also_a_difference(tmp_path, capsys):
+    """I2c. The check compares every per-view field flip_report writes, not just the numbers: a changed
+    `dropped` count is one of the corruptions it is advertised as catching, and the reason strings pin down
+    *why* a view has no interval."""
+    mod = _script()
+    rows_file, baseline = _baseline(mod, tmp_path, _rows())
+    for field, value in (("dropped", 7), ("filtered", 3), ("runs", 99), ("clustered_why", "something else")):
+        recorded = json.loads(baseline.read_text())
+        recorded["views"]["all"][field] = value
+        moved = tmp_path / f"moved-{field}.json"
+        moved.write_text(json.dumps(recorded))
+        capsys.readouterr()
+        assert mod.main(["--rows", str(rows_file), "--baseline", str(moved), *N_BOOT]) == 3, field
+        assert f"{field}:" in capsys.readouterr().out, field
 
 
 def test_a_view_that_moved_is_exit_3_and_leaves_the_record_standing(tmp_path, capsys):
@@ -189,10 +225,13 @@ def test_baseline_and_no_baseline_are_exclusive(tmp_path):
 def test_compare_views_flags_a_view_present_on_only_one_side():
     mod = _script()
     new = {"all": {"n": 2, "row": [1.0, 0.0, 2.0], "clustered": None}}
-    lines, differs = mod.compare_views(new, {**new, "extra": {"n": 1}}, tol=1e-9)
+    lines, differs, substantive = mod.compare_views(new, {**new, "extra": {"n": 1}}, tol=1e-9)
     assert differs and any("only in the baseline" in l for l in lines)
-    lines, differs = mod.compare_views(new, new, tol=1e-9)
-    assert not differs and all("CONSISTENT" in l for l in lines)
+    lines, differs, substantive = mod.compare_views(new, new, tol=1e-9)
+    assert not differs and all("CONSISTENT" in l for l in lines) and substantive == 1
     moved = {"all": {"n": 2, "row": [1.0 + 1e-6, 0.0, 2.0], "clustered": None}}
     assert mod.compare_views(moved, new, tol=1e-9)[1]
     assert not mod.compare_views(moved, new, tol=1e-3)[1]
+    empty = {"strat_none": {"n": 0, "row": None, "clustered": None, "why": "too few rows"}}
+    lines, differs, substantive = mod.compare_views(empty, empty, tol=1e-9)
+    assert not differs and substantive == 0 and "vacuous" in lines[0]   # agreed, but carries no statistic

@@ -35,9 +35,11 @@ branch; without it the script imports a `bcwm` that has no `pipeline.flip_report
 - `diag_win` = **False**. The rule (`bcwm/pipeline/pilot.py`) needs diff > 0.2 *and* the CI lower end > 0; the
   point estimate clears 0.2, and the lower end is exactly 0.000, so the gate fails on the interval, not the
   point.
-- The **run-clustered** CI is *undefined* — "need at least 2 groups to resample runs, got 1" — for the
-  pre-registered statistic, for every post-hoc view, and for all 14 per-metric correlations in the second table
-  of `flips.md`. With one run there is nothing to resample.
+- The **run-clustered** CI is *undefined* for the pre-registered statistic, for every post-hoc view, and for
+  every one of the 14 per-metric correlations in the second table of `flips.md`. With one run there is nothing
+  to resample. The reason given is "need at least 2 groups to resample runs, got 1" in 13 of those 14 rows;
+  `ens_disagreement` is the exception and reads "insufficient data (too few rows)", because it has 0 rows, not
+  because of the single run.
 
 All CIs are 90% percentile bootstrap; clusters are runs (arm, seed). Quoted from `flips.md`:
 
@@ -61,7 +63,7 @@ the hypothesis: no view here could have refuted it either.
 
 The four rows (`metrics.jsonl`; `n_eval_episodes` = 30 each):
 
-| Agent step | `oracle_bellman_err` | `oracle_latent_err` | `gap` | `gap_unflipped` | `flip_rate` | `n_flipped` | `score` |
+| `step` | `oracle_bellman_err` | `oracle_latent_err` | `gap` | `gap_unflipped` | `flip_rate` | `n_flipped` | `score` |
 |---|---|---|---|---|---|---|---|
 | 25k | 0.7341 | 6.8030 | -23.07 | -23.39 | 0.067 | 2/30 | 52.44 |
 | 50k | 0.7437 | 6.7918 | -0.78 | -0.87 | 0.067 | 2/30 | 53.21 |
@@ -87,7 +89,9 @@ narrow-but-excluding-zero; it is as wide as the statistic can be on the positive
 
 **All four rows evaluate one fixed actor.** Per §8 of the cheetah-flips doc, `agent_actor_frozen_at` = 15,000 and
 `agent_actor_held_bc_mse` = 0.0431557260453701 are identical in all four rows, so the only columns that move
-across checkpoints are critic-side ones (and the eval seed, `seed * 1000 + step // ckpt_every` = 1, 2, 3, 4).
+across checkpoints are critic-side ones, plus the eval seed: `evaluate(..., seed * 1000 + step // cfg.ckpt_every,
+...)` at `bcwm/pipeline/run.py:226` gives 1, 2, 3, 4 here. Neither the eval seed nor `ckpt_every` is a column in
+`metrics.jsonl`, so that one comes from the source, not from the evidence files.
 The four rows are four eval seeds of one policy, not four policies. A statistic computed across them tests how
 critic-side quantities co-move over training within one run — which is not what the pre-registration is about.
 

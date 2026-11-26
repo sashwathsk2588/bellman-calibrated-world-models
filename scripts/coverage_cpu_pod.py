@@ -60,7 +60,26 @@ rate is the one readable number for the flipped half -- so a `--with-policy` run
 every episode and still cannot answer. g2 is exactly that case: its steps are 25k-100k, all below the default.
 This script therefore forwards the effective `--pool-from` explicitly (never inheriting the inner default) and
 **refuses, in the preflight, a `--with-policy` run where no checkpoint reaches it**, naming the steps it found
-and what to pass. For g2 that is `--pool-from 25000` to pool all four checkpoints.
+and what to pass. For g2 that is `--pool-from 25000`, pooling all four checkpoints.
+
+What pooling costs in general, and why g2 does not pay it. On an ordinary run, pooling across checkpoints mixes
+policies from different points in training -- the checkpoints hold different actors, so the pooled rate belongs
+to no single policy. That is what `check_coverage`'s 125000 default avoids, and on such a run a low
+`--pool-from` is a real compromise. **g2 is exempt, because its actor never moved.** Under R15 actor early
+stopping its rows record `agent_actor_frozen_at = 15000.0` in all four, with `agent_actor_held_bc_mse` =
+0.0431557260453701 bit-identical across all four -- and that held-out BC error is a function of the actor's
+parameters alone, so identical to the last bit means the same actor. (`agent_actor_loss` does vary slightly; it
+is scored against a critic that is still moving, so it is not evidence against the freeze.) Only critic-side
+columns change between g2's checkpoints. Pooling them therefore pools **four evaluation seeds of one frozen
+policy** -- `check_coverage` derives the eval seed as `seed * 1000 + step // ckpt_every`, so each checkpoint
+rolls out fresh episodes of that same actor -- which is exactly what a readable flipped half wants, not a
+compromise.
+
+And the arithmetic picks 25000 over any higher step. g2's flipped-episode counts are 2, 2, 3, 3 per checkpoint
+(of 30 evaluated), so `--pool-from 25000` pools 10 flipped episodes -- exactly `check_coverage`'s
+`MIN_EPISODES_CI` threshold, the minimum for a bootstrap CI rather than a bare point rate -- while
+`--pool-from 75000` pools only 3 + 3 = 6 and leaves the flipped half untested. 25000 is the only setting that
+reaches the threshold at all.
 
 For g2's flip numbers, `runs/g2/ours-s0/flips.md` is the system of record and `scripts/rescore_flips.py`
 re-scores its views on CPU in seconds -- that needs no renderer at all, and is the cheaper answer whenever the

@@ -82,7 +82,7 @@ Run on Runpod pod `drh7yrlcrxbnyx` (RTX 4090, Secure Cloud, EU-RO-1, $0.89/h), c
 
 A first attempt crashed at the first eval (`mujoco.FatalError`: no OpenGL context). The pod's `MUJOCO_GL=egl` env var does not reach SSH sessions, so the run script must export it. That attempt is the 0.005 h ledger row and `s0.fail1.log`.
 
-The flip rule is the script's, not `bcwm.eval.flips`': flipped = median torso zz < 0.5 over the last 50 steps. "On back" = tail median < 0. There are 30 eval episodes per cell, and 1 seed.
+The flip rule is the one the script used at the time: flipped = median torso zz < 0.5 over the last 50 steps. "On back" = tail median < 0. There are 30 eval episodes per cell, and 1 seed. The script has since been rewired onto the shared `bcwm.eval.flips` rule (median torso zz < 0.3 over the last 100 entries), so re-running it reports different flip columns on the same episodes: the rates in this section are the 0.5 / 50-step rule's. The scores and BC errors do not depend on the flip rule and are unaffected.
 
 | σ | BC steps | Score | Flip rate | On back | Unflipped score (n) | Flipped score | Train BC mse | Held-out BC mse |
 |---|---|---|---|---|---|---|---|---|
@@ -133,7 +133,7 @@ G1 of `docs/superpowers/plans/2026-11-15-actor-early-stop.md`. The question: doe
 
 The log (`runs/bc_g1/s0.log`) confirms commit `4737e049…`, jax 0.10.2 on a CUDA device, the same cached s0 `ours` world model as run A (`cheetah_run-medium-s0-28acc9e2d3-0688a586ef-v35913f`, 80,000 train / 9,000 held-out transitions), and a script wall clock of 0.092 h. The CSV, curve, feature scales and log were copied to `runs/bc_g1/` (`s0.csv`, `s0.curve.csv`, `s0.scales.json`, `s0.log`). The checkpoints and zz traces (38 MB) exist only on the volume, at `/workspace/runs/bc_g1`.
 
-The flip rule is §6's: tail-median torso zz < 0.5 over the last 50 steps. There are 30 eval episodes per cell, 1 seed, and σ = 0 only.
+The flip rule is §6's: tail-median torso zz < 0.5 over the last 50 steps — the rule the script used at the time, since replaced by the shared `bcwm.eval.flips` rule (see §6). There are 30 eval episodes per cell, 1 seed, and σ = 0 only.
 
 | BC steps | Score | Flip rate | On back | Unflipped score (n) | Flipped score | Train BC mse | Held-out BC mse |
 |---|---|---|---|---|---|---|---|

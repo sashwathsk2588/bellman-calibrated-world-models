@@ -71,9 +71,10 @@ stopping its rows record `agent_actor_frozen_at = 15000.0` in all four, with `ag
 parameters alone, so identical to the last bit means the same actor. (`agent_actor_loss` does vary slightly; it
 is scored against a critic that is still moving, so it is not evidence against the freeze.) Only critic-side
 columns change between g2's checkpoints. Pooling them therefore pools **four evaluation seeds of one frozen
-policy** -- `check_coverage` derives the eval seed as `seed * 1000 + step // ckpt_every`, so each checkpoint
-rolls out fresh episodes of that same actor -- which is exactly what a readable flipped half wants, not a
-compromise.
+policy**: `check_coverage` derives each checkpoint's eval seed in its own code as `seed * 1000 + step //
+ckpt_every` (`check_coverage.py:326`), so the four sets are **independent rollouts** of that same actor, not
+correlated re-reads of one. That is exactly what a readable flipped half wants, and the opposite of a
+compromise -- it is the only way to get 30 x 4 independent episodes of this policy without running it again.
 
 And the arithmetic picks 25000 over any higher step. g2's flipped-episode counts are 2, 2, 3, 3 per checkpoint
 (of 30 evaluated), so `--pool-from 25000` pools 10 flipped episodes -- exactly `check_coverage`'s
@@ -179,8 +180,10 @@ def preflight(run_dir: Path, data_root: Path, cache_root: Path, cfg: Config, ste
                     f"--with-policy would pool nothing: no checkpoint at or after --pool-from {pool_from}, "
                     f"the steps in {run_dir} are {', '.join(map(str, have))}. The pooled sets are the readable "
                     f"number for the flipped half, so this run would render every evaluation episode and still "
-                    f"not answer. Pass --pool-from {min(have)} to pool every checkpoint (or a higher step to "
-                    f"pool the later ones).")
+                    f"not answer. Pass --pool-from {min(have)} to pool every checkpoint -- sound when the "
+                    f"actor is frozen (check agent_actor_frozen_at in the run's rows), but on a still-training "
+                    f"actor that pools DIFFERENT POLICIES, so prefer a higher step there; see this script's "
+                    f"docstring.")
     except FileNotFoundError as e:
         problems.append(str(e))
     try:

@@ -128,8 +128,8 @@ def test_the_totals_line_matches_the_runs_own_counts(tmp_path, capsys):
 
 # --------------------------------------------------------------------------- the one shared rule
 def test_rows_scored_under_another_rule_are_refused(tmp_path, capsys):
-    """`bcwm/eval/flips.py` names two other conventions live in this repo (the flip investigation's and
-    bc_frozen_latents': median zz > 0.5 over the last 50). Pooling them is the mistake this check catches."""
+    """`bcwm/eval/flips.py` names another convention live in this repo (the flip investigation's findings and
+    `sim_absorbing.py`: median zz > 0.5 over the last 50). Pooling it with this one is the mistake caught here."""
     mod = _script()
     rows = _rows()
     rows[2]["flip_rule"] = "torso_zz median>0.5 over last 50"

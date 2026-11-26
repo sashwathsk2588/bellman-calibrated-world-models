@@ -496,7 +496,7 @@ python scripts/rescore_flips.py --rows runs/g2/ours-s0/metrics.jsonl --report /t
 Two things it deliberately will not do. It cannot recompute the flip *labels*: a row carries the flip columns,
 not the per-entry `torso_zz` series, so the rule is **enforced** — a row whose `flip_rule` is not this code's
 `FLIP_RULE` is refused (exit 2) rather than pooled, which is the cross-rule mix `bcwm/eval/flips.py` warns about
-(the flip investigation and `bc_frozen_latents.py` use median zz > 0.5 over the last 50). Re-scoring such rows
+(the flip investigation's findings and `sim_absorbing.py` use median zz > 0.5 over the last 50). Re-scoring such rows
 needs the episodes back, i.e. `diag_flips.py` without `--from-rows`. And it does not overwrite anything:
 `flips.md` / `flips.json` are the system of record, so a view that fails to reproduce is exit 3, a finding to
 report. The comparison covers **every** per-view field `flip_report` writes — `n`, `dropped`, `filtered`,

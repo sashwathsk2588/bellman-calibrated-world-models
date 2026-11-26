@@ -13,10 +13,11 @@ What "re-score" means here, and what it cannot mean. A metrics row carries the f
 therefore cannot be recomputed from rows; what is re-scored is the set of flip-separated *views*
 (`bcwm.pipeline.flip_report.VIEWS`) over those columns. The shared rule is **enforced** rather than re-applied:
 every row's `flip_rule` must equal `bcwm.eval.flips.FLIP_RULE` verbatim, else this exits 2 instead of pooling
-rows scored under different rules. That is not hypothetical -- `bcwm/eval/flips.py` names two other conventions
-live in this repo (the flip investigation's, and `scripts/bc_frozen_latents.py`'s: median zz > 0.5 over the last
-50 entries), and mixing them is exactly the mistake this check exists to catch. Rescoring rows written under a
-different rule needs the episodes back, which means a replay: `scripts/diag_flips.py` without `--from-rows`.
+rows scored under different rules. That is not hypothetical -- `bcwm/eval/flips.py` names another convention
+live in this repo (the flip investigation's findings and `sim_absorbing.py`, which call an episode upright iff
+median zz > 0.5 over the last 50 entries), and mixing it with this one is exactly the mistake this check exists
+to catch. Rescoring rows written under a different rule needs the episodes back, which means a replay:
+`scripts/diag_flips.py` without `--from-rows`.
 
 **What a CONSISTENT result does and does not establish.** It does not validate the flip labels. The views are
 recomputed from the same stored flip columns by the same seeded code, so the check catches a changed rule, a

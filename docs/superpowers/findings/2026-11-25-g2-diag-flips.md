@@ -164,3 +164,54 @@ from one run — those are properties of the data on disk, reproduced byte-ident
 0.800 coincides with ρ(`gap`, step) on these rows. **Medium** that the next run's design in §5 is sufficient
 rather than merely necessary: it makes the clustered interval exist, but whether 4-6 runs × 4 checkpoints gives
 an interval tight enough to pass the gate is unknown.
+
+## 7. Re-score on the shared flip rule (2026-11-27): five substantive views reproduce, one stratum is empty
+
+`scripts/rescore_flips.py` was run locally against g2's saved rows. Seconds, no simulator, no cached artifact,
+no GPU, and nothing in `runs/` written or moved — the script reads `metrics.jsonl` and compares against the
+`flips.json` beside it. The script takes `--rows <metrics.jsonl>` and has **no positional argument**, and the
+`runs/` tree is untracked so it exists only in the main checkout, so the invocation is:
+
+    PYTHONPATH=<worktree> .venv/bin/python scripts/rescore_flips.py \
+        --rows <repo>/runs/g2/ours-s0/metrics.jsonl
+
+`PYTHONPATH` is load-bearing for the same reason as in the reproduction above: the venv's editable `bcwm`
+resolves through a `.pth` finder to the **main checkout**, which is on another branch. In script context `cwd`
+is not on `sys.path` (only the script's own directory is), so without `PYTHONPATH` the script silently imports
+a different branch's `bcwm` than the one under test. `PYTHONPATH` does take precedence over the editable
+finder — verified 2026-11-27.
+
+**Result: exit 0.** Totals line: `4 rows from 1 runs (ours/s0); flipped episodes: 10 of 120; flip signal: torso;
+rule: torso_zz median<0.3 over last 100 (proxy: mean reward<0.1)` — the same rule string §3 quotes, so every row
+pooled is on the current `bcwm.eval.flips.FLIP_RULE` and none was refused. Against `runs/g2/ours-s0/flips.json`
+at absolute tolerance 1e-9, comparing **every** per-view field (`n`, `dropped`, `filtered`, `runs`, `row`,
+`clustered`, `why`, `clustered_why`):
+
+| view | verdict | `row` = (diff, lo, hi) | n |
+|---|---|---|---|
+| `all` | CONSISTENT | 0.800, 0.000, 2.000 | 4 |
+| `covariate` | CONSISTENT | 1.000, −8.9e−16, 2.000 | 4 |
+| `gap_only` | CONSISTENT | 1.000, 0.000, 2.000 | 4 |
+| `strat_none` | CONSISTENT (**vacuous**) | — (n=0, no statistic) | 0 |
+| `strat_some` | CONSISTENT | 0.800, 0.000, 2.000 | 4 |
+| `unflipped` | CONSISTENT | 0.800, 0.000, 2.000 | 4 |
+
+So the honest summary is **five substantive views plus one empty stratum**, never "all six views reproduce".
+`strat_none` is the `flip_rate = 0` stratum §3 records as empty: reproducing it reproduces *the absence of
+numbers*, which is not evidence of agreement, and the script labels it vacuous and leaves it out of the count.
+`diag_win` is still `False` and every run-clustered CI is still `n/a (need at least 2 groups to resample runs,
+got 1)` — §1 and §5 are unchanged by this check.
+
+**What this does not show, stated plainly.** The agreement is partly **structural**. The views are recomputed
+from the *same stored flip columns* by the *same seeded code* (the bootstraps are seeded, `seed=0`), so an exact
+match is the expected outcome rather than an independent confirmation. What the check genuinely catches is a
+changed rule, a changed view definition, or a corrupted/moved row — and in particular it catches rows scored
+under the superseded `< 0.5 over the last 50` rule and **refuses to pool them** (exit 2) instead of silently
+mixing two rules. What it **cannot** do is validate the original flip labels: that needs the per-episode
+`torso_zz` traces or the checkpoints, and for g2 neither is on this machine (they stayed at
+`/workspace/runs/g2/ours-s0`). Re-scoring labels requires a replay — `scripts/diag_flips.py` without
+`--from-rows`. A label error made when the episodes were first scored would reproduce here perfectly.
+
+Confidence: **high** that the recorded views are reproducible from the rows on the current rule (it is a
+deterministic re-run, reported above). **None claimed** about the correctness of the labels themselves — this
+check is structurally incapable of speaking to that.

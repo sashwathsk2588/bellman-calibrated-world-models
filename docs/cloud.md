@@ -517,6 +517,76 @@ Note for any run from a worktree: `python scripts/...` puts `scripts/` on `sys.p
 so `bcwm` resolves to the editable install (the main checkout) and an unmerged module looks like
 `ModuleNotFoundError`. Set `PYTHONPATH=<worktree>` when running these scripts outside the main checkout.
 
+### Preflight before committing to a run A / G1 re-score: list the volume first
+
+**Nobody has run any of the commands in this subsection. They are written for the author to run; no agent
+launches a Pod.** Every one of them is read-only except where noted.
+
+**Why listing comes first.** Run A's and G1's per-episode `torso_zz` traces are the only way to re-score their
+flip rates onto the current `bcwm.eval.flips` rule — the rows alone cannot do it (`rescore_flips.py` enforces
+the rule and refuses them, exit 2), so the re-score needs the `.npz` traces, not a GPU rerun. `bc_frozen_latents.py`
+records that both runs passed `--save-dir` and wrote those traces to the volume. But **"written once" is not
+"there now"**: the last time anyone looked at this volume was **2026-11-13**, and what that check recorded is
+the paragraph above ("As of 2026-11-13 the volume holds no R14 pilot checkpoints"). That check **predates every
+run whose traces are now wanted** — run A (Nov 15 01:18), G1 (Nov 15 16:51) and g2 (Nov 15 18:26) — so it says
+**nothing** about whether their traces survive. Listing the volume costs minutes of a $0.06/h CPU Pod; planning a
+re-score around traces that were cleaned up costs the whole plan.
+
+**What to look for.** Per `scripts/bc_frozen_latents.py`, each cell writes `zz_sigma{sigma:g}_{step:07d}.npz`
+(arrays: `score`, plus `ep0000`...`ep0029`, one float32 torso-zz trace per eval episode) alongside
+`bc_sigma{sigma:g}_{step:07d}.pkl` (actor params). Expected, from the recorded commands in
+`findings/2026-11-12-cheetah-flips.md` §6/§7:
+
+| run | volume path | sweep | expected `zz_*.npz` | reported size (traces + ckpts) |
+|---|---|---|---|---|
+| A | `/workspace/runs/bc_noise/s0` | σ ∈ {0, 0.1, 0.3} × steps {10k, 25k, 50k, 100k} | **12** | 88 MB |
+| G1 | `/workspace/runs/bc_g1` | σ = 0 × steps {1k, 2.5k, 5k, 10k, 20k} | **5** | 38 MB |
+
+Note G1's path has **no `/s0`** — that is what the script was given, not a typo here. A partial result is still a
+result: if run A's σ = 0 cells survive and the σ = 0.1 / 0.3 cells do not, the within-σ = 0 step trend is still
+re-scorable and the noise sweep is not.
+
+```bash
+# On a CPU Pod with the volume attached (see "CPU Pod setup" above: volume hxahiqo0cn at /workspace,
+# verified 2026-11-13 with a cpu3c Pod in EU-RO-1, read-write; `--wait` timed out on create, so read the
+# mapped SSH ip:port with `pod get` rather than relying on `--wait`). Read-only, measures nothing.
+ls -la /workspace/runs/                                      # is anything still there at all?
+ls -la /workspace/runs/bc_noise/s0/ /workspace/runs/bc_g1/   # the two directories that matter
+ls -1 /workspace/runs/bc_noise/s0/zz_sigma*.npz 2>/dev/null | wc -l    # expect 12
+ls -1 /workspace/runs/bc_g1/zz_sigma*.npz     2>/dev/null | wc -l      # expect 5
+du -sh /workspace/runs/bc_noise/s0 /workspace/runs/bc_g1     # expect ~88 MB / ~38 MB
+find /workspace/runs -name 'zz_sigma*.npz' -printf '%TF %TT %10s  %p\n' | sort   # mtimes: Nov 15, not Nov 13
+```
+
+The `find` line is the one that settles it: a trace written on **Nov 15** is run A's or G1's, whereas anything
+dated on or before Nov 13 is the stale pre-R13 material the paragraph above describes. Counts and mtimes
+together distinguish "the traces are there" from "something is there".
+
+**Then, and only then, the coverage preflight.** `--dry-run` preflights every input — run dir, `metrics.jsonl`,
+the `ckpt_*.pkl`, the dataset directory and the world-model cache key derived from the run's own rows — and
+exits 2 naming what is missing before a single episode is loaded, so a wrong `--cache-root` costs seconds rather
+than Pod-hours:
+
+```bash
+python scripts/coverage_cpu_pod.py --dry-run --cache-root <ROOT>   # measures nothing; prints the exact command
+```
+
+**The `--pool-from` constraint (full reasoning in "Why 25000 and not a higher step" above).** For
+`--with-policy` on g2 the author **must** pass `--pool-from 25000`. It pools exactly **10** flipped episodes —
+precisely `check_coverage.MIN_EPISODES_CI`, the minimum for a bootstrap CI rather than a bare point rate —
+whereas `--pool-from 75000` pools only 6 and leaves the flipped half reported as "not tested". Pooling across
+checkpoints is sound here **only because g2's actor never moved** (`agent_actor_frozen_at` = 15000.0 in every
+row, corroborated by `agent_actor_held_bc_mse` = 0.0431557260453701 bit-identical across all four), so the sets
+are four evaluation seeds of one frozen policy. **On a still-training actor the same flag would pool different
+actors and the pooled rate would belong to no single policy** — that is what the 125000 default protects, and
+there a low `--pool-from` is a real compromise, not a free one.
+
+**The untested path, stated plainly.** **Rendering on a CPU Pod has not been exercised anywhere in this
+project** — the 2026-11-13 check verified only that the volume attaches. `--with-policy` on a CPU Pod needs
+`MUJOCO_GL=osmesa` exported first (the launcher never sets it) and will be slow; the 2-3x CPU slowdown quoted
+above is an estimate, not a measurement. **A GPU Pod with EGL is the exercised path.** The volume listing above
+needs no renderer at all, which is the other reason it goes first.
+
 ## Running the pilot
 
 **Not yet executed.** The code (`bcwm/pipeline/pilot.py`, `scripts/pilot.py`) is tested on the laptop with mocked

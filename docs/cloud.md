@@ -552,11 +552,12 @@ gone). Sweeps are the recorded commands in `findings/2026-11-12-cheetah-flips.md
 
 17 traces in total. Run A also carries its 12 `bc_sigma*.pkl` actor checkpoints at 7,393,504 B each.
 
-**G1's traces are at `bc_g1/s0/`, NOT `bc_g1/`.** This is a correction: `bc_frozen_latents.py`'s docstring and
-`findings/2026-11-12-cheetah-flips.md` §7 both give the **parent**, `/workspace/runs/bc_g1`, and an earlier
-revision of this subsection repeated it. The listing settles it — `bc_g1/` holds a directory `s0/` with the five
-`.npz` files in it, beside the copied-down `s0.csv`, `s0.curve.csv`, `s0.log` and `s0.scales.json`. **A re-score
-pointed at the parent finds no `.npz` at all** and would look exactly like "the traces are gone".
+**G1's traces are at `bc_g1/s0/`, NOT `bc_g1/`.** This is a correction: `bc_frozen_latents.py`'s docstring,
+`findings/2026-11-12-cheetah-flips.md` §7 and an earlier revision of this subsection all gave the **parent**,
+`/workspace/runs/bc_g1`; all are now fixed. The listing from a CPU Pod on 2026-11-27 settles it — `bc_g1/` holds a
+directory `s0/` with the five `zz_sigma0_*.npz` files (mtimes Nov 15 22:46–22:50) in it, beside the copied-down
+`s0.csv`, `s0.curve.csv`, `s0.log` and `s0.scales.json`. **A re-score pointed at the parent finds no `.npz` at all**
+and would look exactly like "the traces are gone".
 
 A partial result would still have been a result, and this stays true for future checks: if run A's σ = 0 cells
 survive and the σ = 0.1 / 0.3 cells do not, the within-σ = 0 step trend is re-scorable and the noise sweep is

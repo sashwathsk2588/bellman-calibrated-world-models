@@ -44,10 +44,10 @@ the old rule, as their startup lines record (`flipped if tail-median zz < 0.5`):
 with rows written after it because the threshold moved, and their `on_back_rate` is incomparable too because the
 tail moved 50 -> 100 entries (its own `zz < 0` threshold is unchanged). Both runs passed `--save-dir`, writing zz
 traces to `/workspace/runs/bc_noise/s0` and `/workspace/runs/bc_g1/s0` on the volume (paths and traces verified by
-listing the volume on 2026-11-27, not inferred from the script invocations; `docs/cloud.md` has the listing); only
-the CSV, scales and logs were copied down, so a re-score needs reading the volume rather than a GPU rerun. No
-ordering between the old and new rates is guaranteed either, because the two changes act in opposite directions: the
-stricter threshold removes flips, while
+listing the volume from a CPU pod on 2026-11-27, not inferred from the script invocations: `bc_g1/s0` held 5
+`zz_sigma0_*.npz` with mtimes Nov 15 22:46-22:50; `docs/cloud.md` has the listing). Only the CSV, scales and logs were
+copied down, so a re-score needs reading the volume rather than a GPU rerun. No ordering between the old and new rates
+is guaranteed either, because the two changes act in opposite directions: the stricter threshold removes flips, while
 the longer tail adds them for an episode that flips and then recovers over its final 50 entries (zz low across
 entries -100 to -50 and upright after gives a 50-entry median of 1.0 but a 100-entry median of 0.0). The findings
 measured such recovery as rare (0/20 from on-back, 10% from rear-vertical under logged actions), so on this data

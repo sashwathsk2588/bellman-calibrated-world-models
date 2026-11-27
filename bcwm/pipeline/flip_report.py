@@ -76,6 +76,12 @@ def _ci(t) -> str:
     return f"[{_f(t[1])}, {_f(t[2])}]"
 
 
+def _md_cell(s) -> str:
+    """Free text as a markdown table cell: `|` is the column separator, so escape it. An unescaped pipe in a
+    label (`VIEWS["covariate"]` carries one) opens an extra cell and the row outruns its header."""
+    return str(s).replace("|", r"\|")
+
+
 def _groups(rows):
     """One string label per row, `arm/s<seed>` (strings: `_cluster_rows` would split tuple labels apart)."""
     return [f"{r.get('arm')}/s{r.get('seed')}" for r in rows]
@@ -184,9 +190,9 @@ def _diff_line(label: str, s: dict) -> str:
 
 def _view_row(label: str, s: dict) -> str:
     if s["row"] is None:
-        return f"| {label} | insufficient data ({s['why']}) | | | {s['n']} / {s['runs']} |"
-    clu = _ci(s["clustered"]) if s["clustered"] else f"n/a ({s['clustered_why']})"
-    return f"| {label} | {_f(s['row'][0])} | {_ci(s['row'])} | {clu} | {s['n']} / {s['runs']} |"
+        return f"| {_md_cell(label)} | insufficient data ({_md_cell(s['why'])}) | | | {s['n']} / {s['runs']} |"
+    clu = _ci(s["clustered"]) if s["clustered"] else f"n/a ({_md_cell(s['clustered_why'])})"
+    return f"| {_md_cell(label)} | {_f(s['row'][0])} | {_ci(s['row'])} | {clu} | {s['n']} / {s['runs']} |"
 
 
 def _corr_cell(s: dict) -> str:

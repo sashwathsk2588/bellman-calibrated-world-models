@@ -18,7 +18,9 @@ Two clearly separated parts:
 Each view gives a row-bootstrap CI (the `decide_pilot` one) and a run-clustered CI; neither is a verdict.
 The motivation: cheetah flips collapse an episode's return, so the per-checkpoint mean gap largely measures
 the flip rate (see `bcwm.eval.flips`). Every statistic drops rows with a null in any involved value and reports
-the count; fewer than `MIN_ROWS` rows -> "insufficient data". Clusters are runs, labelled (arm, seed).
+the count; fewer than `MIN_ROWS` rows -> "insufficient data". Clusters are runs, labelled `arm/s<seed>`
+by `run_cluster_labels` -- strings, never tuples (see that function: tuple labels silently void every
+clustered CI).
 Nothing here feeds the pilot verdict.
 
 Partial Spearman. rho(x, y | z) = (r_xy - r_xz r_yz) / sqrt((1 - r_xz^2)(1 - r_yz^2)) on the ranks, which equals
@@ -76,13 +78,19 @@ def _ci(t) -> str:
     return f"[{_f(t[1])}, {_f(t[2])}]"
 
 
-def _groups(rows):
-    """One string label per row, `arm/s<seed>` (strings: `_cluster_rows` would split tuple labels apart)."""
+def run_cluster_labels(rows) -> list[str]:
+    """The cluster label of each row: its run identity, `arm/s<seed>`, one per row and in row order.
+
+    This is the seam every clustered CI in this module is built on, so it is public and pinned by test
+    `test_clustered_ci_groups_rows_by_run_identity`. The labels are **strings on purpose**: `_cluster_rows`
+    flattens with `np.asarray(groups, dtype=object).reshape(-1)`, so tuple labels like `(arm, seed)` would
+    split into twice as many scalars and raise `ValueError` — which `_safe` swallows into `clustered = None`,
+    silently turning every clustered CI into `n/a` instead of crashing. Keep them strings."""
     return [f"{r.get('arm')}/s{r.get('seed')}" for r in rows]
 
 
 def _n_groups(rows) -> int:
-    return len(set(_groups(rows)))
+    return len(set(run_cluster_labels(rows)))
 
 
 def _safe(fn, *args):
@@ -138,10 +146,10 @@ def rho_diff_stats(rows, outcome: str, n_boot: int = 2000, x=PAIR, covariate: st
     cols = [[r[k] for r in kept] for k in keys]
     if covariate is None:
         out["row"], out["why"] = _safe(rho_diff_ci, *cols, n_boot)
-        out["clustered"], out["clustered_why"] = _safe(rho_diff_ci_clustered, *cols, _groups(kept), n_boot)
+        out["clustered"], out["clustered_why"] = _safe(rho_diff_ci_clustered, *cols, run_cluster_labels(kept), n_boot)
     else:
         out["row"], out["why"] = _safe(partial_rho_diff_ci, *cols, None, n_boot)
-        out["clustered"], out["clustered_why"] = _safe(partial_rho_diff_ci, *cols, _groups(kept), n_boot)
+        out["clustered"], out["clustered_why"] = _safe(partial_rho_diff_ci, *cols, run_cluster_labels(kept), n_boot)
     return out
 
 
@@ -168,7 +176,7 @@ def corr_stats(rows, x: str, y: str, n_boot: int = 2000) -> dict:
     out = {"n": len(kept), "dropped": dropped, "clustered": None, "clustered_why": "too few rows"}
     if len(kept) >= MIN_ROWS:
         out["clustered"], out["clustered_why"] = _safe(spearman_ci_clustered, [r[x] for r in kept],
-                                                       [r[y] for r in kept], _groups(kept), n_boot)
+                                                       [r[y] for r in kept], run_cluster_labels(kept), n_boot)
     return out
 
 

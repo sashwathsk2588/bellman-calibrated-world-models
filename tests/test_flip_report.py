@@ -1,5 +1,7 @@
 """bcwm.pipeline.flip_report on synthetic rows where the flip rate drives the mean gap: the pre-registered
 statistic is unchanged, the post-hoc ones separate flips, and the two parts are labelled."""
+import math
+
 import numpy as np
 import pytest
 
@@ -9,7 +11,7 @@ from bcwm.eval import flips
 from bcwm.eval.diagnostic import KEYS, rho_diff_ci, rho_diff_ci_clustered, spearman_ci
 from bcwm.eval.flips import TORSO_KEY, flip_columns
 from bcwm.pipeline.flip_report import (VIEWS, build_flip_report, corr_stats, flip_summary, partial_rank_corr,
-                                       partial_rho_diff_ci, rho_diff_stats)
+                                       partial_rho_diff_ci, rho_diff_stats, run_cluster_labels)
 
 
 def synthetic_rows(n_runs=6, per_run=10, seed=0):
@@ -86,6 +88,36 @@ def test_insufficient_data_and_single_run():
     s = rho_diff_stats(one_run, "gap", 50)
     assert s["row"] is not None and s["clustered"] is None   # one run cannot be cluster-resampled
     assert "n/a (need at least 2 groups" in build_flip_report(one_run, n_boot=50)
+
+
+def test_clustered_ci_groups_rows_by_run_identity():
+    """The cluster label the clustered CI is built on is the run identity (arm, seed): one cluster per distinct
+    run, and two rows of the same run always share a label. `plan2-rulings.md:136` recorded that nothing pinned
+    this, so a label that silently dropped `seed` (pooling two runs) or `arm` would not have been caught."""
+    rows = synthetic_rows(n_runs=6, per_run=10)
+    labels = run_cluster_labels(rows)                        # the call flip_report itself makes
+    expected = {(r["arm"], r["seed"]) for r in rows}
+    assert len(labels) == len(rows)                          # one label per row, as `_cluster_rows` requires
+    assert len(set(labels)) == len(expected) == 6
+    by_label: dict = {}
+    for r, l in zip(rows, labels):
+        by_label.setdefault(l, set()).add((r["arm"], r["seed"]))
+    assert all(len(v) == 1 for v in by_label.values()), by_label   # no label ever mixes two runs
+    assert labels == [f"{r['arm']}/s{r['seed']}" for r in rows]    # the exact labels every clustered CI was built on
+    assert all(isinstance(l, str) for l in labels)           # strings: `_cluster_rows` splits tuple labels apart
+
+
+def test_one_run_leaves_the_clustered_ci_undefined():
+    """One contributing run must leave the clustered interval undefined with a stated reason while the row
+    bootstrap still returns a number, so a report can never show a pass beside a silently undefined honest CI."""
+    rows = synthetic_rows(n_runs=1, per_run=10)
+    stats = rho_diff_stats(rows, "gap", 50)
+    assert stats["runs"] == 1 and len(set(run_cluster_labels(rows))) == 1
+    assert stats["clustered"] is None                        # the clustered interval does not exist at all
+    assert stats["clustered_why"] and "group" in stats["clustered_why"].lower()
+    assert stats["row"] is not None and all(math.isfinite(v) for v in stats["row"])
+    assert stats["why"] is None                              # the row bootstrap's own reason stays empty
+    assert f"n/a ({stats['clustered_why']})" in build_flip_report(rows, n_boot=50)   # surfaced, not a bare n/a
 
 
 def test_pilot_report_appends_post_hoc_section_after_the_verdict(tmp_path):

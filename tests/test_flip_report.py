@@ -1,5 +1,7 @@
 """bcwm.pipeline.flip_report on synthetic rows where the flip rate drives the mean gap: the pre-registered
 statistic is unchanged, the post-hoc ones separate flips, and the two parts are labelled."""
+import re
+
 import numpy as np
 import pytest
 
@@ -8,8 +10,8 @@ from test_pilot import make_report
 from bcwm.eval import flips
 from bcwm.eval.diagnostic import KEYS, rho_diff_ci, rho_diff_ci_clustered, spearman_ci
 from bcwm.eval.flips import TORSO_KEY, flip_columns
-from bcwm.pipeline.flip_report import (VIEWS, build_flip_report, corr_stats, flip_summary, partial_rank_corr,
-                                       partial_rho_diff_ci, rho_diff_stats)
+from bcwm.pipeline.flip_report import (VIEWS, _md_cell, build_flip_report, corr_stats, flip_summary,
+                                       partial_rank_corr, partial_rho_diff_ci, rho_diff_stats)
 
 
 def synthetic_rows(n_runs=6, per_run=10, seed=0):
@@ -32,6 +34,11 @@ def synthetic_rows(n_runs=6, per_run=10, seed=0):
                        n_flipped=n_flipped, n_eval_episodes=10, flip_source="torso", flip_rule="rule-x")
             rows.append(row)
     return rows
+
+
+def _cell_seps(row: str) -> int:
+    r"""Cell separators = pipes NOT backslash-escaped. A `\|` renders as a literal pipe inside a cell."""
+    return len(re.findall(r"(?<!\\)\|", row))
 
 
 def test_preregistered_statistic_is_exactly_rho_diff_ci_on_the_same_rows():
@@ -64,7 +71,8 @@ def test_report_labels_preregistered_before_post_hoc():
     pre, post = text.index("PRE-REGISTERED"), text.index("POST-HOC (not pre-registered")
     assert pre < post
     assert "ρ(oracle_bellman_err, gap) − ρ(oracle_latent_err, gap)" in text[pre:post]
-    assert f"| {VIEWS['unflipped'][0]} |" in text[post:] and f"| {VIEWS['covariate'][0]} |" in text[post:]
+    assert f"| {_md_cell(VIEWS['unflipped'][0])} |" in text[post:]
+    assert f"| {_md_cell(VIEWS['covariate'][0])} |" in text[post:]
     assert "diag_win" in text[pre:post] and "diag_win" not in text[post:]
     for k in (*KEYS, "gap"):
         assert f"| {k} |" in text[post:]
@@ -176,9 +184,21 @@ def test_report_has_the_views_table():
     text = build_flip_report(flip_driven_rows(), n_boot=100)
     post = text[text.index("POST-HOC"):]
     for label, *_ in VIEWS.values():
-        assert f"| {label} |" in post
+        assert f"| {_md_cell(label)} |" in post
     assert "| oracle_bellman_err_unflipped |" in post
     assert "n/a" not in text and "insufficient" not in text
+
+
+def test_covariate_row_cell_count_matches_header():
+    """A label containing a markdown pipe must not add a cell (flip_report.py:59 -> :189)."""
+    md = build_flip_report(synthetic_rows())
+    lines = [l for l in md.splitlines() if l.startswith("|")]
+    header = next(l for l in lines if "metric" in l or "view" in l)
+    n = _cell_seps(header)
+    for row in lines:
+        if "covariate" in row:
+            assert _cell_seps(row) == n, f"covariate row has {_cell_seps(row)} cells, header has {n}"
+            assert r"\|" in row          # and the pipe survives as escaped literal text, not stripped
 
 
 def _episode(kind: str, n=200) -> dict:

@@ -11,8 +11,9 @@ and no checkpoint can be replayed on this machine. Everything below comes from t
 file's and `metrics.jsonl`'s; where this document computes anything further it is a decomposition of them, and
 the command is given. The flip columns were scored on the canonical `bcwm.eval.flips` rule — `flip_rule`:
 `torso_zz median<0.3 over last 100 (proxy: mean reward<0.1)`, `flip_source` `torso` — **not** the
-`< 0.5 over the last 50` rule of `sim_absorbing.py` / `bc_frozen_latents.py` (§6/§7 of the cheetah-flips doc).
-g2's flip counts are therefore not directly comparable with run A or G1.
+`< 0.5 over the last 50` rule: the one `sim_absorbing.py` still uses, and the one `scripts/bc_frozen_latents.py`
+used for the runs in §6/§7 of the cheetah-flips doc (the script has since moved to the shared rule). g2's flip
+counts are therefore not directly comparable with run A or G1.
 
 Reproducing: `scripts/diag_flips.py --from-rows` reports without a simulator, a rebuild or a GPU. It expects
 `<out-root>/<arm>/s<seed>`, while the evidence sits at `runs/g2/ours-s0`, so the run was pointed at through a

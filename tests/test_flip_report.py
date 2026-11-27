@@ -100,8 +100,9 @@ def test_insufficient_data_and_single_run():
 
 def test_clustered_ci_groups_rows_by_run_identity():
     """The cluster label the clustered CI is built on is the run identity (arm, seed): one cluster per distinct
-    run, and two rows of the same run always share a label. `plan2-rulings.md:136` recorded that nothing pinned
-    this, so a label that silently dropped `seed` (pooling two runs) or `arm` would not have been caught."""
+    run, and two rows of the same run always share a label. Closes the rulings-ledger reading "no test pins the
+    cluster labels passed to the clustered CI" (cited by text: the line differs between branches). Without
+    this, a label that silently dropped `seed` (pooling two runs) or `arm` would not have been caught."""
     rows = synthetic_rows(n_runs=6, per_run=10)
     labels = run_cluster_labels(rows)                        # the call flip_report itself makes
     expected = {(r["arm"], r["seed"]) for r in rows}
@@ -111,7 +112,13 @@ def test_clustered_ci_groups_rows_by_run_identity():
     for r, l in zip(rows, labels):
         by_label.setdefault(l, set()).add((r["arm"], r["seed"]))
     assert all(len(v) == 1 for v in by_label.values()), by_label   # no label ever mixes two runs
-    assert labels == [f"{r['arm']}/s{r['seed']}" for r in rows]    # the exact labels every clustered CI was built on
+    # The format is NOT numerically load-bearing: `_cluster_rows` groups by label identity and returns row
+    # indices, so the text never enters a computation and `ours-0` would give identical numbers. It is pinned
+    # because `test_preregistered_statistic_is_exactly_rho_diff_ci_on_the_same_rows` hard-codes this format
+    # while claiming to compare "the call flip_report makes": if the format changed, that test would stay
+    # green while silently no longer testing the module's own labels. `scripts/rescore_flips.py` (:100, :117)
+    # rebuilds the same string with no shared constant, so one pin serves both.
+    assert labels == [f"{r['arm']}/s{r['seed']}" for r in rows]
     assert all(isinstance(l, str) for l in labels)           # strings: `_cluster_rows` splits tuple labels apart
 
 

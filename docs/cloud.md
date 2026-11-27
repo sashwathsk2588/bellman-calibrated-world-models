@@ -458,7 +458,8 @@ pre-R13 `runs/pilot/ours/s0` (stamp `5c647b8297-cc7e6b1353-v9e4bd1`), whose agen
 current `act`. The cached s0 teacher and world model match the R14 keys, so a new run reuses Phases 0-1.
 
 **Inline, in a new run.** `run_arm` labels flips during each checkpoint's evaluation, logs the flip columns and
-`oracle_*_err_unflipped` per row, and after every checkpoint rewrites `flips.json` (every view as (diff, lo, hi))
+`oracle_*_err_unflipped` per row, and after every checkpoint rewrites `flips.json` (every view: `n`, `dropped`,
+`filtered`, `runs`, `row` and `clustered` as (diff, lo, hi), and the reasons `why` and `clustered_why`)
 and `flips.md` next to `metrics.jsonl`. No replay step. Use a fresh out-root: the stale `runs/pilot/ours/s0`
 would make `launch` exit 2.
 

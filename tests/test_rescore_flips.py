@@ -1,6 +1,8 @@
 """scripts/rescore_flips.py: the g2 flip rescore. It reproduces a run's recorded views from `metrics.jsonl`
 alone -- no rebuild, no simulator, no cached artifacts -- refuses to pool rows scored under a different flip
-rule, and reports a mismatch with the recorded numbers as a finding (exit 3) rather than overwriting them.
+rule (exit 2, whether one stray row or a whole run written on the superseded rule, and asserted by the absence
+of the totals line rather than by the exit code alone), and reports a mismatch with the recorded numbers as a
+finding (exit 3) rather than overwriting them.
 It also has to be honest about what agreement proves: an empty stratum that "agrees" is labelled vacuous and
 left out of the count, and every per-view field is compared, not just the three carrying numbers.
 
@@ -138,6 +140,32 @@ def test_rows_scored_under_another_rule_are_refused(tmp_path, capsys):
     err = capsys.readouterr().err
     assert "was scored under flip_rule 'torso_zz median>0.5 over last 50'" in err
     assert FLIP_RULE in err and "diag_flips.py" in err      # the replay is the way to re-score it properly
+
+
+def test_a_whole_run_on_the_old_rule_is_refused_and_never_pooled(tmp_path, capsys):
+    """Review Focus 5. The test above taints one row of an otherwise-canonical run; this is the case that
+    actually exists on disk -- run A and G1 were scored end to end under the superseded rule ("flipped if
+    tail-median zz < 0.5": threshold 0.5 -> 0.3 and tail 50 -> 100, which act in OPPOSITE directions, so the
+    old and new `flip_rate` are incomparable in no guaranteed direction). A uniformly old-rule run must be
+    refused with exit 2, exactly like a mixed one: there is no quorum rule by which agreeing rows outvote the
+    code's own `FLIP_RULE`.
+
+    Exit 2 alone would not establish "never pooled", so this also asserts the totals line is absent: the script
+    prints `row_totals` only after `check_rule` passes, so its absence is what proves no rows were merged, no
+    report was built and no baseline comparison ran."""
+    mod = _script()
+    old_rule = "flipped if tail-median zz < 0.5"
+    rows = _rows(n_runs=2, per_run=5, flip_rule=old_rule)       # `_rows` applies the edit to EVERY row
+    assert {r["flip_rule"] for r in rows} == {old_rule}         # the whole run, not one stray row
+    rows_file = _write(tmp_path / "run" / "metrics.jsonl", rows)
+
+    assert mod.main(["--rows", str(rows_file), "--no-baseline", *N_BOOT]) == 2
+
+    captured = capsys.readouterr()          # once: readouterr() clears the buffer, so a second call is empty
+    out, err = captured.out, captured.err
+    assert f"was scored under flip_rule {old_rule!r}" in err
+    assert FLIP_RULE in err and "diag_flips.py" in err          # the replay, not a pooled number
+    assert "rows from" not in out                               # `row_totals` never ran: nothing was pooled
 
 
 def test_rows_written_before_the_flip_columns_are_refused(tmp_path, capsys):

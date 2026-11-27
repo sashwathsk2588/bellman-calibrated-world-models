@@ -519,8 +519,14 @@ so `bcwm` resolves to the editable install (the main checkout) and an unmerged m
 
 ### Preflight before committing to a run A / G1 re-score: list the volume first
 
-**Nobody has run any of the commands in this subsection. They are written for the author to run; no agent
-launches a Pod.** Every one of them is read-only except where noted.
+**RUN 2026-11-27, and the traces SURVIVE** — verified figures below, replacing what were predictions. The
+commands stay here because they are the right preflight before any future re-score. **No agent launches a Pod:
+this listing was run by the author.** Every command is read-only.
+
+**Caveat for anyone who runs these: the volume mounts READ-WRITE by default** (the platform log says so
+explicitly). Nothing here writes, and the 2026-11-27 listing wrote nothing, but a re-score run on the same Pod
+is one careless `--save-dir` or output flag away from writing into `/workspace/runs`. Point re-score outputs
+somewhere else deliberately.
 
 **Why listing comes first.** Run A's and G1's per-episode `torso_zz` traces are the only way to re-score their
 flip rates onto the current `bcwm.eval.flips` rule — the rows alone cannot do it (`rescore_flips.py` enforces
@@ -528,39 +534,59 @@ the rule and refuses them, exit 2), so the re-score needs the `.npz` traces, not
 records that both runs passed `--save-dir` and wrote those traces to the volume. But **"written once" is not
 "there now"**: the last time anyone looked at this volume was **2026-11-13**, and what that check recorded is
 the paragraph above ("As of 2026-11-13 the volume holds no R14 pilot checkpoints"). That check **predates every
-run whose traces are now wanted** — run A (Nov 15 01:18), G1 (Nov 15 16:51) and g2 (Nov 15 18:26) — so it says
-**nothing** about whether their traces survive. Listing the volume costs minutes of a $0.06/h CPU Pod; planning a
-re-score around traces that were cleaned up costs the whole plan.
+run whose traces are now wanted** — run A, G1 and g2 all ran on **Nov 15**, two days later — so it says
+**nothing** about whether their traces survive. Listing the volume cost minutes of a $0.06/h CPU Pod; planning a
+re-score around traces that had been cleaned up would have cost the whole plan. The listing is what converted
+"the script passed `--save-dir`" into "the files are on the volume today".
 
 **What to look for.** Per `scripts/bc_frozen_latents.py`, each cell writes `zz_sigma{sigma:g}_{step:07d}.npz`
 (arrays: `score`, plus `ep0000`...`ep0029`, one float32 torso-zz trace per eval episode) alongside
-`bc_sigma{sigma:g}_{step:07d}.pkl` (actor params). Expected, from the recorded commands in
-`findings/2026-11-12-cheetah-flips.md` §6/§7:
+`bc_sigma{sigma:g}_{step:07d}.pkl` (actor params). **Verified present 2026-11-27** (CPU Pod `nprfn4o41e2447`,
+$0.06/h, EU-RO-1, volume `hxahiqo0cn` at `/workspace`; `ls`/`find`/`du` only, Pod then deleted and confirmed
+gone). Sweeps are the recorded commands in `findings/2026-11-12-cheetah-flips.md` §6/§7:
 
-| run | volume path | sweep | expected `zz_*.npz` | reported size (traces + ckpts) |
-|---|---|---|---|---|
-| A | `/workspace/runs/bc_noise/s0` | σ ∈ {0, 0.1, 0.3} × steps {10k, 25k, 50k, 100k} | **12** | 88 MB |
-| G1 | `/workspace/runs/bc_g1` | σ = 0 × steps {1k, 2.5k, 5k, 10k, 20k} | **5** | 38 MB |
+| run | volume path (**verified**) | sweep | `zz_*.npz` | each | `du -sh` | trace mtimes |
+|---|---|---|---|---|---|---|
+| A | `/workspace/runs/bc_noise/s0` | σ ∈ {0, 0.1, 0.3} × steps {10k, 25k, 50k, 100k} | **12** | 67,824 B | 88M | Nov 15 01:20–01:31 |
+| G1 | `/workspace/runs/bc_g1/s0` | σ = 0 × steps {1k, 2.5k, 5k, 10k, 20k} | **5** | 67,824 B | 40M | Nov 15 22:46–22:50 |
 
-Note G1's path has **no `/s0`** — that is what the script was given, not a typo here. A partial result is still a
-result: if run A's σ = 0 cells survive and the σ = 0.1 / 0.3 cells do not, the within-σ = 0 step trend is still
-re-scorable and the noise sweep is not.
+17 traces in total. Run A also carries its 12 `bc_sigma*.pkl` actor checkpoints at 7,393,504 B each.
+
+**G1's traces are at `bc_g1/s0/`, NOT `bc_g1/`.** This is a correction: `bc_frozen_latents.py`'s docstring and
+`findings/2026-11-12-cheetah-flips.md` §7 both give the **parent**, `/workspace/runs/bc_g1`, and an earlier
+revision of this subsection repeated it. The listing settles it — `bc_g1/` holds a directory `s0/` with the five
+`.npz` files in it, beside the copied-down `s0.csv`, `s0.curve.csv`, `s0.log` and `s0.scales.json`. **A re-score
+pointed at the parent finds no `.npz` at all** and would look exactly like "the traces are gone".
+
+A partial result would still have been a result, and this stays true for future checks: if run A's σ = 0 cells
+survive and the σ = 0.1 / 0.3 cells do not, the within-σ = 0 step trend is re-scorable and the noise sweep is
+not.
 
 ```bash
 # On a CPU Pod with the volume attached (see "CPU Pod setup" above: volume hxahiqo0cn at /workspace,
 # verified 2026-11-13 with a cpu3c Pod in EU-RO-1, read-write; `--wait` timed out on create, so read the
 # mapped SSH ip:port with `pod get` rather than relying on `--wait`). Read-only, measures nothing.
 ls -la /workspace/runs/                                      # is anything still there at all?
-ls -la /workspace/runs/bc_noise/s0/ /workspace/runs/bc_g1/   # the two directories that matter
-ls -1 /workspace/runs/bc_noise/s0/zz_sigma*.npz 2>/dev/null | wc -l    # expect 12
-ls -1 /workspace/runs/bc_g1/zz_sigma*.npz     2>/dev/null | wc -l      # expect 5
-du -sh /workspace/runs/bc_noise/s0 /workspace/runs/bc_g1     # expect ~88 MB / ~38 MB
+ls -la /workspace/runs/bc_noise/s0/ /workspace/runs/bc_g1/s0/   # the two that matter (note G1's /s0)
+ls -1 /workspace/runs/bc_noise/s0/zz_sigma*.npz 2>/dev/null | wc -l    # 2026-11-27: 12
+ls -1 /workspace/runs/bc_g1/s0/zz_sigma*.npz    2>/dev/null | wc -l    # 2026-11-27: 5
+du -sh /workspace/runs/bc_noise/s0 /workspace/runs/bc_g1/s0  # 2026-11-27: 88M / 40M
 find /workspace/runs -name 'zz_sigma*.npz' -printf '%TF %TT %10s  %p\n' | sort   # mtimes: Nov 15, not Nov 13
 ```
 
-The `find` line is the one that settles it: a trace written on **Nov 15** is run A's or G1's, whereas anything
-dated on or before Nov 13 is the stale pre-R13 material the paragraph above describes. Counts and mtimes
-together distinguish "the traces are there" from "something is there".
+The `find` line is the one that settled it, and it is the instrument to reuse: a trace written on **Nov 15** is
+run A's or G1's, whereas anything dated on or before Nov 13 is the stale pre-R13 material described above.
+Counts and mtimes together distinguish "the traces are there" from "something is there". On 2026-11-27 every
+trace came back Nov 15, and G1's 22:46–22:50 window sits inside the Pod lifetime §7 records (created 22:42:27Z,
+deleted 22:51:29Z) — independent corroboration that these are G1's own traces.
+
+Also on the volume, outside this preflight's scope: `/workspace/runs/g2` and `/workspace/runs/g3` (Nov 16
+03:56), `bcwm.bundle`, `gpu-run-2.bundle`, and `runA.sh` / `runA2.sh` / `runG1.sh` / `runG2.sh` / `runG3.sh`.
+
+**The consequence, which is the point of having looked.** `flip_rate`, `on_back_rate` and the
+unflipped / flipped score means for both old runs are recomputable from these `.npz` files, so run A and G1 can
+be brought onto the current `bcwm.eval.flips` rule **with no GPU rerun** — which is the only thing that makes
+old and new `flip_rate` comparable at all. Until that re-score happens, do not plot them on one axis.
 
 **Then, and only then, the coverage preflight.** `--dry-run` preflights every input — run dir, `metrics.jsonl`,
 the `ckpt_*.pkl`, the dataset directory and the world-model cache key derived from the run's own rows — and

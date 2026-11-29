@@ -1,0 +1,12 @@
+{
+  "out_dir": "/workspace/runs/g3/g3b-ensemble-es4",
+  "final_score": 53.63869170244329,
+  "final_gap": -3.8285013060108644,
+  "n_checkpoints": 4,
+  "gpu_hours_by_phase": {
+    "phase0_teacher": 0.0,
+    "phase1_world_model": 3.959937900718716e-05,
+    "phase2_support": 0.05257560523847739,
+    "phase3_agent": 0.8644937123156463
+  }
+}

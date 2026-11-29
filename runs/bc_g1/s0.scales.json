@@ -1,0 +1,8 @@
+{
+ "deter_dim": 512,
+ "deter_col_std": 0.29412080577206756,
+ "deter_resample_rms": 0.03540980145468718,
+ "probs_dim": 1024,
+ "probs_col_std": 0.02227213802494736,
+ "probs_resample_rms": 0.014635500053882039
+}

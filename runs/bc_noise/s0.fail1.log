@@ -1,0 +1,72 @@
+setup start 2026-11-15T01:16:36Z
+commit 4a6db1cc6c649118d7e90ef8e5c9d7f801baaa5a
+perl: warning: Setting locale failed.
+perl: warning: Please check that your locale settings:
+	LANGUAGE = (unset),
+	LC_ALL = (unset),
+	LANG = "en_US.UTF-8"
+    are supported and installed on your system.
+perl: warning: Falling back to the standard locale ("C").
+debconf: delaying package configuration, since apt-utils is not installed
+
+[notice] A new release of pip is available: 24.0 -> 26.3
+[notice] To update, run: pip install --upgrade pip
+
+[notice] A new release of pip is available: 24.0 -> 26.3
+[notice] To update, run: pip install --upgrade pip
+
+[notice] A new release of pip is available: 24.0 -> 26.3
+[notice] To update, run: pip install --upgrade pip
+jax 0.10.2 [CudaDevice(id=0)]
+setup done 2026-11-15T01:17:43Z
+cheetah_run/medium s0 (ours world model cheetah_run-medium-s0-28acc9e2d3-0688a586ef-v35913f): 80000 train / 9000 held-out transitions; sigmas [0.0, 0.1, 0.3], steps [10000, 25000, 50000, 100000], 30 eval episodes, flipped if tail-median zz < 0.5
+feature scales (held-out): deter_dim 512, deter_col_std 0.2941, deter_resample_rms 0.03546, probs_dim 1024, probs_col_std 0.02227, probs_resample_rms 0.01466
+/root/venv/lib/python3.11/site-packages/glfw/__init__.py:917: GLFWError: (65550) b'X11: The DISPLAY environment variable is missing'
+  warnings.warn(message, GLFWError)
+WARNING:absl:compiler attribute 'settotalmass' is deprecated and will be removed in a future release: scale the masses and densities in the model, or call mj_setTotalmass and mj_setConst on the compiled model
+/root/venv/lib/python3.11/site-packages/glfw/__init__.py:917: GLFWError: (65537) b'The GLFW library is not initialized'
+  warnings.warn(message, GLFWError)
+wall clock 0.005 h
+Traceback (most recent call last):
+  File "/root/QRLWorld/scripts/bc_frozen_latents.py", line 278, in <module>
+    sys.exit(main())
+             ^^^^^^
+  File "/root/QRLWorld/scripts/bc_frozen_latents.py", line 263, in main
+    rows += run_sigma(cfg, args, wm, train_lat, held_lat, sigma, steps, eval_seed, env_factory)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/QRLWorld/scripts/bc_frozen_latents.py", line 192, in run_sigma
+    res = evaluate(cfg, args.task, wm, params, eval_seed, args.eval_episodes, factory)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/QRLWorld/bcwm/eval/evaluate.py", line 102, in evaluate
+    episode, raw, gap, q0 = _run_episode(cfg, wm, agent, env, jax.random.fold_in(key, i))
+                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/QRLWorld/bcwm/eval/evaluate.py", line 62, in _run_episode
+    image = np.asarray(env.reset(), np.uint8)
+                       ^^^^^^^^^^^
+  File "/root/QRLWorld/scripts/bc_frozen_latents.py", line 97, in reset
+    frame = self._env.reset()
+            ^^^^^^^^^^^^^^^^^
+  File "/root/QRLWorld/bcwm/envs/dmc.py", line 39, in reset
+    return self._render()
+           ^^^^^^^^^^^^^^
+  File "/root/QRLWorld/bcwm/envs/dmc.py", line 27, in _render
+    return self._env.physics.render(IMAGE_SIZE, IMAGE_SIZE, camera_id=CAMERA_ID)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/venv/lib/python3.11/site-packages/dm_control/mujoco/engine.py", line 223, in render
+    camera = Camera(
+             ^^^^^^^
+  File "/root/venv/lib/python3.11/site-packages/dm_control/mujoco/engine.py", line 734, in __init__
+    if self._physics.contexts.mujoco is not None:
+       ^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/venv/lib/python3.11/site-packages/dm_control/mujoco/engine.py", line 556, in contexts
+    self._make_rendering_contexts()
+  File "/root/venv/lib/python3.11/site-packages/dm_control/mujoco/engine.py", line 542, in _make_rendering_contexts
+    mujoco_context = wrapper.MjrContext(self.model, render_context)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/venv/lib/python3.11/site-packages/dm_control/mujoco/wrapper/core.py", line 623, in __init__
+    ptr = ctx.call(mujoco.MjrContext, model.ptr, font_scale)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/venv/lib/python3.11/site-packages/dm_control/_render/executor/render_executor.py", line 138, in call
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+mujoco.FatalError: an OpenGL platform library has not been loaded into this process, this most likely means that a valid OpenGL context has not been created before mjr_makeContext was called

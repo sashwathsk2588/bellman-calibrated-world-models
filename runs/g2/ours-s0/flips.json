@@ -1,0 +1,85 @@
+{
+ "views": {
+  "all": {
+   "n": 4,
+   "dropped": 0,
+   "filtered": 0,
+   "runs": 1,
+   "row": [
+    0.7999999999999998,
+    0.0,
+    2.0000000000000004
+   ],
+   "clustered": null,
+   "why": null,
+   "clustered_why": "need at least 2 groups to resample runs, got 1"
+  },
+  "unflipped": {
+   "n": 4,
+   "dropped": 0,
+   "filtered": 0,
+   "runs": 1,
+   "row": [
+    0.7999999999999998,
+    0.0,
+    2.0000000000000004
+   ],
+   "clustered": null,
+   "why": null,
+   "clustered_why": "need at least 2 groups to resample runs, got 1"
+  },
+  "covariate": {
+   "n": 4,
+   "dropped": 0,
+   "filtered": 0,
+   "runs": 1,
+   "row": [
+    0.9999999999999992,
+    -8.881784197001252e-16,
+    2.000000000000004
+   ],
+   "clustered": null,
+   "why": null,
+   "clustered_why": "need at least 2 groups to resample runs, got 1"
+  },
+  "strat_none": {
+   "n": 0,
+   "dropped": 0,
+   "filtered": 4,
+   "runs": 0,
+   "row": null,
+   "clustered": null,
+   "why": "too few rows",
+   "clustered_why": "too few rows"
+  },
+  "strat_some": {
+   "n": 4,
+   "dropped": 0,
+   "filtered": 0,
+   "runs": 1,
+   "row": [
+    0.7999999999999998,
+    0.0,
+    2.0000000000000004
+   ],
+   "clustered": null,
+   "why": null,
+   "clustered_why": "need at least 2 groups to resample runs, got 1"
+  },
+  "gap_only": {
+   "n": 4,
+   "dropped": 0,
+   "filtered": 0,
+   "runs": 1,
+   "row": [
+    0.9999999999999998,
+    0.0,
+    2.0000000000000004
+   ],
+   "clustered": null,
+   "why": null,
+   "clustered_why": "need at least 2 groups to resample runs, got 1"
+  }
+ },
+ "excluded_steps": []
+}

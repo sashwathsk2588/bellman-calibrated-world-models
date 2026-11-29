@@ -1,0 +1,36 @@
+setup start 2026-11-15T22:43:46Z
+commit 4737e0493afa83f9b17f5fb0e90bdbffdd92be07
+perl: warning: Setting locale failed.
+perl: warning: Please check that your locale settings:
+	LANGUAGE = (unset),
+	LC_ALL = (unset),
+	LANG = "en_US.UTF-8"
+    are supported and installed on your system.
+perl: warning: Falling back to the standard locale ("C").
+debconf: delaying package configuration, since apt-utils is not installed
+
+[notice] A new release of pip is available: 24.0 -> 26.3
+[notice] To update, run: pip install --upgrade pip
+
+[notice] A new release of pip is available: 24.0 -> 26.3
+[notice] To update, run: pip install --upgrade pip
+
+[notice] A new release of pip is available: 24.0 -> 26.3
+[notice] To update, run: pip install --upgrade pip
+jax 0.10.2 [CudaDevice(id=0)]
+setup done 2026-11-15T22:45:06Z
+cheetah_run/medium s0 (ours world model cheetah_run-medium-s0-28acc9e2d3-0688a586ef-v35913f): 80000 train / 9000 held-out transitions; sigmas [0.0], steps [1000, 2500, 5000, 10000, 20000], 30 eval episodes, flipped if tail-median zz < 0.5
+feature scales (held-out): deter_dim 512, deter_col_std 0.2941, deter_resample_rms 0.03541, probs_dim 1024, probs_col_std 0.02227, probs_resample_rms 0.01464
+WARNING:absl:compiler attribute 'settotalmass' is deprecated and will be removed in a future release: scale the masses and densities in the model, or call mj_setTotalmass and mj_setConst on the compiled model
+sigma 0     step    1000  score  39.81  flip 0.43 (on back 0.43)  unflipped  47.16  BC mse train 0.0403 held 0.0453
+WARNING:absl:compiler attribute 'settotalmass' is deprecated and will be removed in a future release: scale the masses and densities in the model, or call mj_setTotalmass and mj_setConst on the compiled model
+sigma 0     step    2500  score  49.42  flip 0.03 (on back 0.00)  unflipped  49.48  BC mse train 0.0336 held 0.0432
+WARNING:absl:compiler attribute 'settotalmass' is deprecated and will be removed in a future release: scale the masses and densities in the model, or call mj_setTotalmass and mj_setConst on the compiled model
+sigma 0     step    5000  score  50.42  flip 0.00 (on back 0.00)  unflipped  50.42  BC mse train 0.0286 held 0.0440
+WARNING:absl:compiler attribute 'settotalmass' is deprecated and will be removed in a future release: scale the masses and densities in the model, or call mj_setTotalmass and mj_setConst on the compiled model
+sigma 0     step   10000  score  51.74  flip 0.00 (on back 0.00)  unflipped  51.74  BC mse train 0.0212 held 0.0482
+WARNING:absl:compiler attribute 'settotalmass' is deprecated and will be removed in a future release: scale the masses and densities in the model, or call mj_setTotalmass and mj_setConst on the compiled model
+sigma 0     step   20000  score  49.49  flip 0.07 (on back 0.07)  unflipped  51.20  BC mse train 0.0132 held 0.0560
+R15 rule (check every 1250 BC updates = 2500 agent steps, patience 4, min gain 1%), sigma 0: freezes at BC step 7500 (~agent step 15000, check 6), restoring BC step 2500 (held mse 0.0432)
+wall clock 0.092 h
+RUN_G1_EXIT 0 2026-11-15T22:50:40Z

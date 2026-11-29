@@ -1,0 +1,29 @@
+run start 2026-11-15T01:18:46Z
+cheetah_run/medium s0 (ours world model cheetah_run-medium-s0-28acc9e2d3-0688a586ef-v35913f): 80000 train / 9000 held-out transitions; sigmas [0.0, 0.1, 0.3], steps [10000, 25000, 50000, 100000], 30 eval episodes, flipped if tail-median zz < 0.5
+feature scales (held-out): deter_dim 512, deter_col_std 0.2941, deter_resample_rms 0.0354, probs_dim 1024, probs_col_std 0.02227, probs_resample_rms 0.01463
+WARNING:absl:compiler attribute 'settotalmass' is deprecated and will be removed in a future release: scale the masses and densities in the model, or call mj_setTotalmass and mj_setConst on the compiled model
+sigma 0     step   10000  score  50.02  flip 0.07 (on back 0.07)  unflipped  51.17  BC mse train 0.0212 held 0.0482
+WARNING:absl:compiler attribute 'settotalmass' is deprecated and will be removed in a future release: scale the masses and densities in the model, or call mj_setTotalmass and mj_setConst on the compiled model
+sigma 0     step   25000  score  46.98  flip 0.17 (on back 0.17)  unflipped  51.22  BC mse train 0.0111 held 0.0588
+WARNING:absl:compiler attribute 'settotalmass' is deprecated and will be removed in a future release: scale the masses and densities in the model, or call mj_setTotalmass and mj_setConst on the compiled model
+sigma 0     step   50000  score  41.84  flip 0.20 (on back 0.13)  unflipped  47.31  BC mse train 0.0067 held 0.0660
+WARNING:absl:compiler attribute 'settotalmass' is deprecated and will be removed in a future release: scale the masses and densities in the model, or call mj_setTotalmass and mj_setConst on the compiled model
+sigma 0     step  100000  score  42.16  flip 0.23 (on back 0.13)  unflipped  48.19  BC mse train 0.0041 held 0.0722
+WARNING:absl:compiler attribute 'settotalmass' is deprecated and will be removed in a future release: scale the masses and densities in the model, or call mj_setTotalmass and mj_setConst on the compiled model
+sigma 0.1   step   10000  score  41.93  flip 0.47 (on back 0.47)  unflipped  50.91  BC mse train 0.0293 held 0.0414
+WARNING:absl:compiler attribute 'settotalmass' is deprecated and will be removed in a future release: scale the masses and densities in the model, or call mj_setTotalmass and mj_setConst on the compiled model
+sigma 0.1   step   25000  score  39.05  flip 0.53 (on back 0.47)  unflipped  49.41  BC mse train 0.0217 held 0.0430
+WARNING:absl:compiler attribute 'settotalmass' is deprecated and will be removed in a future release: scale the masses and densities in the model, or call mj_setTotalmass and mj_setConst on the compiled model
+sigma 0.1   step   50000  score  31.51  flip 0.70 (on back 0.70)  unflipped  48.74  BC mse train 0.0164 held 0.0460
+WARNING:absl:compiler attribute 'settotalmass' is deprecated and will be removed in a future release: scale the masses and densities in the model, or call mj_setTotalmass and mj_setConst on the compiled model
+sigma 0.1   step  100000  score  30.02  flip 0.63 (on back 0.60)  unflipped  44.09  BC mse train 0.0123 held 0.0482
+WARNING:absl:compiler attribute 'settotalmass' is deprecated and will be removed in a future release: scale the masses and densities in the model, or call mj_setTotalmass and mj_setConst on the compiled model
+sigma 0.3   step   10000  score  18.11  flip 0.97 (on back 0.97)  unflipped  40.66  BC mse train 0.0373 held 0.0424
+WARNING:absl:compiler attribute 'settotalmass' is deprecated and will be removed in a future release: scale the masses and densities in the model, or call mj_setTotalmass and mj_setConst on the compiled model
+sigma 0.3   step   25000  score  15.95  flip 0.87 (on back 0.87)  unflipped  33.24  BC mse train 0.0339 held 0.0413
+WARNING:absl:compiler attribute 'settotalmass' is deprecated and will be removed in a future release: scale the masses and densities in the model, or call mj_setTotalmass and mj_setConst on the compiled model
+sigma 0.3   step   50000  score  16.61  flip 0.93 (on back 0.93)  unflipped  28.35  BC mse train 0.0313 held 0.0411
+WARNING:absl:compiler attribute 'settotalmass' is deprecated and will be removed in a future release: scale the masses and densities in the model, or call mj_setTotalmass and mj_setConst on the compiled model
+sigma 0.3   step  100000  score  19.41  flip 1.00 (on back 1.00)  unflipped    nan  BC mse train 0.0283 held 0.0421
+wall clock 0.217 h
+RUN_A_EXIT 0 2026-11-15T01:31:49Z

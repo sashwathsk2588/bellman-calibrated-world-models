@@ -1,0 +1,12 @@
+{
+  "out_dir": "/workspace/runs/g3/g3a-ours-es0",
+  "final_score": 46.05769748414574,
+  "final_gap": 12.292266147552962,
+  "n_checkpoints": 4,
+  "gpu_hours_by_phase": {
+    "phase0_teacher": 0.0,
+    "phase1_world_model": 3.4214056666112606e-05,
+    "phase2_support": 0.011272252259206854,
+    "phase3_agent": 0.9048862216243935
+  }
+}

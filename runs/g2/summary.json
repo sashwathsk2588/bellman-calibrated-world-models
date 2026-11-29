@@ -1,0 +1,12 @@
+{
+  "out_dir": "/workspace/runs/g2/ours-s0",
+  "final_score": 50.62851282409188,
+  "final_gap": -0.12602559681006983,
+  "n_checkpoints": 4,
+  "gpu_hours_by_phase": {
+    "phase0_teacher": 0.0,
+    "phase1_world_model": 2.7530065530704126e-05,
+    "phase2_support": 0.004813077805253366,
+    "phase3_agent": 0.8446437855994898
+  }
+}

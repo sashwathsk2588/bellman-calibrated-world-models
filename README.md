@@ -87,7 +87,7 @@ python scripts/run_arm.py --arm ours --task cheetah_run --dataset medium --seed 
 ## How this was built
 
 I'm the author and I made the research decisions. Most of the code was written with AI coding agents
-(Claude Code), using a spec → plan → test-driven implementation → review loop. The plans and the decision ledgers in
+(Claude Code), using a spec → plan → test-driven implementation → review loop, as a 3x2 cmux workflow with a lead-agent, two implementer agents, one tester, reviewer, and an auditor respectively. The plans and the decision ledgers in
 `docs/superpowers/plans/` record each choice made along the way, with the reason and its cost if wrong. In the spec,
 choices proposed by the agent are marked **(my call)**.
 

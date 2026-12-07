@@ -205,7 +205,7 @@ def _view_row(label: str, s: dict) -> str:
 
 def _corr_cell(s: dict) -> str:
     c = s["clustered"]
-    return f"insufficient data ({s['clustered_why']})" if c is None else f"{_f(c[0])} {_ci(c)}"
+    return f"insufficient data ({_md_cell(s['clustered_why'])})" if c is None else f"{_f(c[0])} {_ci(c)}"
 
 
 def build_flip_report(rows: list[dict], n_boot: int = 2000, title: str = "Diagnostic with flips separated",

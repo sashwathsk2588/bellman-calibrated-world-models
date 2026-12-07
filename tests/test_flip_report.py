@@ -11,6 +11,7 @@ from test_pilot import make_report
 from bcwm.eval import flips
 from bcwm.eval.diagnostic import KEYS, rho_diff_ci, rho_diff_ci_clustered, spearman_ci
 from bcwm.eval.flips import TORSO_KEY, flip_columns
+from bcwm.pipeline import flip_report
 from bcwm.pipeline.flip_report import (VIEWS, _md_cell, build_flip_report, corr_stats, flip_summary,
                                        partial_rank_corr, partial_rho_diff_ci, rho_diff_stats,
                                        run_cluster_labels)
@@ -238,6 +239,28 @@ def test_covariate_row_cell_count_matches_header():
         if "covariate" in row:
             assert _cell_seps(row) == n, f"covariate row has {_cell_seps(row)} cells, header has {n}"
             assert r"\|" in row          # and the pipe survives as escaped literal text, not stripped
+
+
+def test_corr_row_cell_count_matches_header_when_the_reason_has_a_pipe(monkeypatch):
+    """A clustered_why containing a markdown pipe must not add a cell to the rho-vs-flip_rate table
+    (`_corr_cell`). Not reachable today (no ValueError message carries a pipe), so the clustered CI is made to
+    fail with one: the reason then travels the real `corr_stats` -> `_safe` -> `_corr_cell` path."""
+    def fail(*_a, **_k):
+        raise ValueError("fake reason | with a pipe")
+    monkeypatch.setattr(flip_report, "spearman_ci_clustered", fail)
+    lines = build_flip_report(synthetic_rows(), n_boot=50).splitlines()
+    h = next(i for i, l in enumerate(lines) if l.startswith("| metric |"))
+    n = _cell_seps(lines[h])
+    rows = []
+    for l in lines[h + 2:]:                                  # the table body: up to the first non-table line
+        if not l.startswith("|"):
+            break
+        rows.append(l)
+    assert len(rows) == len(KEYS) + 3                        # KEYS, the two unflipped keys, gap
+    for row in rows:
+        assert "fake reason" in row                          # the reason did reach this row
+        assert _cell_seps(row) == n, f"corr row has {_cell_seps(row)} separators, header has {n}: {row}"
+        assert r"\|" in row          # and the pipe survives as escaped literal text, not stripped
 
 
 def _episode(kind: str, n=200) -> dict:

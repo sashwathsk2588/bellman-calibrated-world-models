@@ -100,10 +100,15 @@ Both are one-line, docs/docstring only, and touch neither `bcwm/` nor `tests/`, 
 the source was itself wrong. No amount of document-reading could have caught it — only the volume listing did.
 Several other PASS findings rest on the same kind of verification, so consistency-with-source is not truth.
 
-## Follow-up left open (not folded into the merge, deliberately)
+## Follow-up left open (not folded into the merge, deliberately) — CLOSED
+
+**CLOSED** by `7eb14e7` (fix) and `88c0936` (test): `_corr_cell` (`bcwm/pipeline/flip_report.py:206-208`) now escapes
+`clustered_why` with `_md_cell`, pinned by
+`tests/test_flip_report.py::test_corr_row_cell_count_matches_header_when_the_reason_has_a_pipe`. The note below is
+kept as history and describes the code before that fix.
 
 `review`'s non-blocking nit: impl-b hardened two of three free-text interpolation sites. `_corr_cell`
-(`bcwm/pipeline/flip_report.py:203-205`) still interpolates `clustered_why` unescaped into a 5-cell row —
+(`bcwm/pipeline/flip_report.py:206-208`) still interpolates `clustered_why` unescaped into a 5-cell row —
 `review` probed it and a pipe in that message does add a separator. **Not reachable today** (no current
 `_safe`/`ValueError` message contains a pipe), which is the same condition as the `why` cells impl-b *did*
 harden, so it is defense-in-depth rather than a live defect. It was kept out of the merge on purpose: folding an
@@ -543,11 +548,13 @@ git commit -m "docs(plans): powered run spec and the diag_win ruling"
       before anyone budgets against it. CLAUDE.md is the author's file; not edited here.
 - [x] The covariate row's cell count matches its header, with a test that fails without the fix. Evidence:
       `_md_cell` used by `_view_row` (`bcwm/pipeline/flip_report.py:81`, `:199`);
-      `tests/test_flip_report.py::test_covariate_row_cell_count_matches_header` (`:231`). Checked 2026-12-06 by
+      `tests/test_flip_report.py::test_covariate_row_cell_count_matches_header` (`:232`). Checked 2026-12-06 by
       rendering the report: the covariate row has the header's 6 separators, and 7 with `_md_cell` bypassed
-      (pytest not run for this tick). Covers the views table only, not `_corr_cell` (`:206`).
+      (pytest not run for this tick). That check covers the views table. The correlation table was fixed later:
+      `_corr_cell` escapes `clustered_why` (`bcwm/pipeline/flip_report.py:208`, `7eb14e7`), pinned by
+      `tests/test_flip_report.py::test_corr_row_cell_count_matches_header_when_the_reason_has_a_pipe` (`:244`).
 - [x] Cluster labels are pinned by a test, with every reported number unchanged. Evidence:
-      `tests/test_flip_report.py::test_clustered_ci_groups_rows_by_run_identity` (`:101`) on `run_cluster_labels`
+      `tests/test_flip_report.py::test_clustered_ci_groups_rows_by_run_identity` (`:102`) on `run_cluster_labels`
       (`bcwm/pipeline/flip_report.py:87`). Checked 2026-12-06 against the refactor's parent (`037e311^`, hashes here
       are post-rewrite) on `synthetic_rows()` and g2's rows, `n_boot=200`: identical `flip_summary`; the one report
       line that differs is the separate pipe escape.

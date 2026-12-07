@@ -1,11 +1,12 @@
 # Author run checklist: the paid steps
 
-impl-1, 2026-12-06, for task T4. Written against `main` @ `12af5e8`.
+impl-1, 2026-12-06, for task T4. Written against `main` @ `12af5e8` (a post-rewrite hash).
 
 **Only the author launches these steps. No agent creates pods or touches Runpod.** This page doesn't add any
 commands of its own. Each command is copied verbatim from an existing runbook, with the `file:line` it came from.
 Where no runbook has an exact command or cost for a step, the page says so rather than writing one. Costs are the
-runbooks' own figures, cited, not new estimates. Line numbers are against `12af5e8`.
+runbooks' own figures, cited, not new estimates. Line numbers are against the consolidated tree
+(`consolidate-2026-12-06`). Commit hashes are labelled pre- or post-rewrite; `docs/commit-map.md` maps the two.
 
 Order: 1 (the re-score) is cheapest and needs no renderer. 3 (coverage) runs on a run that already exists and is
 read before the run it informs. 2 (the powered run) is the expensive one. The numbering follows the task's list.
@@ -20,14 +21,14 @@ The suggested order to run them is 1 → 3 → 2.
 **Why the named script does not fit.** `rescore_flips.py` reads only `metrics.jsonl` rows, never `.npz` traces
 (`scripts/rescore_flips.py:1-3` "from `metrics.jsonl` alone"; flags at `:174-187`, with no trace input). It does
 not re-apply the rule. It *enforces* it: a row whose `flip_rule` is not `bcwm.eval.flips.FLIP_RULE` exits 2
-(`scripts/rescore_flips.py:15-20`; `docs/cloud.md:497-501`). `docs/cloud.md:531-533` says it outright: "the rows
+(`scripts/rescore_flips.py:15-20`; `docs/cloud.md:497-501`). `docs/cloud.md:533-535` says it outright: "the rows
 alone cannot do it (`rescore_flips.py` enforces the rule and refuses them, exit 2), so the re-score needs the
 `.npz` traces". Run A and G1 were scored on §6's old rule, median zz < 0.5 over the last 50
 (`docs/superpowers/findings/2026-11-12-cheetah-flips.md:136`), so their rows would be refused. They are also
 `bc_frozen_latents.py` CSV outputs, not `run_arm` `metrics.jsonl`.
 
 **What the runbooks do give** is the read-only preflight that confirms the inputs. It was run once already, on
-2026-11-27 (`docs/cloud.md:566-576`):
+2026-11-27 (`docs/cloud.md:569-577`):
 
 ```bash
 # On a CPU Pod with the volume attached (see "CPU Pod setup" above: volume hxahiqo0cn at /workspace,
@@ -41,7 +42,7 @@ du -sh /workspace/runs/bc_noise/s0 /workspace/runs/bc_g1/s0  # 2026-11-27: 88M /
 find /workspace/runs -name 'zz_sigma*.npz' -printf '%TF %TT %10s  %p\n' | sort   # mtimes: Nov 15, not Nov 13
 ```
 
-**Inputs** (verified on the volume 2026-11-27; `docs/cloud.md:548-553`, `docs/superpowers/plans/2026-11-27-powered-run-spec.md:59-64`):
+**Inputs** (verified on the volume 2026-11-27; `docs/cloud.md:550-555`, `docs/superpowers/plans/2026-11-27-powered-run-spec.md:59-64`):
 
 | run | path | traces | sweep |
 |---|---|---|---|
@@ -49,16 +50,16 @@ find /workspace/runs -name 'zz_sigma*.npz' -printf '%TF %TT %10s  %p\n' | sort  
 | G1 | `/workspace/runs/bc_g1/s0` | 5 `zz_sigma0_*.npz` | σ = 0 × steps {1k, 2.5k, 5k, 10k, 20k} |
 
 Each `.npz` holds `score` plus `ep0000`…`ep0029`, one float32 torso-zz trace per eval episode
-(`docs/cloud.md:542-543`; written at `scripts/bc_frozen_latents.py:280`).
+(`docs/cloud.md:544-545`; written at `scripts/bc_frozen_latents.py:280`).
 
 > **Path trap: G1 is `bc_g1/s0/`, not `bc_g1/`.** The parent holds `s0/` (the traces) beside `s0.csv`,
 > `s0.curve.csv`, `s0.log` and `s0.scales.json`. A re-score pointed at the parent finds no `.npz` and looks
-> exactly like "the traces are gone" (`docs/cloud.md:555-560`; `powered-run-spec.md:73-76`).
+> exactly like "the traces are gone" (`docs/cloud.md:557-562`; `powered-run-spec.md:73-76`).
 
 > **The volume mounts read-write.** Point any output away from `/workspace/runs` on purpose
-> (`docs/cloud.md:526-529`).
+> (`docs/cloud.md:528-531`).
 
-**Cost.** For the listing: "minutes of a $0.06/h CPU Pod" (`docs/cloud.md:538`). The runbooks give **no cost for
+**Cost.** For the listing: "minutes of a $0.06/h CPU Pod" (`docs/cloud.md:540`). The runbooks give **no cost for
 the re-score itself**, because no command for it exists.
 
 **What is missing to make this step runnable.** Something must read the `zz_sigma*.npz` traces and apply
@@ -88,7 +89,7 @@ scored on is `bcwm.eval.flips.FLIP_RULE` (`bcwm/eval/flips.py:40`).
 runbooks are the pilot launch with `--arms`/`--seeds` and the inline flips report. They are copied below, and
 what differs is stated after them. Nothing here is composed.
 
-**Pilot launch, one run first** (`docs/cloud.md:659-664`, step 6a):
+**Pilot launch, one run first** (`docs/cloud.md:662-665`, step 6a):
 
 ```bash
 set -o pipefail
@@ -115,9 +116,9 @@ bcwm python scripts/diag_flips.py --out-root /workspace/runs/pilot-r14 --from-ro
   commands pass `--arms ours --seeds 0`. `scripts/pilot.py:41-44` accepts several arms and seeds (choices
   `pilot.ARMS` = ours, ensemble, base; `pilot.SEEDS` = 0, 1, 2), and `scripts/diag_flips.py:83-84` defaults to
   `--arms ours ensemble` and seeds 0-2. No runbook line writes that 6-run invocation out.
-- **The pilot's own report cannot read a 6-run out-root.** `pilot.py report` (`docs/cloud.md:754-758`) loads
+- **The pilot's own report cannot read a 6-run out-root.** `pilot.py report` (`docs/cloud.md:756-760`) loads
   "all nine runs" and raises if any is missing (`bcwm/pipeline/pilot.py:193-210`, which loops over all of `ARMS`,
-  including `base`). Without `base` it exits 1 and issues no verdict (`docs/cloud.md:761-764`). The `diag_flips.py`
+  including `base`). Without `base` it exits 1 and issues no verdict (`docs/cloud.md:763-766`). The `diag_flips.py`
   report path above has no such requirement.
 - **`--save-dir`.** The spec's row "`--save-dir` passed, and the traces copied down" (`powered-run-spec.md:32`)
   is about `bc_frozen_latents.py`'s flag. `scripts/pilot.py` and `scripts/run_arm.py` have no `--save-dir`
@@ -127,14 +128,16 @@ bcwm python scripts/diag_flips.py --out-root /workspace/runs/pilot-r14 --from-ro
   row. The default `actor_es_patience` is 0 (`bcwm/config.py:117`), which never freezes the actor (ruling R15,
   `2026-10-23-bcwm-plan2-rulings.md:85`). Passing `--override actor_es_patience=4`, as g2 did
   (`findings/2026-11-12-cheetah-flips.md:181`), would recreate g2's frozen-actor rows, so **do not pass it**.
-  `scripts/pilot.py` has no `--override` anyway; only `run_arm.py` does. `docs/cloud.md:871-874` requires override
+  `scripts/pilot.py` has no `--override` anyway; among the training launchers, only `run_arm.py` does.
+  `docs/cloud.md:873-876` requires override
   runs to stay outside `runs/pilot` and `runs/sweeps`.
 - **`gap` decorrelated from `step`, and some rows at `flip_rate` = 0** (`powered-run-spec.md:29-30`). The spec
   states these as requirements but names no flag or setting that achieves them.
 - **Out-root.** A stale complete run with another `config_stamp` makes `launch` exit 2 and launch nothing
-  (`docs/cloud.md:646-652`, `:463-464` "Use a fresh out-root"). The volume already holds `/workspace/runs/g3`,
-  dated Nov 16 03:56 (`powered-run-spec.md:78-79`, `docs/cloud.md:584-585`). Its results are in this tree as
-  `runs/g3/` (9 files, added in `78d31d2`). `g3.log` opens "setup start 2026-11-16T02:53:18Z" at commit `4737e04`.
+  (`docs/cloud.md:648-654`, `:463-464` "Use a fresh out-root"). The volume already holds `/workspace/runs/g3`,
+  dated Nov 16 03:56 (`powered-run-spec.md:78-79`, `docs/cloud.md:586-587`). Its results are in this tree as
+  `runs/g3/` (9 files, added in `78d31d2`, post-rewrite). `g3.log` opens "setup start 2026-11-16T02:53:18Z" at commit `4737e04`
+  (pre-rewrite; post-rewrite `8913f5e`).
   It holds two runs, each with `metrics.jsonl`, `flips.json`, `flips.md` and a `.summary.json`:
   - `g3a-ours-es0`: 4 rows, steps 25k-100k, `agent_actor_frozen_at` -1.0 (never froze).
   - `g3b-ensemble-es4`: 4 rows, steps 25k-100k, `agent_actor_frozen_at` 15000.0.
@@ -142,26 +145,27 @@ bcwm python scripts/diag_flips.py --out-root /workspace/runs/pilot-r14 --from-ro
   That earlier run is not this spec's run (see the name clash note above), so use a fresh out-root.
 
 **Inputs.** `/data/vd4rl` (cheetah_run / medium) and `/cache` on volume `hxahiqo0cn`. `ensemble` reuses the cached
-Phases 0-1 of `ours`, which is why `ours` runs first (`docs/cloud.md:624-626`; `bcwm/pipeline/pilot.py:41`). The
-pre-flight before any pilot launch is Steps 1-5 of `docs/cloud.md` (`:621-622`), and 6b/6c inspect `ours/s0`
-before fanning out (`docs/cloud.md:654-705`).
+Phases 0-1 of `ours`, which is why `ours` runs first (`docs/cloud.md:626-628`; `bcwm/pipeline/pilot.py:41`). The
+pre-flight before any pilot launch is Steps 1-5 of `docs/cloud.md` (`:623-624`), and 6b/6c inspect `ours/s0`
+before fanning out (`docs/cloud.md:656-707`).
 
 **Cost (runbook figures only).**
 - Per run: "one `ours/s0` run, ~4.2 GPU-h (~$2.4 at ~$0.57/h; ~$3.7 at the $0.89/h billed for the Secure Cloud
   Pod on 2026-11-07)" (`docs/cloud.md:475-476`).
 - Benchmark projection, RTX 4090: `ours` 2.19 h / `ensemble` 2.25 h per run (`docs/cloud.md:272`). That
-  benchmark was measured at commit `813aa7f`, the Plan 2 merge, before R13-R15 and `agent_feat`
+  benchmark was measured at commit `813aa7f` (pre-rewrite; post-rewrite `7537a20`), the Plan 2
+  merge, before R13-R15 and `agent_feat`
   (`docs/cloud.md:267`). The runbook says to rerun the timing benchmark on Plan 2 code before trusting its
   projection (`docs/cloud.md:256-257`).
 - 3 seeds of one TD3+BC arm: "~$7" (`findings/2026-11-12-cheetah-flips.md:72`).
 - The guard: before each run, `check_can_launch` reserves the per-run cap of 8 GPU-h at `gpu_usd_per_hour`
-  (`docs/cloud.md:726-729`; `bcwm/config.py:124-125`: $0.55/h, 8.0 h). It stops at `budget - reserve` ($350).
+  (`docs/cloud.md:728-731`; `bcwm/config.py:124-125`: $0.55/h, 8.0 h). It stops at `budget - reserve` ($350).
 - Observed comparable run: g2, one `ours` run at 100k agent steps on an A100 at $2.19/h, ~54 min, ~$1.98
   (`findings/2026-11-12-cheetah-flips.md:177`).
 - **No runbook gives a total for 6 runs.** It isn't composed here.
 
 **What it is read against: Gate 0, decided by the author on 2026-11-27, and fixed before the run**
-(`powered-run-spec.md:9-21`; also `2026-11-27-powered-diagnostic-run.md:144-156`):
+(`powered-run-spec.md:9-21`; also `2026-11-27-powered-diagnostic-run.md:149-161`):
 - **Verdict (pre-registered):** `diag_win` on the **row** bootstrap. `diff > DIAG_DIFF_MIN` (0.2) with the CI's
   lower end > 0, where `diff` is ρ(oracle_bellman_err, gap) − ρ(oracle_latent_err, gap) from `rho_diff_ci`
   (`bcwm/pipeline/pilot.py:47`, `:71-73`). The statistic is fixed as pre-registered in
@@ -187,7 +191,7 @@ out at the commit that produced the run (`docs/cloud.md:305-307`). CPU Pod setup
 (`docs/cloud.md:316-322`). Pick a CPU Pod with ≥ 8 GB RAM (`docs/cloud.md:444-445`). The `base` arm has nothing
 to measure (`docs/cloud.md:405-406`).
 
-**a. Preflight. It measures nothing** (`docs/cloud.md:597-599`):
+**a. Preflight. It measures nothing** (`docs/cloud.md:599-601`):
 
 ```bash
 python scripts/coverage_cpu_pod.py --dry-run --cache-root <ROOT>   # measures nothing; prints the exact command
@@ -206,7 +210,7 @@ python scripts/coverage_cpu_pod.py --with-policy --pool-from 25000 --eval-episod
 ```
 
 - For g2 the value `--pool-from 25000` is required, not optional. It pools exactly 10 flipped episodes, which is
-  `MIN_EPISODES_CI` (`docs/cloud.md:375-380`, `:395-398`, `:601-609`).
+  `MIN_EPISODES_CI` (`docs/cloud.md:375-380`, `:395-398`, `:603-611`).
 - Pooling is valid only because g2's actor is frozen at 15k. On a still-training actor it mixes policies
   (`docs/cloud.md:382-393`).
 
@@ -227,7 +231,7 @@ runs once they exist. Their out-root differs from `runs/pilot`, so `--run-dir` w
 line writes that path.
 
 **Untested path.** "Rendering on a CPU Pod has not been exercised anywhere in this project". `--with-policy` needs
-`MUJOCO_GL=osmesa` exported first, and a GPU Pod with EGL is the exercised path (`docs/cloud.md:611-614`). The
+`MUJOCO_GL=osmesa` exported first, and a GPU Pod with EGL is the exercised path (`docs/cloud.md:613-616`). The
 held-out control needs no renderer.
 
 **Cost (runbook figures).**

@@ -76,7 +76,12 @@ scored on is `bcwm.eval.flips.FLIP_RULE` (`bcwm/eval/flips.py:40`).
 
 ---
 
-## 2. The powered diagnostic run (g3): `ours` and `ensemble` × 3 seeds
+## 2. The powered diagnostic run: `ours` and `ensemble` × 3 seeds
+
+> **Name clash.** The spec calls this run "g3" (`powered-run-spec.md:1`). An earlier, different run already
+> uses that name: `runs/g3/` in this tree and `/workspace/runs/g3` on the volume (see "Out-root" below). Give
+> the new run a distinct name and a fresh out-root, for example `g4` / `/workspace/runs/g4`. That choice is the
+> author's; this is only a suggestion.
 
 **Status: the spec fixes the run's shape and its reading rule, but gives no launch command
 (`docs/superpowers/plans/2026-11-27-powered-run-spec.md`, whole file).** The nearest exact commands in the
@@ -118,14 +123,23 @@ bcwm python scripts/diag_flips.py --out-root /workspace/runs/pilot-r14 --from-ro
   is about `bc_frozen_latents.py`'s flag. `scripts/pilot.py` and `scripts/run_arm.py` have no `--save-dir`
   (grep, `12af5e8`), and "`run_arm` does not save per-episode zz traces"
   (`findings/2026-11-12-cheetah-flips.md:212`). As specified, a pilot launch cannot satisfy that row.
-- **Actor not frozen across the compared rows** (`powered-run-spec.md:31`). R15 early stopping is off by default
-  (`actor_es_patience: int = 0`, `bcwm/config.py:117`; ruling R15, `2026-10-23-bcwm-plan2-rulings.md:85`). It is
-  only on if a run passes `--override actor_es_patience=4`, as g2 did (`findings/2026-11-12-cheetah-flips.md:177-179`).
+- **Actor not frozen across the compared rows** (`powered-run-spec.md:31`). A default launch already meets this
+  row. The default `actor_es_patience` is 0 (`bcwm/config.py:117`), which never freezes the actor (ruling R15,
+  `2026-10-23-bcwm-plan2-rulings.md:85`). Passing `--override actor_es_patience=4`, as g2 did
+  (`findings/2026-11-12-cheetah-flips.md:181`), would recreate g2's frozen-actor rows, so **do not pass it**.
+  `scripts/pilot.py` has no `--override` anyway; only `run_arm.py` does. `docs/cloud.md:871-874` requires override
+  runs to stay outside `runs/pilot` and `runs/sweeps`.
 - **`gap` decorrelated from `step`, and some rows at `flip_rate` = 0** (`powered-run-spec.md:29-30`). The spec
   states these as requirements but names no flag or setting that achieves them.
 - **Out-root.** A stale complete run with another `config_stamp` makes `launch` exit 2 and launch nothing
   (`docs/cloud.md:646-652`, `:463-464` "Use a fresh out-root"). The volume already holds `/workspace/runs/g3`,
-  dated Nov 16 03:56 (`powered-run-spec.md:78-79`, `docs/cloud.md:584-585`). Its contents haven't been inspected.
+  dated Nov 16 03:56 (`powered-run-spec.md:78-79`, `docs/cloud.md:584-585`). Its results are in this tree as
+  `runs/g3/` (9 files, added in `78d31d2`). `g3.log` opens "setup start 2026-11-16T02:53:18Z" at commit `4737e04`.
+  It holds two runs, each with `metrics.jsonl`, `flips.json`, `flips.md` and a `.summary.json`:
+  - `g3a-ours-es0`: 4 rows, steps 25k-100k, `agent_actor_frozen_at` -1.0 (never froze).
+  - `g3b-ensemble-es4`: 4 rows, steps 25k-100k, `agent_actor_frozen_at` 15000.0.
+  
+  That earlier run is not this spec's run (see the name clash note above), so use a fresh out-root.
 
 **Inputs.** `/data/vd4rl` (cheetah_run / medium) and `/cache` on volume `hxahiqo0cn`. `ensemble` reuses the cached
 Phases 0-1 of `ours`, which is why `ours` runs first (`docs/cloud.md:624-626`; `bcwm/pipeline/pilot.py:41`). The
@@ -135,9 +149,10 @@ before fanning out (`docs/cloud.md:654-705`).
 **Cost (runbook figures only).**
 - Per run: "one `ours/s0` run, ~4.2 GPU-h (~$2.4 at ~$0.57/h; ~$3.7 at the $0.89/h billed for the Secure Cloud
   Pod on 2026-11-07)" (`docs/cloud.md:475-476`).
-- Benchmark projection, RTX 4090: `ours` 2.19 h / `ensemble` 2.25 h per run (`docs/cloud.md:272`). That table
-  was measured on pre-Plan-2 code, and the runbook says to rerun the benchmark before trusting it
-  (`docs/cloud.md:256-257`).
+- Benchmark projection, RTX 4090: `ours` 2.19 h / `ensemble` 2.25 h per run (`docs/cloud.md:272`). That
+  benchmark was measured at commit `813aa7f`, the Plan 2 merge, before R13-R15 and `agent_feat`
+  (`docs/cloud.md:267`). The runbook says to rerun the timing benchmark on Plan 2 code before trusting its
+  projection (`docs/cloud.md:256-257`).
 - 3 seeds of one TD3+BC arm: "~$7" (`findings/2026-11-12-cheetah-flips.md:72`).
 - The guard: before each run, `check_can_launch` reserves the per-run cap of 8 GPU-h at `gpu_usd_per_hour`
   (`docs/cloud.md:726-729`; `bcwm/config.py:124-125`: $0.55/h, 8.0 h). It stops at `budget - reserve` ($350).
@@ -206,7 +221,7 @@ for arm in ours ensemble; do for s in 0 1 2; do
 done; done
 ```
 
-As of the last check, `/workspace/runs/pilot` held only the stale pre-R13 `ours/s0`. The script refuses it
+As of 2026-11-13, `/workspace/runs/pilot` held only the stale pre-R13 `ours/s0`. The script refuses it
 (exit 2), so "the loop below has nothing to run on today" (`docs/cloud.md:324-328`). The loop applies to step 2's
 runs once they exist. Their out-root differs from `runs/pilot`, so `--run-dir` would have to match. No runbook
 line writes that path.

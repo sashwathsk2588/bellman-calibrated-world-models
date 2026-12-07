@@ -541,14 +541,30 @@ git commit -m "docs(plans): powered run spec and the diag_win ruling"
       **Runtime flag:** 7m51s, against the "~3 min" CLAUDE.md documents. Note CLAUDE.md's figure is for *three*
       files and this selection is four, so the gap is not a clean 2.6x — but it is large and worth re-measuring
       before anyone budgets against it. CLAUDE.md is the author's file; not edited here.
-- [ ] The covariate row's cell count matches its header, with a test that fails without the fix
-- [ ] Cluster labels are pinned by a test, with every reported number unchanged
-- [ ] g2's local re-score is recorded, including what it cannot validate
-- [ ] Gate 0 is decided by the author and recorded as a ruling **before** any run
+- [x] The covariate row's cell count matches its header, with a test that fails without the fix. Evidence:
+      `_md_cell` used by `_view_row` (`bcwm/pipeline/flip_report.py:81`, `:199`);
+      `tests/test_flip_report.py::test_covariate_row_cell_count_matches_header` (`:231`). Checked 2026-12-06 by
+      rendering the report: the covariate row has the header's 6 separators, and 7 with `_md_cell` bypassed
+      (pytest not run for this tick). Covers the views table only, not `_corr_cell` (`:206`).
+- [x] Cluster labels are pinned by a test, with every reported number unchanged. Evidence:
+      `tests/test_flip_report.py::test_clustered_ci_groups_rows_by_run_identity` (`:101`) on `run_cluster_labels`
+      (`bcwm/pipeline/flip_report.py:87`). Checked 2026-12-06 against the refactor's parent (`037e311^`, hashes here
+      are post-rewrite) on `synthetic_rows()` and g2's rows, `n_boot=200`: identical `flip_summary`; the one report
+      line that differs is the separate pipe escape.
+- [x] g2's local re-score is recorded, including what it cannot validate. Evidence:
+      `docs/superpowers/findings/2026-11-25-g2-diag-flips.md` §7, with "What this does not show". Re-run 2026-12-06,
+      `scripts/rescore_flips.py` on `runs/g2/ours-s0`: exit 0, five substantive views consistent, one empty stratum.
+      The rule-boundary refusal is `tests/test_rescore_flips.py::test_rows_scored_under_another_rule_are_refused`.
+- [x] Gate 0 is decided by the author and recorded as a ruling **before** any run. Evidence:
+      `docs/superpowers/plans/2026-11-27-powered-run-spec.md`, "The rule this run will be read against" (dated
+      2026-11-27, with Why / Cost if wrong); `diag_win` and `DIAG_DIFF_MIN = 0.2` unchanged in
+      `bcwm/pipeline/pilot.py:71-73`, `:47`. "Before any run" means the powered run: no result of it is in the tree,
+      and `runs/g3/` is an earlier run (2026-11-16). Recorded in the spec only: the append to
+      `2026-10-23-bcwm-plan2-rulings.md` is still pending (spec, "Pending" item 2).
 - [ ] `review` has passed every diff against the invariants and the rulings ledger
 - [x] ~~No GPU or Runpod work was started by any agent~~ **FALSE AS WRITTEN — corrected 2026-11-27.**
       The lead (an agent) created and deleted CPU Pod `nprfn4o41e2447` to list volume `hxahiqo0cn`, under the
       author's explicit authorization given in-session for that one read-only action. No GPU pod, and no agent
       acted without authorization — but the acceptance item as phrased is false, and `docs/cloud.md` separately
-      attributes that listing to "the author", which is also wrong. Found by `review2`, which refused to record
-      the provenance as settled either way rather than guess. `docs/cloud.md`'s attribution still needs fixing.
+      attributed that listing to "the author", which was also wrong. Found by `review2`, which refused to record
+      the provenance as settled either way rather than guess. `docs/cloud.md`'s attribution was corrected 2026-12-06.

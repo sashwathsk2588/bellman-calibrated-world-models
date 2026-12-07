@@ -520,8 +520,10 @@ so `bcwm` resolves to the editable install (the main checkout) and an unmerged m
 ### Preflight before committing to a run A / G1 re-score: list the volume first
 
 **RUN 2026-11-27, and the traces SURVIVE** — verified figures below, replacing what were predictions. The
-commands stay here because they are the right preflight before any future re-score. **No agent launches a Pod:
-this listing was run by the author.** Every command is read-only.
+commands stay here because they are the right preflight before any future re-score. **No agent launches a Pod;**
+the one exception was this listing: the lead agent created and deleted CPU Pod `nprfn4o41e2447` to read volume
+`hxahiqo0cn`, under the author's explicit in-session authorization for that one read-only action. Every command is
+read-only.
 
 **Caveat for anyone who runs these: the volume mounts READ-WRITE by default** (the platform log says so
 explicitly). Nothing here writes, and the 2026-11-27 listing wrote nothing, but a re-score run on the same Pod

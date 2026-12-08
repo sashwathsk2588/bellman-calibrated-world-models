@@ -5,8 +5,7 @@ per trace file.
     python scripts/rescore_traces.py --traces /workspace/runs/bc_g1/s0 --out /root/rescore-G1.csv --old-csv runs/bc_g1/s0.csv
 
 Run both from the repo root. The old CSVs are the in-repo copies; only G1's is confirmed on the volume.
-`--old-csv` (the same-checkpoint check and the old rates side by side) is not implemented yet, so until it lands
-these two lines exit 2 on an argparse error; drop `--old-csv ...` to run the re-score alone.
+`--old-csv` is optional; without it the rows carry the new rates only.
 
 What it re-scores. `scripts/bc_frozen_latents.py --save-dir` wrote, per (feat_noise, step) cell,
 `zz_sigma{sigma:g}_{step:07d}.npz` holding `score` (one normalized score per eval episode) and `ep0000`, `ep0001`,
@@ -20,11 +19,20 @@ shared rule rather than re-applying it: a row scored under another rule is refus
 be re-labelled.
 
 The labels come from `bc_frozen_latents.episode_flags` and `summarize`, imported, never copied, so each row
-means exactly what a fresh `bc_frozen_latents` row on current code would.
+means what a fresh `bc_frozen_latents` row on current code would, exactly so on the saved float32 traces (a fresh
+run labels the live float64 zz, so a tail median within float32 rounding of the threshold could differ).
+
+`--old-csv` joins the run's old `bc_frozen_latents` CSV one-to-one on (feat_noise, step) and adds `old_flip_rate`
+and `old_on_back_rate`. The score match is what proves each trace file is the checkpoint its old row describes. A
+trace with no old row, an old row with no trace, a duplicate key on either side, or a mean score off by more than
+`tol` is a `CheckpointMismatch`: exit 3, nothing written.
 
 No rewards, no proxy. The `.npz` holds no rewards, so the shared rule's reward proxy (used when the zz trace is not
 finite) is unavailable. A non-finite or empty trace is therefore an error naming the file and episode key, never a
 silent proxy label. A finite trace never reads the reward, so `episode_flags` gets `{"reward": None}`.
+
+A file that cannot be read (truncated or corrupt) is refused, naming it. So is a `zz_sigma*.npz` whose name
+does not parse as `zz_sigma{sigma}_{step}.npz`, rather than being skipped.
 
 Pairing. `score[j]` belongs to `ep{j:04d}`. The `ep*` keys must be exactly `ep0000` ... `ep{n-1:04d}` with
 `n == len(score)`; a gap, an extra key or a count mismatch (a partially written file) is refused, naming the file.
@@ -41,12 +49,13 @@ commit. Use the same Python environment `bc_frozen_latents.py` needs (jax, optax
 importing it pulls those in. No rendering is needed (`MUJOCO_GL` may be unset) and no GPU.
 
 Exit 0 = rows written; 2 = a refused `--out`, no traces, or a trace file that fails the checks above (message on
-stderr, nothing written); 3 is reserved for the `--old-csv` checkpoint mismatch.
+stderr, nothing written); 3 = `--old-csv` checkpoint mismatch (nothing written).
 """
 import argparse
 import csv
 import re
 import sys
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -60,6 +69,11 @@ TRACE_RE = re.compile(r"zz_sigma(?P<sigma>[^_]+)_(?P<step>\d+)\.npz$")
 ROW_FIELDS = ("feat_noise", "step", "n_episodes", "score", "flip_rate", "on_back_rate", "score_unflipped",
               "score_flipped", "n_unflipped", "flip_rule")
 _EP_RE = re.compile(r"ep\d+$")
+OLD_FIELDS = ("old_flip_rate", "old_on_back_rate")
+
+
+class CheckpointMismatch(ValueError):
+    """A trace row and the old CSV do not describe the same set of checkpoints (exit 3)."""
 
 
 def rescore_file(path: Path) -> dict:
@@ -69,7 +83,11 @@ def rescore_file(path: Path) -> dict:
     m = TRACE_RE.search(path.name)
     if m is None:
         raise ValueError(f"{path.name}: not a zz_sigma{{sigma}}_{{step}}.npz trace file")
-    with np.load(path) as z:
+    try:
+        z = np.load(path)
+    except (zipfile.BadZipFile, EOFError, OSError, ValueError) as e:
+        raise ValueError(f"{path.name}: cannot read the trace file ({type(e).__name__}: {e})") from e
+    with z:
         if "score" not in z.files:
             raise ValueError(f"{path.name}: no 'score' array")
         scores = np.asarray(z["score"], np.float64)
@@ -94,29 +112,73 @@ def rescore_dir(d: Path) -> list[dict]:
     """Rows for every `zz_sigma*.npz` in `d`, sorted by (feat_noise, step). `ValueError` if there are none, naming
     `d/s0` when that is where they are."""
     d = Path(d)
-    files = sorted(p for p in d.glob("zz_sigma*.npz") if TRACE_RE.search(p.name))
+    files = sorted(d.glob("zz_sigma*.npz"))
+    bad = [p.name for p in files if not TRACE_RE.search(p.name)]
+    if bad:
+        raise ValueError(f"{d}: trace file name(s) not zz_sigma{{sigma}}_{{step}}.npz: {', '.join(bad)}")
     if not files:
         hint = f"; the traces are in {d / 's0'} (pass --traces {d / 's0'})" if (d / "s0").is_dir() else ""
         raise ValueError(f"no zz_sigma*.npz in {d}{hint}")
     return sorted((rescore_file(p) for p in files), key=lambda r: (r["feat_noise"], r["step"]))
 
 
+def join_old(rows: list[dict], old_csv: Path, tol: float = 1e-6) -> list[dict]:
+    """`rows` with `old_flip_rate` / `old_on_back_rate` from `old_csv`, joined one-to-one on
+    (float(feat_noise), int(step)). `CheckpointMismatch` names the key on a missing or extra checkpoint, a duplicate
+    key on either side, or a mean score off by more than `tol`."""
+    try:
+        with open(old_csv, newline="") as f:
+            old = list(csv.DictReader(f))
+    except OSError as e:
+        raise ValueError(f"cannot read --old-csv {old_csv}: {e}") from e
+    by_key: dict = {}
+    for o in old:
+        k = (float(o["feat_noise"]), int(o["step"]))
+        if k in by_key:
+            raise CheckpointMismatch(f"{old_csv}: (feat_noise, step) = {k} appears twice")
+        by_key[k] = o
+    seen, out = set(), []
+    for r in rows:
+        k = (float(r["feat_noise"]), int(r["step"]))
+        if k in seen:
+            raise CheckpointMismatch(f"traces: (feat_noise, step) = {k} appears twice")
+        seen.add(k)
+        if k not in by_key:
+            raise CheckpointMismatch(f"(feat_noise, step) = {k} has a trace file but no row in {old_csv}")
+        o = by_key[k]
+        if abs(float(r["score"]) - float(o["score"])) > tol:
+            raise CheckpointMismatch(f"(feat_noise, step) = {k}: trace mean score {r['score']} != {old_csv} score "
+                                     f"{o['score']}; not the same checkpoint")
+        out.append({**r, "old_flip_rate": float(o["flip_rate"]), "old_on_back_rate": float(o["on_back_rate"])})
+    extra = sorted(set(by_key) - seen)
+    if extra:
+        raise CheckpointMismatch(f"(feat_noise, step) = {', '.join(map(str, extra))} in {old_csv} but no trace file")
+    return out
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--traces", required=True, type=Path, help="directory of zz_sigma*.npz (G1: bc_g1/s0, not bc_g1)")
     ap.add_argument("--out", required=True, type=Path, help="CSV to write; must not be inside --traces")
+    ap.add_argument("--old-csv", type=Path, help="the run's old bc_frozen_latents CSV: check and carry its rates")
     args = ap.parse_args(argv)
     if args.out.resolve().is_relative_to(args.traces.resolve()):
         print(f"error: --out {args.out} is inside --traces {args.traces}; the volume mounts read-write, so write "
               "elsewhere", file=sys.stderr)
         return 2
+    fields = ROW_FIELDS + OLD_FIELDS if args.old_csv else ROW_FIELDS
     try:
         rows = rescore_dir(args.traces)
+        if args.old_csv:
+            rows = join_old(rows, args.old_csv)
+    except CheckpointMismatch as e:          # before ValueError: it subclasses it
+        print(f"error: checkpoint mismatch: {e}", file=sys.stderr)
+        return 3
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
     with open(args.out, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=ROW_FIELDS)
+        w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
         w.writerows(rows)
     print(f"wrote {len(rows)} rows to {args.out} (rule: {FLIP_RULE})")

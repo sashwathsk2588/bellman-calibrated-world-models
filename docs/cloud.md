@@ -667,6 +667,47 @@ Each run's `metrics.jsonl` has rows at steps 25000, 50000, 75000 and 100000, so 
 file being listed does not show that its cache key matches the run. If g3a's checkpoints are missing, the fallback
 is already fixed in the rulings ledger (R16): B uses g2's policy alone.
 
+### Running the mechanism check: `scripts/mechanism_check.py`
+
+Phase B: at matched rollout length, does the calibrated Bellman stop signal keep imagined steps with lower realised
+Bellman-target error than ensemble disagreement? Read against ruling R16
+(`docs/superpowers/plans/2026-10-23-bcwm-plan2-rulings.md`). Nothing is trained. The author launches the Pod.
+
+**Before launching.**
+- Run the preflight above ("Preflight for the mechanism check").
+- Bundle `main` again after the script's merge and clone that bundle on the Pod: `bcwm.bundle` already on the volume
+  predates the script. Do **not** check out the commit that produced the runs.
+- A **GPU** Pod with the volume attached and EGL rendering, set up as in Section 1 ("On Runpod"), including the
+  `/data` and `/cache` symlinks and `MUJOCO_GL=egl`.
+
+From the repo root, in this order (copied from `scripts/mechanism_check.py:14-18`). Each `--dry-run` checks every
+input and measures nothing; do not start a run whose dry run did not exit 0.
+
+```bash
+python scripts/mechanism_check.py --data-root /data/vd4rl --cache-root /cache --run-dir /workspace/runs/g2/ours-s0 --override actor_es_patience=4 --override agent_steps=100000 --override eval_episodes=30 --dry-run
+python scripts/mechanism_check.py --data-root /data/vd4rl --cache-root /cache --run-dir /workspace/runs/g2/ours-s0 --override actor_es_patience=4 --override agent_steps=100000 --override eval_episodes=30 --csv /workspace/mech/g2.csv --summary-json /workspace/mech/g2.json
+python scripts/mechanism_check.py --data-root /data/vd4rl --cache-root /cache --run-dir /workspace/runs/g3/g3a-ours-es0 --override actor_es_patience=0 --override agent_steps=100000 --override eval_episodes=30 --dry-run
+python scripts/mechanism_check.py --data-root /data/vd4rl --cache-root /cache --run-dir /workspace/runs/g3/g3a-ours-es0 --override actor_es_patience=0 --override agent_steps=100000 --override eval_episodes=30 --csv /workspace/mech/g3a.csv --summary-json /workspace/mech/g3a.json
+python scripts/mechanism_check.py --combine /workspace/mech/g2.json /workspace/mech/g3a.json
+```
+
+Only if the preflight shows g3a's checkpoints missing, R16's fallback replaces the g3a lines and the two-run
+combine. It must be asked for explicitly (copied from `scripts/mechanism_check.py:22`):
+
+```bash
+python scripts/mechanism_check.py --combine /workspace/mech/g2.json --fallback
+```
+
+Exit 0 = done, whatever the verdict; 2 = missing artifacts, checkpoints or `mean_len`, a stamp or identity error,
+or a refused `--combine`. `--combine` prints `VERDICT: pass|mixed|fail`. Per R16: pass goes on to Phase A, fail
+stops, mixed is the author's decision, and Phase A is never started automatically.
+
+**Outputs** go to `/workspace/mech/` on the volume, so they survive the Pod stopping. Still copy the CSV and JSON
+files down; this runbook gives no command for that.
+
+**Cost.** The RTX 4090 rate recorded in the Results table under "5. Record the hardware, the price and the spend":
+$0.89/h as billed on that session (Secure Cloud catalog price). The runtime is **unmeasured**.
+
 ## Running the pilot
 
 **Not yet executed.** The code (`bcwm/pipeline/pilot.py`, `scripts/pilot.py`) is tested on the laptop with mocked

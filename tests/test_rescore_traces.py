@@ -145,3 +145,94 @@ def test_main_writes_csv(tmp_path):
         lines = list(csv.reader(f))
     assert lines[0] == list(rt.ROW_FIELDS)
     assert len(lines) == 1 + 2                                # one line per trace file
+
+
+# --------------------------------------------------------------------------- Task 2: --old-csv
+OLD_FIELDS = ("feat_noise", "step", "n_episodes", "score", "flip_rate", "on_back_rate")   # a subset of the real header
+
+
+def _write_old(path, rows):
+    """An old `bc_frozen_latents` CSV: one row per (feat_noise, step), no `flip_rule` column."""
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=OLD_FIELDS)
+        w.writeheader()
+        for feat_noise, step, score, flip_rate, on_back_rate in rows:
+            w.writerow({"feat_noise": repr(float(feat_noise)), "step": step, "n_episodes": 2, "score": repr(score),
+                        "flip_rate": flip_rate, "on_back_rate": on_back_rate})
+    return path
+
+
+def _two_cells(traces, sigma=0):
+    """Two trace files; both mean scores are 27.5 exactly, and the new flip_rate is 0.5 in each."""
+    _write(traces, sigma, 10000, [_upright(), _on_back()], [50, 5])
+    _write(traces, sigma, 25000, [_upright(), _reared()], [45, 10])
+
+
+def _old_args(traces, out, old):
+    return ["--traces", str(traces), "--out", str(out), "--old-csv", str(old)]
+
+
+def test_old_csv_join_adds_old_rates(tmp_path):
+    rt = _script()
+    traces, out = tmp_path / "tr", tmp_path / "out.csv"
+    _two_cells(traces)
+    old = _write_old(tmp_path / "old.csv", [(0, 10000, 27.5, 0.25, 0.1), (0, 25000, 27.5, 0.75, 0.2)])
+    assert rt.main(_old_args(traces, out, old)) == 0
+    with open(out, newline="") as f:
+        r = csv.DictReader(f)
+        assert r.fieldnames == [*rt.ROW_FIELDS, "old_flip_rate", "old_on_back_rate"]
+        rows = {int(row["step"]): row for row in r}
+    assert set(rows) == {10000, 25000}
+    assert float(rows[10000]["old_flip_rate"]) == 0.25 and float(rows[25000]["old_flip_rate"]) == 0.75
+    assert float(rows[10000]["old_on_back_rate"]) == 0.1 and float(rows[25000]["old_on_back_rate"]) == 0.2
+    assert float(rows[10000]["flip_rate"]) == 0.5 and float(rows[25000]["flip_rate"]) == 0.5   # new, from traces
+
+
+def test_old_csv_mismatch_exits_3(tmp_path, capsys):
+    """Same key, different mean score: the trace file is not the checkpoint the old row describes."""
+    rt = _script()
+    traces, out = tmp_path / "tr", tmp_path / "out.csv"
+    _two_cells(traces, sigma=0.1)
+    old = _write_old(tmp_path / "old.csv", [(0.1, 10000, 27.5, 0.25, 0.1), (0.1, 25000, 28.0, 0.75, 0.2)])
+    assert rt.main(_old_args(traces, out, old)) == 3
+    err = capsys.readouterr().err.replace(str(tmp_path), "<tmp>")
+    assert "0.1" in err and "25000" in err                  # names the (feat_noise, step) that failed
+    assert not out.exists()
+
+
+def test_old_csv_missing_checkpoint_exits_3(tmp_path):
+    rt = _script()
+    traces, out = tmp_path / "tr", tmp_path / "out.csv"
+    _two_cells(traces)
+    old = _write_old(tmp_path / "old.csv", [(0, 10000, 27.5, 0.25, 0.1)])              # no 25000 row
+    assert rt.main(_old_args(traces, out, old)) == 3
+    assert not out.exists()
+
+
+def test_old_csv_extra_checkpoint_exits_3(tmp_path):
+    """One-to-one: an old row with no trace file (e.g. run A's CSV given for G1's traces) is a mismatch too."""
+    rt = _script()
+    traces, out = tmp_path / "tr", tmp_path / "out.csv"
+    _two_cells(traces)
+    old = _write_old(tmp_path / "old.csv", [(0, 10000, 27.5, 0.25, 0.1), (0, 25000, 27.5, 0.75, 0.2),
+                                            (0, 50000, 30.0, 0.5, 0.3)])               # no 50000 trace
+    assert rt.main(_old_args(traces, out, old)) == 3
+    assert not out.exists()
+
+
+def test_real_old_csvs_parse():
+    """Pins the real file format: rows synthesized from run A's own (feat_noise, step, score) join all 12."""
+    rt = _script()
+    path = Path(__file__).resolve().parents[1] / "runs" / "bc_noise" / "s0.csv"
+    with open(path, newline="") as f:
+        old = list(csv.DictReader(f))
+    rows = [{k: None for k in rt.ROW_FIELDS} | {"feat_noise": float(o["feat_noise"]), "step": int(o["step"]),
+                                                "score": float(o["score"]), "flip_rule": flips.FLIP_RULE}
+            for o in old]
+    joined = rt.join_old(rows, path)
+    assert len(joined) == 12
+    by_key = {(float(o["feat_noise"]), int(o["step"])): o for o in old}
+    for j in joined:
+        o = by_key[(j["feat_noise"], j["step"])]
+        assert float(j["old_flip_rate"]) == float(o["flip_rate"])
+        assert float(j["old_on_back_rate"]) == float(o["on_back_rate"])

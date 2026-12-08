@@ -51,6 +51,27 @@ reports show it in a coverage table of its own. Nominal is 1 - cfg.alpha.
 Unflipped oracle errors (`unflipped_oracle_metrics`, `UNFLIPPED_KEYS`, not part of `KEYS`): the oracle Bellman
 and latent errors re-measured on the checkpoint's unflipped evaluation episodes (`bcwm.eval.flips`), for the
 post-hoc flip-separated re-test in `bcwm.pipeline.flip_report`.
+
+Mechanism check (post-hoc; read against ruling R16, spec `2026-12-07-mechanism-check-then-mixed-pilot-design.md`
+§4): at matched rollout length, does the calibrated Bellman stop signal keep imagined steps with lower realised
+Bellman-target error than ensemble disagreement? The `MECH_*` functions at the end are the pure, NumPy-only
+statistics; `scripts/mechanism_check.py` feeds them open-loop windows (M windows x K = H_max steps), each step scored
+by every signal, plus one shared support mask. A window is cut exactly as a rollout is: `kept_lengths` counts the
+leading steps with `score <= threshold` and in support, and a +inf score (the conformal upper can be inf) never
+passes, even at a +inf threshold. `horizon_scores` (`k - u_i`) is the information-free control, so its mean length
+moves continuously with the threshold. The target length is capped: L = min(logged `mean_len`, `MECH_CAP_FRAC` x
+L_support), where L_support (`support_only_length`) is the mean kept length under the support gate alone. Without
+the cap, a target at or above L_support would make every signal keep the support-allowed steps (overlap 1) and the
+check would fail for a mechanical reason; `capped_target` returns the flag so capped checkpoints are reported. The
+statistic is d = ensemble - ours kept-step mean realised error, the mean over usable checkpoints, with a
+`MECH_CI_LEVEL` percentile bootstrap (`MECH_N_BOOT` draws) that resamples episodes within each checkpoint, one
+index vector shared by both signals, thresholds held fixed (`paired_diff_ci`). NaN rule: a draw in which a signal
+keeps no step is NaN and dropped; if more than `MECH_MAX_NAN_FRAC` of the draws are NaN the run is "insufficient
+data", its interval is NaN and it does not pass. Usable checkpoints: one with no Bellman head or calibrator yet, or
+whose threshold match falls back for ours or ensemble, is excluded (by the script), and a run with fewer than
+`MECH_MIN_CKPTS` usable checkpoints does not pass. A run passes iff its CI lower end is > 0 and the ours-vs-ensemble
+kept-set overlap (`jaccard`) is < `MECH_OVERLAP_MAX` (`run_passes`); overall `pass` / `mixed` / `fail` is
+`overall_verdict`. Flags are returned as plain Python bools so they serialise to JSON.
 """
 from functools import partial
 
@@ -343,3 +364,105 @@ def rho_diff_ci_clustered(x1, x2, y, groups, n_boot: int = 2000, seed: int = 0) 
         idx = _cluster_draws(rng, clusters)
         draws[b] = _rank_corr(x1[idx], y[idx]) - _rank_corr(x2[idx], y[idx])
     return (_rank_corr(x1, y) - _rank_corr(x2, y), *_percentile_ci(draws))
+
+
+# --------------------------------------------------------------------------- mechanism check (ruling R16)
+MECH_OVERLAP_MAX = 0.9     # a run's ours-vs-ensemble kept-set Jaccard must be below this (else the rules coincide)
+MECH_CI_LEVEL = 0.95
+MECH_N_BOOT = 2000
+MECH_MAX_NAN_FRAC = 0.05   # more NaN bootstrap draws than this -> "insufficient data"
+MECH_CAP_FRAC = 0.8        # L = min(logged mean_len, MECH_CAP_FRAC x support-only length)
+MECH_MIN_CKPTS = 2         # usable checkpoints a run needs to pass
+
+
+def kept_lengths(scores, support, threshold: float) -> np.ndarray:
+    """int [M]: per window, the number of leading steps with `score <= threshold` and in support; the cut at the
+    first failing step is the rollout's. A non-finite score never passes (+inf fails even at a +inf threshold)."""
+    scores = np.asarray(scores, np.float64)
+    ok = np.isfinite(scores) & (scores <= threshold) & np.asarray(support, bool)
+    return np.cumprod(ok, axis=1).sum(axis=1).astype(int)
+
+
+def kept_mask(lengths, K: int) -> np.ndarray:
+    """bool [M, K]: step k (1-based) is kept iff k <= the window's kept length."""
+    return np.arange(1, K + 1)[None, :] <= np.asarray(lengths)[:, None]
+
+
+def horizon_scores(M: int, K: int, seed: int) -> np.ndarray:
+    """[M, K]: the `horizon` control's scores, `k - u_i` with `u_i ~ U[0, 1)` fixed per window, so a threshold cuts
+    at a fractional horizon and the mean kept length moves continuously with it."""
+    u = np.random.default_rng(seed).random((M, 1))
+    return np.arange(1, K + 1)[None, :] - u
+
+
+def support_only_length(support) -> float:
+    """L_support: the mean kept length with the support gate alone (no signal cuts)."""
+    support = np.asarray(support, bool)
+    return float(kept_lengths(np.zeros(support.shape), support, 0.0).mean())
+
+
+def capped_target(logged_len: float, support_len: float, cap_frac: float = MECH_CAP_FRAC) -> tuple[float, bool]:
+    """(L, capped): L = min(logged_len, cap_frac * support_len); `capped` is True when the cap bound."""
+    cap = cap_frac * support_len
+    return float(min(logged_len, cap)), bool(logged_len > cap)
+
+
+def episode_kept_sums(err, mask, episode_of_window, n_episodes: int) -> tuple[np.ndarray, np.ndarray]:
+    """([E], [E]): per episode, the sum of realised error over kept steps and the number of kept steps."""
+    mask = np.asarray(mask, bool)
+    per_window = np.where(mask, np.asarray(err, np.float64), 0.0).sum(axis=1)
+    ep = np.asarray(episode_of_window, int)
+    sums = np.bincount(ep, weights=per_window, minlength=n_episodes).astype(np.float64)
+    counts = np.bincount(ep, weights=mask.sum(axis=1), minlength=n_episodes).astype(np.float64)
+    return sums, counts
+
+
+def _kept_mean_diff(sa, ca, sb, cb) -> float:
+    """sum(sa)/sum(ca) - sum(sb)/sum(cb); NaN when either signal keeps no step."""
+    na, nb = float(np.sum(ca)), float(np.sum(cb))
+    if na == 0 or nb == 0:
+        return float("nan")
+    return float(np.sum(sa)) / na - float(np.sum(sb)) / nb
+
+
+def paired_diff_ci(ckpts, n_boot: int, seed: int, level: float = MECH_CI_LEVEL) -> tuple[float, float, float, bool]:
+    """(d, lo, hi, insufficient). Each element of `ckpts` is (sums_a, counts_a, sums_b, counts_b) for one checkpoint
+    (a = ensemble, b = ours, from `episode_kept_sums`). d is the mean over checkpoints of the kept-step mean error
+    difference a - b. Each draw resamples episodes within each checkpoint with one index vector shared by a and b
+    (thresholds stay fixed); a draw where a signal keeps no step is NaN and dropped. `insufficient` when more than
+    `MECH_MAX_NAN_FRAC` of the draws are NaN, and then lo and hi are NaN."""
+    ckpts = [tuple(np.asarray(x, np.float64) for x in c) for c in ckpts]
+    d = float(np.mean([_kept_mean_diff(*c) for c in ckpts]))
+    rng = np.random.default_rng(seed)
+    draws = np.empty(n_boot)
+    for i in range(n_boot):
+        per = []
+        for sa, ca, sb, cb in ckpts:
+            idx = rng.integers(0, sa.size, sa.size)
+            per.append(_kept_mean_diff(sa[idx], ca[idx], sb[idx], cb[idx]))
+        draws[i] = np.mean(per)          # NaN if any checkpoint's draw is NaN
+    nan_frac = float(np.mean(np.isnan(draws)))
+    if nan_frac > MECH_MAX_NAN_FRAC:
+        return d, float("nan"), float("nan"), True
+    tail = 100.0 * (1.0 - level) / 2.0
+    lo, hi = np.nanpercentile(draws, [tail, 100.0 - tail])
+    return d, float(lo), float(hi), False
+
+
+def jaccard(a, b) -> float:
+    """|a and b| / |a or b| of two boolean masks; NaN if the union is empty."""
+    a, b = np.asarray(a, bool), np.asarray(b, bool)
+    union = int(np.sum(a | b))
+    return float("nan") if union == 0 else float(np.sum(a & b)) / union
+
+
+def run_passes(lo: float, overlap: float, n_usable: int, insufficient: bool) -> bool:
+    """One run's verdict: enough usable checkpoints, CI lower end > 0, overlap < `MECH_OVERLAP_MAX`."""
+    return bool(not insufficient and n_usable >= MECH_MIN_CKPTS and lo > 0 and overlap < MECH_OVERLAP_MAX)
+
+
+def overall_verdict(passes: list[bool], overlaps: list[float]) -> str:
+    """"fail" if any run's overlap >= `MECH_OVERLAP_MAX` or no run passes; "pass" if every run passes; else "mixed"."""
+    if any(o >= MECH_OVERLAP_MAX for o in overlaps) or not any(passes):
+        return "fail"
+    return "pass" if all(passes) else "mixed"

@@ -54,8 +54,8 @@ post-hoc flip-separated re-test in `bcwm.pipeline.flip_report`.
 
 Mechanism check (post-hoc; read against ruling R16, spec `2026-12-07-mechanism-check-then-mixed-pilot-design.md`
 §4): at matched rollout length, does the calibrated Bellman stop signal keep imagined steps with lower realised
-Bellman-target error than ensemble disagreement? The `MECH_*` functions at the end are the pure, NumPy-only
-statistics; `scripts/mechanism_check.py` feeds them open-loop windows (M windows x K = H_max steps), each step scored
+Bellman-target error than ensemble disagreement? The `MECH_*` constants and the functions at the end are the pure,
+NumPy-only statistics; `scripts/mechanism_check.py` feeds them open-loop windows (M windows x K = H_max steps), each step scored
 by every signal, plus one shared support mask. A window is cut exactly as a rollout is: `kept_lengths` counts the
 leading steps with `score <= threshold` and in support, and a +inf score (the conformal upper can be inf) never
 passes, even at a +inf threshold. `horizon_scores` (`k - u_i`) is the information-free control, so its mean length

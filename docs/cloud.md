@@ -22,6 +22,7 @@ Files:
 | `scripts/check_coverage.py` | after a run: per-checkpoint, per-horizon empirical coverage of the calibrated Bellman bound on held-out and policy episodes (see "Coverage of the calibrated bound") |
 | `scripts/coverage_cpu_pod.py` | the above on a **CPU** Pod, held-out control by default (`--no-policy`; `--with-policy` adds the renderer-bound policy sets, and is refused when no checkpoint reaches `--pool-from`): preflights run dir, checkpoints, dataset and the world-model cache key, then writes `<out-dir>/<arm>-s<seed>.{csv,txt}`. `--dry-run` checks the inputs and prints the command without measuring |
 | `scripts/rescore_flips.py` | re-scores a run's checkpoint rows on the one shared `bcwm.eval.flips` rule from `metrics.jsonl` alone (no rebuild, no simulator) and checks every field of every view against the run's recorded `flips.json`; exit 3 = they differ. Does not validate the labels themselves |
+| `scripts/rescore_traces.py` | re-labels saved torso-zz traces (`zz_sigma*.npz`, run A / G1) on the shared `bcwm.eval.flips` rule, one CSV row per file, CPU only; `--old-csv` adds the old rates after checking each trace is the same checkpoint (see "Re-scoring run A / G1 traces") |
 
 ## 0. Pre-flight on the GPU box
 
@@ -615,6 +616,37 @@ project** — the 2026-11-13 check verified only that the volume attaches. `--wi
 `MUJOCO_GL=osmesa` exported first (the launcher never sets it) and will be slow; the 2-3x CPU slowdown quoted
 above is an estimate, not a measurement. **A GPU Pod with EGL is the exercised path.** The volume listing above
 needs no renderer at all, which is the other reason it goes first.
+
+### Re-scoring run A / G1 traces: `scripts/rescore_traces.py`
+
+Brings run A's and G1's flip rates onto the current `bcwm.eval.flips` rule from the saved `.npz` traces. CPU only,
+no GPU and no renderer. The author launches the Pod. Run the volume listing above first.
+
+**Prerequisites.**
+- A checkout that contains the script: `main` at or after its merge, **not** the commit that produced the runs
+  (unlike the coverage "CPU Pod setup" above). `bcwm.bundle` already on the volume predates the script, so cloning
+  it as in Section 1 is not enough: bundle `main` again after the merge.
+- The same Python environment `bc_frozen_latents.py` needs (jax, optax, bcwm installed); for a CPU Pod see
+  "CPU Pod setup" above.
+
+From the repo root (copied from `scripts/rescore_traces.py:4-5`):
+
+```bash
+python scripts/rescore_traces.py --traces /workspace/runs/bc_noise/s0 --out /root/rescore-A.csv --old-csv runs/bc_noise/s0.csv
+python scripts/rescore_traces.py --traces /workspace/runs/bc_g1/s0 --out /root/rescore-G1.csv --old-csv runs/bc_g1/s0.csv
+```
+
+The old CSVs are the in-repo copies; only G1's is confirmed on the volume. G1's traces are in `bc_g1/s0/`, not
+`bc_g1/`. The volume mounts **read-write**: the script writes only to `--out` and refuses an `--out` inside
+`--traces`, but nothing stops one elsewhere under `/workspace/runs`, so keep the `/root` paths. Exit 0 = rows
+written; 2 = a refused `--out`, no traces, or a bad trace file; 3 = `--old-csv` checkpoint mismatch. On 2 and 3
+nothing is written.
+
+`/root` is on the container disk, which is wiped when the Pod stops (Section 1). Get the two CSVs off the Pod before
+that; this runbook gives no command for it, so it is the author's step.
+
+**Cost.** The re-score's runtime is unmeasured. The "minutes of a $0.06/h CPU Pod" figure above is the cost of the
+volume **listing**, not of this.
 
 ## Running the pilot
 

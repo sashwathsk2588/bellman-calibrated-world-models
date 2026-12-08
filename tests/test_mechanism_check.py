@@ -178,7 +178,26 @@ def run(tmp_path_factory):
     cache.get_or_build("ensemble", keys["ensemble"],
                        lambda: train_dyn_ensemble(cfg, wm, train_eps, jax.random.PRNGKey(SEED)))
     assert cache.path("ensemble", keys["ensemble"]).is_file()
+    # The tiny run logs mean_len 0 (its gate keeps nothing), which would make L = 0 and every slow test vacuous:
+    # nothing kept, jaccard NaN. Raise it so capped_target binds at 0.8 x the support-only length instead; every
+    # other field (config_stamp, identity, ...) is left as run_arm wrote it.
+    metrics = tmp / "out" / METRICS_FILE
+    rows = [json.loads(line) for line in metrics.read_text().splitlines() if line.strip()]
+    assert rows
+    metrics.write_text("".join(json.dumps(r | {"mean_len": BIG_MEAN_LEN}) + "\n" for r in rows))
     return tmp
+
+
+BIG_MEAN_LEN = 10.0     # > H_max: the logged L never binds, the 0.8 x support-only cap does
+
+
+def _assert_not_vacuous(rows: list[dict]) -> None:
+    """Some primary row keeps steps for ours and for the ensemble, at L > 0: otherwise a slow test passes on
+    nothing kept (L = 0 makes every mask empty and jaccard NaN)."""
+    primary = _primary(rows)
+    assert any(float(r["L"]) > 0 for r in primary), sorted({r["L"] for r in primary})
+    for sig in ("calibrated_bellman", "ensemble"):
+        assert any(int(r["n_kept"]) > 0 for r in primary if r["signal"] == sig), (sig, "kept nothing")
 
 
 def _argv(root, *extra):
@@ -214,6 +233,7 @@ def test_writes_rows_per_step_set_signal(run, capsys, tmp_path):
     out = tmp_path / "mech.csv"
     assert mod.main(_argv(run, "--csv", str(out))) == 0, capsys.readouterr().err
     rows = _rows(out)
+    _assert_not_vacuous(rows)
     for col in ("step", "set", "signal", "sweep", "L", "capped", "threshold", "threshold_source", "match_warning",
                 "kept_err", "n_kept", "jaccard_vs_ours", "spearman_score_err"):
         assert col in rows[0], col
@@ -239,7 +259,9 @@ def test_ours_vs_ours_overlap_is_one(run, capsys, tmp_path, monkeypatch, fresh_j
     mod = _script()
     out, js = tmp_path / "mech.csv", tmp_path / "summary.json"
     assert mod.main(_argv(run, "--csv", str(out), "--summary-json", str(js))) == 0, capsys.readouterr().err
-    ens = [r for r in _primary(_rows(out)) if r["signal"] == "ensemble"]
+    rows = _rows(out)
+    _assert_not_vacuous(rows)
+    ens = [r for r in _primary(rows) if r["signal"] == "ensemble"]
     assert ens and all(float(r["jaccard_vs_ours"]) == 1.0 for r in ens)
     assert json.loads(js.read_text())["passes"] is False
 
@@ -266,6 +288,7 @@ def test_one_match_per_signal_per_checkpoint(run, capsys, tmp_path, monkeypatch)
     primary, swept = calls[:n_sig], calls[n_sig:]
     assert len(set(primary)) == 1, primary                   # one L per checkpoint, shared by every signal
     assert len(swept) == n_sig * len(sweep)
+    _assert_not_vacuous(_rows(out))
     rows = _primary(_rows(out))
     assert all(float(r["L"]) == pytest.approx(primary[0], abs=1e-6) for r in rows)   # the CSV's L is the matched one
 
@@ -285,7 +308,9 @@ def test_infinite_scores_still_match(run, capsys, tmp_path, monkeypatch, fresh_j
     mod = _script()
     out, js = tmp_path / "mech.csv", tmp_path / "summary.json"
     assert mod.main(_argv(run, "--csv", str(out), "--summary-json", str(js))) == 0, capsys.readouterr().err
-    ours = [r for r in _primary(_rows(out)) if r["signal"] == "calibrated_bellman"]
+    rows = _rows(out)
+    _assert_not_vacuous(rows)
+    ours = [r for r in _primary(rows) if r["signal"] == "calibrated_bellman"]
     assert ours
     for r in ours:
         assert math.isfinite(float(r["threshold"])) or r["match_warning"] != "", r
@@ -305,6 +330,7 @@ def _policy_run(run, tmp_path, *extra):
 def test_policy_path_rows_and_summary(run, capsys, tmp_path):
     out, js = tmp_path / "mech.csv", tmp_path / "summary.json"
     assert _policy_run(run, tmp_path, "--csv", str(out), "--summary-json", str(js)) == 0, capsys.readouterr().err
+    _assert_not_vacuous(_rows(out))
     primary = _primary(_rows(out))
     signals = _script().SIGNALS
     got = {(int(r["step"]), r["set"], r["signal"]) for r in primary}
@@ -329,6 +355,7 @@ def test_policy_flip_split_partitions(run, capsys, tmp_path):
     out = tmp_path / "mech.csv"
     assert _policy_run(run, tmp_path, "--csv", str(out)) == 0, capsys.readouterr().err
     rows = _rows(out)
+    _assert_not_vacuous(rows)
     by = {(r["step"], r["sweep"], r["L"], r["signal"], r["set"]): int(r["n_kept"]) for r in rows}
     keys = {k[:4] for k in by if k[4] == "policy"}
     assert keys

@@ -648,6 +648,25 @@ that; this runbook gives no command for it, so it is the author's step.
 **Cost.** The re-score's runtime is unmeasured. The "minutes of a $0.06/h CPU Pod" figure above is the cost of the
 volume **listing**, not of this.
 
+### Preflight for the mechanism check: list its inputs
+
+Run this before the mechanism check (`docs/superpowers/specs/2026-12-07-mechanism-check-then-mixed-pilot-design.md`
+§4.3). Its inputs are inferred to be on volume `hxahiqo0cn` from `run_arm`'s behaviour; none of them has been listed
+there. The author runs this.
+
+```bash
+# On a CPU Pod with the volume attached (see "CPU Pod setup" above: volume hxahiqo0cn at /workspace,
+# verified 2026-11-13 with a cpu3c Pod in EU-RO-1, read-write; `--wait` timed out on create, so read the
+# mapped SSH ip:port with `pod get` rather than relying on `--wait`). Read-only, measures nothing.
+ls -la /workspace/runs/g2/ours-s0/            # expect ckpt_*.pkl and metrics.jsonl
+ls -la /workspace/runs/g3/g3a-ours-es0/       # expect ckpt_*.pkl and metrics.jsonl
+ls -la /workspace/cache/world_model/ /workspace/cache/support/ /workspace/cache/ensemble/
+```
+
+Each run's `metrics.jsonl` has rows at steps 25000, 50000, 75000 and 100000, so expect a checkpoint for each. A
+file being listed does not show that its cache key matches the run. If g3a's checkpoints are missing, the fallback
+is already fixed in the rulings ledger (R16): B uses g2's policy alone.
+
 ## Running the pilot
 
 **Not yet executed.** The code (`bcwm/pipeline/pilot.py`, `scripts/pilot.py`) is tested on the laptop with mocked

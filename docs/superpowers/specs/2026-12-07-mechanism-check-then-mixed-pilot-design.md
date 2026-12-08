@@ -70,9 +70,13 @@ overlap (§4.4) is computed only over in-support steps, so the shared support cu
 Signals compared **(call)**: `calibrated_bellman` (ours), `ensemble` (the baseline), `raw_bellman` (ablation:
 does calibration matter?), `horizon` (control: a fixed cut at k, which carries no information about the state).
 
-Matched length **(call)**: for each checkpoint, L is the `mean_len` that checkpoint's `metrics.jsonl` row logged
-(g2 runs 4.47 → 2.52 over its checkpoints, g3a 4.46 → 3.20). For each signal, `match_threshold` finds, **once per
-checkpoint** on all of that checkpoint's windows, the threshold giving mean kept length L. Thresholds are not
+Matched length **(call)**: for each checkpoint, the target is the `mean_len` that checkpoint's `metrics.jsonl` row
+logged (g2 runs 4.47 → 2.52 over its checkpoints, g3a 4.46 → 3.20), **capped**: L = min(logged `mean_len`,
+0.8 × L_support), where L_support is the mean kept length with the support gate alone (no signal cuts). Without the
+cap, a target at or above L_support would make every signal keep exactly the support-allowed steps (overlap 1), and
+B would fail for a mechanical reason, not a mechanistic one. Capping at 80% forces every signal to make a real
+choice. Capped checkpoints are flagged. For each signal, `recalib.matched_threshold` finds, **once per checkpoint**,
+on that checkpoint's `policy` windows, the threshold giving mean kept length L. Thresholds are not
 re-fitted inside bootstrap resamples. A sweep L ∈ {1, 2, 3, 4, H_max/2} is reported too, but it is **report-only**
 and does not enter the pass rule.
 
@@ -117,6 +121,11 @@ percentile bootstrap (2000 draws) that resamples `policy` episodes **within each
 fixed (§4.1).
 
 B **passes** if that CI lies above 0 for **both** runs' policies (g2's alone if the §4.3 fallback applies).
+
+Usable checkpoints **(call)**: a checkpoint is excluded from its run's statistic if it has no Bellman head or
+calibrator yet, or if `matched_threshold` falls back (returns a warning) for ours or ensemble. A run with fewer than
+2 usable checkpoints does not pass. A bootstrap draw in which a signal keeps no step gives a NaN d and is dropped. If
+more than 5% of draws are NaN, the run is "insufficient data" and does not pass.
 
 A run **passes** if its CI lies above 0 and its overlap is < 0.9. Overall **(call; this resolves the conflict with the
 "Mixed" outcome below)**: B **passes** if every run passes, is **mixed** if some but not all runs pass, and

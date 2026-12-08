@@ -116,7 +116,7 @@ out of scope for this plan.
   - `test_horizon_scores_mean_length_continuous`: M 1000, K 5, support all True; the mean of `kept_lengths` at
     thresholds 2.0 and 2.5 differs by 0.5 ± 0.06.
   - `test_support_only_length`: support `[[T,T,F],[T,T,T]]` → 2.5.
-  - `test_cap_applies_when_target_exceeds_support`: `capped_target(4.47, 4.0)` → `(3.2, True)`;
+  - `test_cap_applies_when_target_exceeds_support`: `capped_target(4.47, 4.0)` → `(pytest.approx(3.2), True)`;
     `capped_target(2.5, 4.0)` → `(2.5, False)`.
   - `test_episode_kept_sums`: err `[[1,2],[3,4],[5,6]]`, mask `[[T,F],[T,T],[F,F]]`, episodes `[0,0,1]`, E 2 → sums
     `[8, 0]`, counts `[3, 0]`.
@@ -164,17 +164,21 @@ out of scope for this plan.
   - Per usable checkpoint:
     - windows are drawn per episode, as in `check_coverage.episode_coverage`;
     - every signal is scored, with one shared support mask;
-    - L comes from `capped_target(logged_mean_len, support_only_length(policy support))`;
+    - L comes from `capped_target(logged_mean_len, support_only_length(<threshold-source set's support>))`;
+    - **report-only L sweep** (spec §4.1): for L ∈ {1, 2, 3, 4, H_max/2}, a second `matched_threshold` per signal.
+      Rows are flagged `sweep=1`; they never enter the summary JSON or the verdict. Primary rows are `sweep=0`;
     - `matched_threshold` is called once per signal, on the **`policy`** windows (on `heldout` under `--no-policy`,
       flagged `threshold_source=heldout`), and reused for every set (`heldout`, `policy`, `policy_flipped`,
       `policy_unflipped`) and every bootstrap draw;
     - CSV row per (step, set, signal): `L`, `capped`, `threshold`, `threshold_source`, `match_warning`, `kept_err`,
       `n_kept`, `jaccard_vs_ours`, `spearman_score_err`.
-  - `--summary-json` (the threshold-source set): `{"run_dir", "arm", "d", "lo", "hi", "insufficient", "overlap",
-    "n_usable", "excluded_steps", "capped_steps", "passes"}`. Overlap is `jaccard` of ours vs ensemble masks pooled
-    over the usable checkpoints.
-  - `--combine`: two or more JSONs → `runs: N`; exactly one requires `--fallback` (else exit 2) → `runs: 1
-    (fallback)`. Then each run's d/CI/overlap/passes and `VERDICT: pass|mixed|fail` from `overall_verdict`. Exit 0.
+  - `--summary-json` (the threshold-source set): `{"run_dir", "arm", "threshold_source", "d", "lo", "hi",
+    "insufficient", "overlap", "n_usable", "excluded_steps", "capped_steps", "passes", "horizon_d", "horizon_lo",
+    "horizon_hi"}`. Overlap is `jaccard` of ours vs ensemble masks pooled over the usable checkpoints. `horizon_*` is
+    `paired_diff_ci` with a = horizon, b = ours (spec §4.4's horizon report; report-only, not in `passes`).
+  - `--combine`: refuses (exit 2) any JSON whose `threshold_source` is not `policy`. Two or more JSONs → `runs: N`;
+    exactly one requires `--fallback` (else exit 2) → `runs: 1 (fallback)`. Then each run's d/CI/overlap/passes and
+    its horizon − ours CI, and `VERDICT: pass|mixed|fail` from `overall_verdict`. Exit 0.
   - `--dry-run`: identity, stamp check, load (don't use) the world model / support / ensemble entries, and every
     selected checkpoint has a `mean_len` row. Exit 0, or 2 naming what is missing. No windows, no environment.
   - Exit codes: 0 done (whatever the verdict); 2 missing artifacts or mean_len, or stamp/identity errors.
@@ -182,16 +186,19 @@ out of scope for this plan.
   - fast: `test_logged_mean_len_reads_the_step`; `test_missing_mean_len_is_exit_2`;
     `test_dry_run_missing_ensemble_is_exit_2` (cache without the ensemble entry → 2, stderr names `ensemble`);
     `test_combine_two_runs_mixed` (two JSONs, passes True/False → `VERDICT: mixed`);
-    `test_combine_single_run_requires_fallback_flag` (no flag → 2; with `--fallback` → `runs: 1 (fallback)`).
+    `test_combine_single_run_requires_fallback_flag` (no flag → 2; with `--fallback` → `runs: 1 (fallback)`);
+    `test_combine_refuses_heldout_json` (`threshold_source: heldout` → exit 2).
   - slow (tiny fixture with an ensemble, `--no-policy`):
     - `test_writes_rows_per_step_set_signal` (one row per (step, heldout, signal), 4 signals,
       `threshold_source == "heldout"`);
     - `test_ours_vs_ours_overlap_is_one` (monkeypatch the ensemble signal to score like ours →
       `jaccard_vs_ours == 1.0` and summary `passes` False);
-    - `test_one_match_per_signal_per_checkpoint` (wrap `recalib.matched_threshold` with a counter → exactly 4 calls
-      per checkpoint);
-    - `test_infinite_scores_still_match` (monkeypatch ours' scores to +inf on half the steps → no exception, and
-      `match_warning` empty or a string, never a crash).
+    - `test_one_match_per_signal_per_checkpoint` (wrap `recalib.matched_threshold` with a counter that records the
+      target → exactly 4 calls per checkpoint at the primary L; sweep calls are counted separately and are exactly
+      4 × len(sweep));
+    - `test_infinite_scores_still_match` (monkeypatch ours' scores to +inf on half the steps → exit 0; ours' primary
+      rows carry a finite threshold or a non-empty `match_warning`; and a checkpoint with a warning appears in
+      `excluded_steps`).
 - [ ] **Step 2: Run, expect RED** (script missing; accepted).
 - [ ] **Step 3: Implement.** The module docstring gives the purpose, ruling R16, and the exact author commands:
   - dry-run, then g2: `--run-dir /workspace/runs/g2/ours-s0 --override actor_es_patience=4 --override

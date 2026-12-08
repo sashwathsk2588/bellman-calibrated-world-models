@@ -122,6 +122,87 @@ These are decisions the controller made on the author's behalf while running Pla
       - **Why.** A frozen actor never reads its optimiser state again, so keeping it is the smallest change and stays bit-checkable.
       - **Cost if wrong.** Unfreezing (not implemented) would resume with stale moments, and would need its own ruling.
 
+## Mechanism check (2026-12-07)
+- **R16. Kill-point amendment and Phase B rule.** The project continues past the design's §5.5 kill point, with two new rules fixed before their data is seen: a mechanism check (Phase B) and, only after it, a pilot in a mixed-data setting (Phase A). Spec: `docs/superpowers/specs/2026-12-07-mechanism-check-then-mixed-pilot-design.md` (§3).
+  - **Deviation.** The spec records that the design's §5.5 rule says the R14 outcome means **pivot**, and that the author chose to continue.
+  - **Why.** The pilot setting had no headroom and the mechanism was untested.
+  - **R14 stands.** The R14 pilot outcome stands as recorded. Neither rule below re-reads it.
+  - **Cost if wrong.** A reader may judge a post-hoc continuation as a forking path. The defence is that both new rules
+    are fixed before their data is seen.
+
+The rule text below is copied verbatim from the spec. Section numbers inside it are the spec's.
+
+### R16: Phase B support gate and matched length (spec §4.1)
+
+Support gate **(call)**: the real rollout also cuts a step outside dataset support (`rollout.py:56-58`), and the logged
+`mean_len` includes those cuts. B therefore applies the cached kNN support check to every signal identically. The
+overlap (§4.4) is computed only over in-support steps, so the shared support cut cannot inflate it.
+
+Matched length **(call)**: for each checkpoint, the target is the `mean_len` that checkpoint's `metrics.jsonl` row
+logged (g2 runs 4.47 → 2.52 over its checkpoints, g3a 4.46 → 3.20), **capped**: L = min(logged `mean_len`,
+0.8 × L_support), where L_support is the mean kept length with the support gate alone (no signal cuts). Without the
+cap, a target at or above L_support would make every signal keep exactly the support-allowed steps (overlap 1), and
+B would fail for a mechanical reason, not a mechanistic one. Capping at 80% forces every signal to make a real
+choice. Capped checkpoints are flagged. For each signal, `recalib.matched_threshold` finds, **once per checkpoint**,
+on that checkpoint's `policy` windows, the threshold giving mean kept length L. Thresholds are not
+re-fitted inside bootstrap resamples. A sweep L ∈ {1, 2, 3, 4, H_max/2} is reported too, but it is **report-only**
+and does not enter the pass rule.
+
+### R16: Phase B statistic and pass rule (spec §4.4)
+
+The statistic, per run (g2, g3a) **(call)**: for each of the run's 4 checkpoints, at that checkpoint's matched L, take
+d = (ensemble's kept-step mean realised error) − (ours'). Pool d across the 4 checkpoints as their mean. The 95% CI is a
+percentile bootstrap (2000 draws) that resamples `policy` episodes **within each checkpoint**, with thresholds held
+fixed (§4.1).
+
+B **passes** if that CI lies above 0 for **both** runs' policies (g2's alone if the §4.3 fallback applies).
+
+Usable checkpoints **(call)**: a checkpoint is excluded from its run's statistic if it has no Bellman head or
+calibrator yet, or if `matched_threshold` falls back (returns a warning) for ours or ensemble. A run with fewer than
+2 usable checkpoints does not pass. A bootstrap draw in which a signal keeps no step gives a NaN d and is dropped. If
+more than 5% of draws are NaN, the run is "insufficient data" and does not pass.
+
+A run **passes** if its CI lies above 0 and its overlap is < 0.9. Overall **(call; this resolves the conflict with the
+"Mixed" outcome below)**: B **passes** if every run passes, is **mixed** if some but not all runs pass, and
+**fails** if:
+- no run's CI lies above 0; **or**
+- the kept-set overlap (Jaccard over in-support (window, k) steps, at the matched L, pooled over the run's
+  checkpoints) is ≥ 0.9 for either run. The rules then make the same choices, so no setting can separate them on
+  returns.
+
+Separately, if `horizon` matches both learned signals (its CI overlaps ours'), that is reported prominently. It means
+the stopping signals carry little information beyond rollout length.
+
+Outcomes: **pass → A**. **Fail → stop**, and the author decides between the negative-result write-up and revising
+the signal. **Mixed** (pass on one policy only) → the author decides before A. A is never started automatically.
+
+### R16: the g3a-missing fallback (spec §4.3, fixed before the volume listing)
+
+If g3a's checkpoints are missing, B falls back to g2's policy alone, and the pass rule's
+"both policies" clause becomes "g2's policy". That fallback is written into the §3 ruling now, not chosen after the
+listing.
+
+### R16: Phase A win rule (spec §5.3)
+
+Ours beats ensemble if the mean normalized return over checkpoints from 50% of training onward exceeds ensemble's by
+more than one across-seed standard deviation. This is the R14 §5.5 returns criterion, unchanged except that it is
+read on the late-checkpoint mean, as recorded in the ruling. The diagnostic statistic is reported alongside, as before.
+
+### Gate 0 (2026-11-27)
+- **R17. Gate 0.** Copied verbatim from `docs/superpowers/plans/2026-11-27-powered-run-spec.md`, "The rule this run will be read against". This closes item 2 of that file's "Pending" list.
+
+**Gate 0 ruling, decided by the author 2026-11-27.** `diag_win` stays on the **row** bootstrap
+(`bcwm/pipeline/pilot.py:71-73`, `DIAG_DIFF_MIN = 0.2`) and remains the **pre-registered verdict**, unchanged.
+The **run-clustered** interval is reported **beside** it as a **declared secondary**, never as a gate.
+
+- **Why.** `2026-10-23-bcwm-plan2-rulings.md:75` fixes ρ(bellman, gap) − ρ(latent, gap) as the pre-registered
+  statistic and records that redefining it is a separate call. Changing the gate after seeing g2 is precisely what
+  pre-registration exists to forbid. Reporting the honest interval alongside costs nothing and hides nothing.
+- **Cost if wrong.** Two numbers to explain, and a reader who mistakes the secondary for the gate. Both are
+  presentation risks, not inference risks: no run becomes a pass that was not one.
+- **What this forbids.** Promoting the clustered interval into `diag_win`, or altering `DIAG_DIFF_MIN`, at any
+  point during or after this run. The more statistically honest gate was considered and explicitly not chosen.
+
 ## Deferred minors left in place (from the final review's triage)
 These are recorded so they are not lost. None blocks a correct pilot.
 - **Benchmarking:** `scripts/bench_timing.py` doesn't model re-match cost (under 1% of the cap), and it re-encodes the held-out episodes for diagnostics because it doesn't pass `held_lat`. That overstates the cost, which is the conservative direction.

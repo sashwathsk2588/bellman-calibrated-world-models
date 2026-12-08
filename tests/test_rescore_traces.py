@@ -100,6 +100,19 @@ def test_score_trace_count_mismatch_is_refused(tmp_path, capsys):
     assert "zz_sigma0_0010000.npz" in capsys.readouterr().err
 
 
+def test_noncontiguous_episode_keys_are_refused(tmp_path, capsys):
+    """`score[j]` belongs to `ep{j:04d}`: keys `ep0000`, `ep0002` with 2 scores pass a bare count check but leave
+    `score[1]` paired with no trace, so they are refused, naming the file. `_write` only makes contiguous keys."""
+    rt = _script()
+    traces = tmp_path / "tr"
+    traces.mkdir()
+    np.savez(traces / "zz_sigma0_0010000.npz", score=np.asarray([50, 5], np.float64),
+             ep0000=_upright().astype(np.float32), ep0002=_on_back().astype(np.float32))
+    assert rt.main(["--traces", str(traces), "--out", str(tmp_path / "out.csv")]) == 2
+    assert "zz_sigma0_0010000.npz" in capsys.readouterr().err
+    assert not (tmp_path / "out.csv").exists()
+
+
 def test_parent_dir_points_at_s0(tmp_path, capsys):
     """The G1 path trap: `--traces runs/bc_g1` (the parent) must exit 2 pointing at `s0/`, not report 0 rows."""
     rt = _script()

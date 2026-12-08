@@ -3,22 +3,23 @@ with lower realised Bellman-target error than ensemble disagreement?
 
 Post-hoc, and read against ruling R16 (`docs/superpowers/plans/2026-10-23-bcwm-plan2-rulings.md`; spec
 `docs/superpowers/specs/2026-12-07-mechanism-check-then-mixed-pilot-design.md` §4), which fixes the rule before any
-data exists. The statistics are the pure functions at the end of `bcwm.eval.diagnostic` (`MECH_*`); this script feeds
-them windows from a finished run's checkpoints.
+data exists. The statistics are the `MECH_*` constants and the functions at the end of `bcwm.eval.diagnostic`; this
+script feeds them windows from a finished run's checkpoints.
 
 Author commands (run from the repo root on a GPU Pod with the volume attached and EGL rendering, after the read-only
 preflight in docs/cloud.md; each `--dry-run` first, which checks every input and measures nothing). The overrides are
-the runs' own, from `runs/g2/g2.log:22` and `runs/g3/g3.log:24`:
+the runs' own, from `runs/g2/g2.log:22` and `runs/g3/g3.log:24`. Outputs go to `/workspace/mech/`, outside
+`/workspace/runs`: the volume mounts read-write, and docs/cloud.md keeps outputs out of the run records.
 
     python scripts/mechanism_check.py --data-root /data/vd4rl --cache-root /cache --run-dir /workspace/runs/g2/ours-s0 --override actor_es_patience=4 --override agent_steps=100000 --override eval_episodes=30 --dry-run
-    python scripts/mechanism_check.py --data-root /data/vd4rl --cache-root /cache --run-dir /workspace/runs/g2/ours-s0 --override actor_es_patience=4 --override agent_steps=100000 --override eval_episodes=30 --csv /workspace/runs/mech/g2.csv --summary-json /workspace/runs/mech/g2.json
+    python scripts/mechanism_check.py --data-root /data/vd4rl --cache-root /cache --run-dir /workspace/runs/g2/ours-s0 --override actor_es_patience=4 --override agent_steps=100000 --override eval_episodes=30 --csv /workspace/mech/g2.csv --summary-json /workspace/mech/g2.json
     python scripts/mechanism_check.py --data-root /data/vd4rl --cache-root /cache --run-dir /workspace/runs/g3/g3a-ours-es0 --override actor_es_patience=0 --override agent_steps=100000 --override eval_episodes=30 --dry-run
-    python scripts/mechanism_check.py --data-root /data/vd4rl --cache-root /cache --run-dir /workspace/runs/g3/g3a-ours-es0 --override actor_es_patience=0 --override agent_steps=100000 --override eval_episodes=30 --csv /workspace/runs/mech/g3a.csv --summary-json /workspace/runs/mech/g3a.json
-    python scripts/mechanism_check.py --combine /workspace/runs/mech/g2.json /workspace/runs/mech/g3a.json
+    python scripts/mechanism_check.py --data-root /data/vd4rl --cache-root /cache --run-dir /workspace/runs/g3/g3a-ours-es0 --override actor_es_patience=0 --override agent_steps=100000 --override eval_episodes=30 --csv /workspace/mech/g3a.csv --summary-json /workspace/mech/g3a.json
+    python scripts/mechanism_check.py --combine /workspace/mech/g2.json /workspace/mech/g3a.json
 
 If the preflight shows g3a's checkpoints missing, R16's fallback applies, and it must be asked for explicitly:
 
-    python scripts/mechanism_check.py --combine /workspace/runs/mech/g2.json --fallback
+    python scripts/mechanism_check.py --combine /workspace/mech/g2.json --fallback
 
 What it measures (spec §4.1). On real episodes it rolls the world model open-loop under the episode's real actions
 for H_max steps from a burn-in-filtered start (`recalib.sample_segments` + `recalib.segment_errors`, kind
@@ -43,7 +44,8 @@ episode (`--windows-per-episode`), as in `check_coverage.episode_coverage`; epis
 dropped.
 
 Usable checkpoints (R16): one with no Bellman head / calibrator yet, or whose match falls back (a warning) for ours
-or ensemble, is excluded from the run's statistic (`excluded_steps`); its rows are still written. The summary uses
+or ensemble, is excluded from the run's statistic (`excluded_steps`). A match-fallback exclusion still writes its
+rows (with `match_warning`); a checkpoint with no head / calibrator writes none, since it has no signal to score. The summary uses
 the threshold-source set at the primary L: d = ensemble - ours kept-step mean realised error, pooled as the mean
 over usable checkpoints, with `diagnostic.paired_diff_ci` (episodes resampled within each checkpoint, paired across
 signals, `--n-boot` draws). Overlap is the ours-vs-ensemble Jaccard of kept (window, k) steps pooled over the usable
@@ -54,7 +56,8 @@ a = horizon, b = ours: report-only (spec §4.4), never in `passes`. A NaN number
 `--combine JSON [JSON ...]` prints each run's d / CI / overlap / passes and its horizon - ours CI, then
 `VERDICT: pass|mixed|fail` (`diagnostic.overall_verdict`). It refuses (exit 2) a JSON whose `threshold_source` is
 not `policy`. Two or more JSONs print `runs: N`; exactly one needs `--fallback` (else exit 2) and prints
-`runs: 1 (fallback)`. The fallback is never inferred from a missing file.
+`runs: 1 (fallback)`. The fallback is never inferred from a missing file. Two JSONs with the same `run_dir` are
+refused (exit 2): one run would be counted twice.
 
 `--dry-run`: run identity, config-stamp check, loads (does not use) the world model / support / ensemble cache
 entries, and checks that every selected checkpoint has a `mean_len` row. No windows, no environment.
@@ -224,6 +227,13 @@ def combine(paths: list[Path], fallback: bool) -> int:
         print(f"error: thresholds not fitted on policy windows in {', '.join(bad)} (--no-policy answers a "
               f"different question); refusing to combine", file=sys.stderr)
         return 2
+    seen: dict = {}
+    for p, r in zip(paths, runs):
+        if r.get("run_dir") in seen:
+            print(f"error: {p} and {seen[r.get('run_dir')]} are both run_dir {r.get('run_dir')}; one run would be "
+                  f"counted twice, refusing to combine", file=sys.stderr)
+            return 2
+        seen[r.get("run_dir")] = p
     if len(runs) == 1 and not fallback:
         print("error: one summary given; R16's g2-only fallback must be asked for with --fallback", file=sys.stderr)
         return 2

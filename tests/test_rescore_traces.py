@@ -236,3 +236,15 @@ def test_real_old_csvs_parse():
         o = by_key[(j["feat_noise"], j["step"])]
         assert float(j["old_flip_rate"]) == float(o["flip_rate"])
         assert float(j["old_on_back_rate"]) == float(o["on_back_rate"])
+
+
+def test_corrupt_npz_is_refused(tmp_path, capsys):
+    """A truncated write (the first bytes of a valid `.npz`) is refused with exit 2 naming the file, not an
+    uncaught `BadZipFile` / `OSError` traceback; nothing is written."""
+    rt = _script()
+    traces, out = tmp_path / "tr", tmp_path / "out.csv"
+    good = _write(traces, 0, 10000, [_upright()], [50])
+    (traces / "zz_sigma0_0025000.npz").write_bytes(good.read_bytes()[:40])
+    assert rt.main(["--traces", str(traces), "--out", str(out)]) == 2
+    assert "zz_sigma0_0025000.npz" in capsys.readouterr().err
+    assert not out.exists()

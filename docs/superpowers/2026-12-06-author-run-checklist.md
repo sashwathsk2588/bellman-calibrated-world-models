@@ -6,12 +6,60 @@ impl-1, 2026-12-06, for task T4. Written against `main` @ `12af5e8` (a post-rewr
 commands of its own. Each command is copied verbatim from an existing runbook, with the `file:line` it came from.
 Where no runbook has an exact command or cost for a step, the page says so rather than writing one. Costs are the
 runbooks' own figures, cited, not new estimates. Line numbers are against the tree that adds
-`scripts/rescore_traces.py` and its runbook subsection. Commit hashes are labelled pre- or post-rewrite;
+`scripts/mechanism_check.py` and its runbook subsection. Commit hashes are labelled pre- or post-rewrite;
 `docs/commit-map.md` maps the two.
 
-Order: 1 (the re-score) is cheapest and needs no renderer. 3 (coverage) runs on a run that already exists and is
+Order: 0 (the mechanism check, added 2026-12-07) runs first and gates Phase A. Of the rest, 1 (the re-score) is cheapest and needs no renderer. 3 (coverage) runs on a run that already exists and is
 read before the run it informs. 2 (the powered run) is the expensive one. The numbering follows the task's list.
-The suggested order to run them is 1 → 3 → 2.
+The suggested order to run them is 0 → 1 → 3 → 2.
+
+---
+
+## 0. Mechanism check (Phase B): `scripts/mechanism_check.py`, on a GPU pod
+
+**Status: runnable.** It runs before steps 1-3. Nothing is trained.
+
+**Prerequisites.**
+- Bundle `main` again after the script's merge and use that on the Pod; the bundle already on the volume predates
+  the script (`docs/cloud.md:81-82`). Not the commit that produced the runs.
+- A GPU Pod with the volume attached and EGL rendering (`scripts/mechanism_check.py:9-10`, `:67-68`).
+- Run the read-only preflight first (`docs/cloud.md:657-664`):
+
+```bash
+# On a CPU Pod with the volume attached (see "CPU Pod setup" above: volume hxahiqo0cn at /workspace,
+# verified 2026-11-13 with a cpu3c Pod in EU-RO-1, read-write; `--wait` timed out on create, so read the
+# mapped SSH ip:port with `pod get` rather than relying on `--wait`). Read-only, measures nothing.
+ls -la /workspace/runs/g2/ours-s0/            # expect ckpt_*.pkl and metrics.jsonl
+ls -la /workspace/runs/g3/g3a-ours-es0/       # expect ckpt_*.pkl and metrics.jsonl
+ls -la /workspace/cache/world_model/ /workspace/cache/support/ /workspace/cache/ensemble/
+```
+
+**The commands**, from the repo root (`scripts/mechanism_check.py:14-18`; also `docs/cloud.md:687-691`). Each
+`--dry-run` goes first and measures nothing:
+
+```bash
+python scripts/mechanism_check.py --data-root /data/vd4rl --cache-root /cache --run-dir /workspace/runs/g2/ours-s0 --override actor_es_patience=4 --override agent_steps=100000 --override eval_episodes=30 --dry-run
+python scripts/mechanism_check.py --data-root /data/vd4rl --cache-root /cache --run-dir /workspace/runs/g2/ours-s0 --override actor_es_patience=4 --override agent_steps=100000 --override eval_episodes=30 --csv /workspace/mech/g2.csv --summary-json /workspace/mech/g2.json
+python scripts/mechanism_check.py --data-root /data/vd4rl --cache-root /cache --run-dir /workspace/runs/g3/g3a-ours-es0 --override actor_es_patience=0 --override agent_steps=100000 --override eval_episodes=30 --dry-run
+python scripts/mechanism_check.py --data-root /data/vd4rl --cache-root /cache --run-dir /workspace/runs/g3/g3a-ours-es0 --override actor_es_patience=0 --override agent_steps=100000 --override eval_episodes=30 --csv /workspace/mech/g3a.csv --summary-json /workspace/mech/g3a.json
+python scripts/mechanism_check.py --combine /workspace/mech/g2.json /workspace/mech/g3a.json
+```
+
+**Only if the preflight shows g3a's checkpoints missing** (`scripts/mechanism_check.py:22`; `docs/cloud.md:698`):
+
+```bash
+python scripts/mechanism_check.py --combine /workspace/mech/g2.json --fallback
+```
+
+**Outputs** land in `/workspace/mech/` on the volume, so they survive the Pod stopping. Still copy the CSV and JSON
+files down; no runbook gives a command for that.
+
+**Cost.** RTX 4090 at the runbook's rate, $0.89/h (`docs/cloud.md:267`). The runtime is **unmeasured**.
+
+**What it is read against: ruling R16**, fixed before any data exists
+(`2026-10-23-bcwm-plan2-rulings.md:125`; pass rule from `:151`, fallback from `:179`, Phase A win rule from `:185`). Pass goes on
+to Phase A, fail stops, mixed is the author's decision, and Phase A is never started automatically. It is a
+mechanism measurement, not a result about returns, and its windows are open-loop (`scripts/mechanism_check.py:65-67`).
 
 ---
 
@@ -106,7 +154,7 @@ scored on is `bcwm.eval.flips.FLIP_RULE` (`bcwm/eval/flips.py:40`).
 runbooks are the pilot launch with `--arms`/`--seeds` and the inline flips report. They are copied below, and
 what differs is stated after them. Nothing here is composed.
 
-**Pilot launch, one run first** (`docs/cloud.md:694-697`, step 6a):
+**Pilot launch, one run first** (`docs/cloud.md:754-757`, step 6a):
 
 ```bash
 set -o pipefail
@@ -133,9 +181,9 @@ bcwm python scripts/diag_flips.py --out-root /workspace/runs/pilot-r14 --from-ro
   commands pass `--arms ours --seeds 0`. `scripts/pilot.py:41-44` accepts several arms and seeds (choices
   `pilot.ARMS` = ours, ensemble, base; `pilot.SEEDS` = 0, 1, 2), and `scripts/diag_flips.py:83-84` defaults to
   `--arms ours ensemble` and seeds 0-2. No runbook line writes that 6-run invocation out.
-- **The pilot's own report cannot read a 6-run out-root.** `pilot.py report` (`docs/cloud.md:788-792`) loads
+- **The pilot's own report cannot read a 6-run out-root.** `pilot.py report` (`docs/cloud.md:848-852`) loads
   "all nine runs" and raises if any is missing (`bcwm/pipeline/pilot.py:193-210`, which loops over all of `ARMS`,
-  including `base`). Without `base` it exits 1 and issues no verdict (`docs/cloud.md:795-798`). The `diag_flips.py`
+  including `base`). Without `base` it exits 1 and issues no verdict (`docs/cloud.md:855-858`). The `diag_flips.py`
   report path above has no such requirement.
 - **`--save-dir`.** The spec's row "`--save-dir` passed, and the traces copied down" (`powered-run-spec.md:32`)
   is about `bc_frozen_latents.py`'s flag. `scripts/pilot.py` and `scripts/run_arm.py` have no `--save-dir`
@@ -146,12 +194,12 @@ bcwm python scripts/diag_flips.py --out-root /workspace/runs/pilot-r14 --from-ro
   `2026-10-23-bcwm-plan2-rulings.md:85`). Passing `--override actor_es_patience=4`, as g2 did
   (`findings/2026-11-12-cheetah-flips.md:181`), would recreate g2's frozen-actor rows, so **do not pass it**.
   `scripts/pilot.py` has no `--override` anyway; among the training launchers, only `run_arm.py` does.
-  `docs/cloud.md:905-908` requires override
+  `docs/cloud.md:965-968` requires override
   runs to stay outside `runs/pilot` and `runs/sweeps`.
 - **`gap` decorrelated from `step`, and some rows at `flip_rate` = 0** (`powered-run-spec.md:29-30`). The spec
   states these as requirements but names no flag or setting that achieves them.
 - **Out-root.** A stale complete run with another `config_stamp` makes `launch` exit 2 and launch nothing
-  (`docs/cloud.md:680-686`, `:464-465` "Use a fresh out-root"). The volume already holds `/workspace/runs/g3`,
+  (`docs/cloud.md:740-746`, `:464-465` "Use a fresh out-root"). The volume already holds `/workspace/runs/g3`,
   dated Nov 16 03:56 (`powered-run-spec.md:78-79`, `docs/cloud.md:587-588`). Its results are in this tree as
   `runs/g3/` (9 files, added in `78d31d2`, post-rewrite). `g3.log` opens "setup start 2026-11-16T02:53:18Z" at commit `4737e04`
   (pre-rewrite; post-rewrite `8913f5e`).
@@ -162,9 +210,9 @@ bcwm python scripts/diag_flips.py --out-root /workspace/runs/pilot-r14 --from-ro
   That earlier run is not this spec's run (see the name clash note above), so use a fresh out-root.
 
 **Inputs.** `/data/vd4rl` (cheetah_run / medium) and `/cache` on volume `hxahiqo0cn`. `ensemble` reuses the cached
-Phases 0-1 of `ours`, which is why `ours` runs first (`docs/cloud.md:658-660`; `bcwm/pipeline/pilot.py:41`). The
-pre-flight before any pilot launch is Steps 1-5 of `docs/cloud.md` (`:655-656`), and 6b/6c inspect `ours/s0`
-before fanning out (`docs/cloud.md:688-739`).
+Phases 0-1 of `ours`, which is why `ours` runs first (`docs/cloud.md:718-720`; `bcwm/pipeline/pilot.py:41`). The
+pre-flight before any pilot launch is Steps 1-5 of `docs/cloud.md` (`:715-716`), and 6b/6c inspect `ours/s0`
+before fanning out (`docs/cloud.md:748-799`).
 
 **Cost (runbook figures only).**
 - Per run: "one `ours/s0` run, ~4.2 GPU-h (~$2.4 at ~$0.57/h; ~$3.7 at the $0.89/h billed for the Secure Cloud
@@ -176,7 +224,7 @@ before fanning out (`docs/cloud.md:688-739`).
   projection (`docs/cloud.md:257-258`).
 - 3 seeds of one TD3+BC arm: "~$7" (`findings/2026-11-12-cheetah-flips.md:72`).
 - The guard: before each run, `check_can_launch` reserves the per-run cap of 8 GPU-h at `gpu_usd_per_hour`
-  (`docs/cloud.md:760-763`; `bcwm/config.py:124-125`: $0.55/h, 8.0 h). It stops at `budget - reserve` ($350).
+  (`docs/cloud.md:820-823`; `bcwm/config.py:124-125`: $0.55/h, 8.0 h). It stops at `budget - reserve` ($350).
 - Observed comparable run: g2, one `ours` run at 100k agent steps on an A100 at $2.19/h, ~54 min, ~$1.98
   (`findings/2026-11-12-cheetah-flips.md:177`).
 - **No runbook gives a total for 6 runs.** It isn't composed here.
@@ -192,8 +240,7 @@ before fanning out (`docs/cloud.md:688-739`).
   verdict.
 - **Forbidden during or after the run:** promoting the clustered interval into `diag_win`, or changing
   `DIAG_DIFF_MIN` (`powered-run-spec.md:20-21`).
-- The Gate 0 ruling has **not yet been appended** to `2026-10-23-bcwm-plan2-rulings.md`
-  (`powered-run-spec.md:84-87`; still absent at `12af5e8`).
+- The Gate 0 ruling is recorded in the ledger as R17 (`2026-10-23-bcwm-plan2-rulings.md:192`).
 
 ---
 
@@ -267,9 +314,8 @@ rho(latent, gap) statistic" (`docs/cloud.md:303-304`). The reading the runbook g
 
 ## Open items this checklist surfaces (not decided here)
 
-1. Step 1 has no runnable command. Re-scoring traces on `bcwm.eval.flips`' rule needs code that reads
-   `zz_sigma*.npz`. That code would need a task through red/impl, not an author command.
+1. CLOSED: step 1 is runnable with `scripts/rescore_traces.py` (see §1).
 2. Step 2 has no 6-run launch line. Three of the spec's requirements have no named mechanism: decorrelating `gap`
    from `step`, getting rows at `flip_rate` = 0, and `--save-dir` for a pilot launch. `pilot.py report` cannot run
    on an out-root without `base`.
-3. Append Gate 0 to the rulings ledger before step 2 (`powered-run-spec.md:84-87`).
+3. CLOSED: Gate 0 is in the rulings ledger as R17 (`2026-10-23-bcwm-plan2-rulings.md:192`).

@@ -17,7 +17,7 @@ import jax.numpy as jnp
 import pytest
 
 from conftest import write_synthetic_dataset
-from test_check_coverage import DATASET, SEED, TASK, LongFakeEnv
+from test_check_coverage import DATASET, FAKE_FLIPS, SEED, TASK, LongFakeEnv
 
 from bcwm.agent import recalib
 from bcwm.config import Config
@@ -136,6 +136,16 @@ def test_combine_refuses_heldout_json(tmp_path, capsys):
     """Thresholds fitted on held-out windows (`--no-policy`) answer a different question: never combined."""
     a = _summary(tmp_path / "g2.json", True)
     b = _summary(tmp_path / "g3a.json", True, source="heldout")
+    assert _script().main(["--combine", a, b]) == 2
+    assert "VERDICT" not in capsys.readouterr().out
+
+
+def test_combine_refuses_duplicate_run_dirs(tmp_path, capsys):
+    """One run's summary given twice (or two summaries of the same run directory) would count that run twice in
+    the verdict: refused, exit 2."""
+    a, b = _summary(tmp_path / "g2.json", True), _summary(tmp_path / "g2-again.json", True)
+    same = json.loads(Path(a).read_text())["run_dir"]
+    Path(b).write_text(json.dumps(json.loads(Path(b).read_text()) | {"run_dir": same}))
     assert _script().main(["--combine", a, b]) == 2
     assert "VERDICT" not in capsys.readouterr().out
 
@@ -281,3 +291,46 @@ def test_infinite_scores_still_match(run, capsys, tmp_path, monkeypatch, fresh_j
         assert math.isfinite(float(r["threshold"])) or r["match_warning"] != "", r
     warned = {int(r["step"]) for r in ours if r["match_warning"] != ""}
     assert warned <= set(json.loads(js.read_text())["excluded_steps"])
+
+
+# --------------------------------------------------------------------------- slow: the policy path (decides B)
+def _policy_run(run, tmp_path, *extra):
+    """main() WITHOUT --no-policy: 2 evaluation episodes per checkpoint in `LongFakeEnv` (16 steps, enough for
+    burn_in + H_max + 1), split by `FAKE_FLIPS` (alternate episodes flipped: one in each half)."""
+    argv = [a for a in _argv(run, "--eval-episodes", "2", *extra) if a != "--no-policy"]
+    return _script().main(argv, env_factory=LongFakeEnv, flip_fns=FAKE_FLIPS)
+
+
+@pytest.mark.slow
+def test_policy_path_rows_and_summary(run, capsys, tmp_path):
+    out, js = tmp_path / "mech.csv", tmp_path / "summary.json"
+    assert _policy_run(run, tmp_path, "--csv", str(out), "--summary-json", str(js)) == 0, capsys.readouterr().err
+    primary = _primary(_rows(out))
+    signals = _script().SIGNALS
+    got = {(int(r["step"]), r["set"], r["signal"]) for r in primary}
+    for step in _ckpt_steps(run):
+        for name in ("heldout", "policy", "policy_flipped", "policy_unflipped"):
+            for sig in signals:
+                assert (step, name, sig) in got, (step, name, sig)
+    assert len(got) == len(primary)                          # one primary row per (step, set, signal)
+    assert {r["threshold_source"] for r in primary} == {"policy"}   # thresholds fitted on the policy windows
+    summary = json.loads(js.read_text())
+    assert summary["threshold_source"] == "policy"
+    capsys.readouterr()
+    assert _script().main(["--combine", str(js), "--fallback"]) == 0    # the real summary is a valid combine input
+    out_text = capsys.readouterr().out
+    assert "runs: 1 (fallback)" in out_text and "VERDICT: " in out_text
+
+
+@pytest.mark.slow
+def test_policy_flip_split_partitions(run, capsys, tmp_path):
+    """The split subsets the policy windows under the policy thresholds, so flipped + unflipped kept steps add up to
+    the policy set's, for every (step, signal), the sweep rows included."""
+    out = tmp_path / "mech.csv"
+    assert _policy_run(run, tmp_path, "--csv", str(out)) == 0, capsys.readouterr().err
+    rows = _rows(out)
+    by = {(r["step"], r["sweep"], r["L"], r["signal"], r["set"]): int(r["n_kept"]) for r in rows}
+    keys = {k[:4] for k in by if k[4] == "policy"}
+    assert keys
+    for k in keys:
+        assert by[(*k, "policy_flipped")] + by[(*k, "policy_unflipped")] == by[(*k, "policy")], k

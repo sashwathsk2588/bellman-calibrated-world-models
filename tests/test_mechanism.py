@@ -86,6 +86,44 @@ def test_paired_ci_zero_when_identical():
     assert insufficient is False
 
 
+def test_paired_ci_pairs_episodes():
+    """Pairing: ensemble and ours are scored on the same episodes, so one index vector resamples both. With a wide
+    between-episode spread and ours = ensemble - 0.1 on every episode, a paired draw is exactly 0.1; an unpaired
+    one (independent indices for a and b) inherits the spread and straddles 0."""
+    rng = np.random.default_rng(5)
+    level = rng.uniform(0.0, 10.0, 40)                       # per-episode error: spread >> the 0.1 difference
+    counts = rng.integers(5, 15, 40).astype(np.float64)      # same kept-step counts for both signals
+    sums_a, sums_b = level * counts, (level - 0.1) * counts
+    d, lo, hi, insufficient = paired_diff_ci([(sums_a, counts, sums_b, counts.copy())], n_boot=500, seed=0)
+    assert d == pytest.approx(0.1, abs=1e-9)
+    assert lo > 0 and lo <= d <= hi and insufficient is False
+    # control: the construction discriminates, i.e. an unpaired bootstrap of the same data straddles 0
+    ia, ib = rng.integers(0, 40, (2, 500, 40))
+    unpaired = (sums_a[ia].sum(1) / counts[ia].sum(1)) - (sums_b[ib].sum(1) / counts[ib].sum(1))
+    u_lo, u_hi = np.percentile(unpaired, [2.5, 97.5])
+    assert u_lo < 0 < u_hi
+
+
+def test_paired_ci_resamples_within_checkpoint():
+    """Episodes are resampled within each checkpoint and d is the mean of per-checkpoint differences, never one
+    ratio over episodes pooled across checkpoints. Checkpoint A (5 episodes, error ~10, 10 kept steps each,
+    difference 1.0) and B (60 episodes, error ~1, 1 kept step each, difference 0.1): the per-checkpoint mean is
+    0.55, the pooled ratio about 0.51. The difference is constant within each checkpoint, so every within-checkpoint
+    draw is exactly 0.55 and the interval collapses onto d; pooled resampling would mix the levels and spread it."""
+    rng = np.random.default_rng(6)
+    la, ca = rng.uniform(8.0, 12.0, 5), np.full(5, 10.0)
+    lb, cb = rng.uniform(0.5, 1.5, 60), np.ones(60)
+    ckpt_a = (la * ca, ca, (la - 1.0) * ca, ca.copy())
+    ckpt_b = (lb * cb, cb, (lb - 0.1) * cb, cb.copy())
+    d, lo, hi, insufficient = paired_diff_ci([ckpt_a, ckpt_b], n_boot=300, seed=0)
+    pooled = (sum(c[0].sum() for c in (ckpt_a, ckpt_b)) / sum(c[1].sum() for c in (ckpt_a, ckpt_b))
+              - sum(c[2].sum() for c in (ckpt_a, ckpt_b)) / sum(c[3].sum() for c in (ckpt_a, ckpt_b)))
+    assert abs(pooled - 0.55) > 0.02                         # control: pooling really would change d
+    assert d == pytest.approx(0.55, abs=1e-9)
+    assert lo <= d <= hi and insufficient is False
+    assert hi - lo == pytest.approx(0.0, abs=1e-9)
+
+
 def test_paired_ci_insufficient_data():
     """Only 1 of 20 episodes keeps any step: ~36% of draws ((19/20)^20) resample none of it, so d is NaN there,
     far above `MECH_MAX_NAN_FRAC`. The run is flagged, not raised, and its interval is NaN."""

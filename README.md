@@ -83,21 +83,3 @@ step-by-step runbook (Docker image, data fetch, camera check, timing, pilot). A 
 python scripts/run_arm.py --arm ours --task cheetah_run --dataset medium --seed 0 \
     --data-root /data/vd4rl --cache-root /cache --out runs/ours-s0
 ```
-
-## How this was built
-
-I'm the author and I made the research decisions. Most of the code was written with AI coding agents
-(Claude Code), using a spec → plan → test-driven implementation → review loop, as a 3x2 cmux workflow with a lead-agent, two implementer agents, one tester, reviewer, and an auditor respectively. The plans and the decision ledgers in
-`docs/superpowers/plans/` record each choice made along the way, with the reason and its cost if wrong. In the spec,
-choices proposed by the agent are marked **(my call)**.
-
-## Looking for
-
-I'd like to develop this with a mentor in RL, ideally a postdoc or PhD student. The open questions where outside
-judgement would help most:
-
-- Is the calibrated Bellman-error bound meaningful for rollouts under the learned policy, not just the data
-  distribution? A coverage diagnostic is implemented (`bcwm/eval/diagnostic.py`) but not yet run at scale.
-- How to separate "the estimator is wrong" from "the task has absorbing failure states" when reading the
-  diagnostic.
-- Whether a simulation-lemma-style bound can justify the truncation rule.

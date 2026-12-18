@@ -203,6 +203,25 @@ The **run-clustered** interval is reported **beside** it as a **declared seconda
 - **What this forbids.** Promoting the clustered interval into `diag_win`, or altering `DIAG_DIFF_MIN`, at any
   point during or after this run. The more statistically honest gate was considered and explicitly not chosen.
 
+### Regenerated runs (2026-12-17)
+- **R18. Phase B is read on regenerated runs.** The runs R16 names were lost with the volume, so Phase B is read on one regeneration of each, decided before any of them starts.
+  - **What was lost.** The author deleted volume `hxahiqo0cn` (about 2026-12-06; last billed in the 2026-12-05 bucket; author-reported, not verified here). With it went the g2 (`/workspace/runs/g2/ours-s0`) and g3a (`/workspace/runs/g3/g3a-ours-es0`) checkpoints, the cached s0 world model, teacher, support index and dynamics ensemble, and the run A / G1 traces. The `runs/` files tracked in the repo survive.
+  - **Decision.** Wherever R16 names g2 or g3a, it now means these regenerated runs. Each is arm `ours`, seed 0, cheetah_run/medium, on the code at `origin/main` @ `59dad76`, or a later commit that changes no cache key.
+    - **g2:** `actor_es_patience=4`, `agent_steps=100000`, `eval_episodes=30` (`runs/g2/g2.log:22`).
+    - **g3a:** `actor_es_patience=0`, `agent_steps=100000`, `eval_episodes=30` (`runs/g3/g3.log:24`).
+    - **Ensemble.** The pipeline's own Phase-2 ensemble step trains it at the default config. Before, g3b's ensemble supplied it.
+  - **Where.** The author's Apple M2 (8 GB), JAX on CPU, `MUJOCO_GL=glfw`. The author reports this renders 64x64 cheetah frames at about 10.6 ms per frame (2026-12-17); not verified here. Data: V-D4RL cheetah_run/medium/64px from Drive folder `1HGyl7qixUn6K2-_A6M8f8F0puytP100t` (`scripts/fetch_vd4rl.sh:35`), 200 of 200 episodes, fetched 2026-12-17. Outputs, caches and data go to durable local directories, written here as the placeholders `<OUT_DIR>`, `<CACHE_DIR>` and `<DATA_DIR>`; the runbook fixes them.
+  - **R16 otherwise unchanged.** The pass / mixed / fail rule, the 0.8 cap on L, the usable-checkpoint rules and the g3a-missing fallback all stand verbatim. This ruling neither widens nor narrows that fallback.
+  - **One regeneration, no retry rule.** Each run is regenerated once, before any result is seen. A failed or crashed regeneration is reported to the author, not rerun silently, and nothing here lets a rerun replace a result.
+  - **Why.** The only other options are to give up Phase B or to wait for a new volume and GPU spend. Regeneration needs no Pod, and the rule is fixed before any regenerated data exists.
+  - **Cost if wrong.** The regenerated runs differ from the lost ones in three ways:
+    - data size: the author reports the lost runs trained on 178 of the 200 episodes (the repo records 178 only for the 2026-11-11 pilot run, R13, not for g2 or g3);
+    - hardware numerics: CPU on an M2, not a GPU;
+    - code version: `59dad76`, not `4737e04`.
+
+    So the logged `mean_len` and every statistic can differ from g2's and g3a's recorded ones, and a pass or fail then says nothing about the lost runs. A reader may also suspect a rerun-until-it-passes; the defence is the single regeneration and the absence of any retry rule. A verdict on regenerated runs does not transfer to the lost ones, and R16's open-loop limitation still applies.
+  - **Hashing and caches.** Nothing changes. `bcwm/config.py`, `bcwm/pipeline/run.py` and the `world_model`, `support`, `stopping`, `teacher` and `data` packages are identical at `4737e04` (the lost runs' commit, pre-rewrite) and `59dad76` (`git diff --quiet` over those paths). The overridden configs get their own cache keys, as `runs/g2/g2.log:22` records, and everything is rebuilt locally in `<CACHE_DIR>`.
+
 ## Deferred minors left in place (from the final review's triage)
 These are recorded so they are not lost. None blocks a correct pilot.
 - **Benchmarking:** `scripts/bench_timing.py` doesn't model re-match cost (under 1% of the cap), and it re-encodes the held-out episodes for diagnostics because it doesn't pass `held_lat`. That overstates the cost, which is the conservative direction.

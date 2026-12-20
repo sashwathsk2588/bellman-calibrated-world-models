@@ -228,7 +228,7 @@ These are recorded so they are not lost. None blocks a correct pilot.
   - **R16 is unchanged.** Its wording, the 2026-12-07 spec and its §4.4 and §5.3 rules stand. R16 is read on the
     regenerated runs' own checkpoints and their own logged `mean_len`, never on the surviving rows.
   - **Surviving rows are not read next to new checkpoints.** A new g2-type run carries the same `config_stamp` as the
-    lost one, so the stamp check (`scripts/mechanism_check.py:299`) accepts the surviving `runs/g2` and `runs/g3`
+    lost one, so the stamp check (`scripts/mechanism_check.py:305`) accepts the surviving `runs/g2` and `runs/g3`
     `metrics.jsonl` files beside new checkpoints, and no code catches that. They are not read together, and are not
     copied into a new run directory.
   - **Not regenerating g3a does not trigger R16's fallback.** The fallback was written for g3a's original checkpoints

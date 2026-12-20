@@ -18,7 +18,7 @@ this file says "no runbook figure".
 **The proposal.** Regenerate only the g2-type run and the ensemble cache entry, and read Phase B on g2's policy alone.
 
 **What it saves.** The g3a-type `ours` run (`actor_es_patience=0`), plus `scripts/mechanism_check.py`'s g3a lines and
-the two-run `--combine`, which the `--fallback` form replaces (`scripts/mechanism_check.py:16-18`, `:22`). Cost of the
+the two-run `--combine`, which the `--fallback` form replaces (`scripts/mechanism_check.py:17-19`, `:23`). Cost of the
 saved run: no runbook figure. It does not save the dataset, the teacher, world model or support index, the
 ensemble-arm run, or the g2-type run, because g2's checkpoints and the ensemble are what the one-policy reading still
 needs.
@@ -46,7 +46,7 @@ No proposal edits §4.4's text, and this one would not either; but it relaxes th
 required passes is dropped, and the "mixed" outcome (pass on one policy only) can no longer occur, because with one
 run there is no split. That is a change in what B can conclude, not a drafting detail.
 
-`mechanism_check.py --combine --fallback` prints `runs: 1 (fallback)` (`scripts/mechanism_check.py:240`), so its
+`mechanism_check.py --combine --fallback` prints `runs: 1 (fallback)` (`scripts/mechanism_check.py:246`), so its
 output would label the result as R16's fallback, which this proposal says it is not. The new ruling would have to say
 how that label is read.
 
@@ -55,7 +55,7 @@ g3a was not regenerated, and that this is not R16's missing-checkpoint fallback.
 
 ## (b) Build only the ensemble cache entry: PROPOSED — NOT ADOPTED
 
-**The proposal.** Phase B needs the ensemble-arm run only for its cache entry (`scripts/mechanism_check.py:308` loads
+**The proposal.** Phase B needs the ensemble-arm run only for its cache entry (`scripts/mechanism_check.py:314` loads
 `ensemble/<key>.pkl`; the run's own checkpoints and `metrics.jsonl` are not read). The `ensemble` key carries the
 `ensemble` and `calibration` hashes, not the `agent` hash (`bcwm/pipeline/run.py:191`), and the ensemble is trained
 before Phase 3 starts (`bcwm/pipeline/run.py:335-337` precedes `:349`). So a run that builds the entry without the

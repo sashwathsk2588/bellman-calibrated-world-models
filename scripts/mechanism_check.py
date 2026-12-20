@@ -8,8 +8,8 @@ script feeds them windows from a finished run's checkpoints.
 
 Author commands (run from the repo root on a GPU Pod with EGL rendering; the inputs must first be regenerated as
 docs/cloud.md's "Regeneration prerequisite" section says, then the read-only preflight there; each `--dry-run` first,
-which checks every input and measures nothing). The overrides are
-the runs' own, from `runs/g2/g2.log:22` and `runs/g3/g3.log:24`. Outputs go to `/workspace/mech/`, outside
+which checks every input and measures nothing). The overrides are the runs' own, from `runs/g2/g2.log:22` and
+`runs/g3/g3.log:24`. Outputs go to `/workspace/mech/`, outside
 `/workspace/runs`: the volume mounts read-write, and docs/cloud.md keeps outputs out of the run records.
 
     python scripts/mechanism_check.py --data-root /data/vd4rl --cache-root /cache --run-dir /workspace/runs/g2/ours-s0 --override actor_es_patience=4 --override agent_steps=100000 --override eval_episodes=30 --dry-run
@@ -73,7 +73,7 @@ the data (or the policy) visits, not on the rollout's own drift. The `policy` se
 EGL is the project's tested route; CPU/OSMesa rendering has never been exercised here.
 
 Exit codes: 0 done (whatever the verdict); 2 missing artifacts, checkpoints or `mean_len`, stamp / identity errors,
-or a refused `--combine`. Nothing is trained and nothing in the cache is written.
+a refused `--combine`, or (dry run) a missing or empty dataset directory or an unreadable checkpoint pickle. Nothing is trained and nothing in the cache is written.
 """
 import argparse
 import csv

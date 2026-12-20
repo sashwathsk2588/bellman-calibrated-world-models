@@ -17,7 +17,7 @@ import jax.numpy as jnp
 import pytest
 
 from conftest import write_synthetic_dataset
-from test_check_coverage import DATASET, FAKE_FLIPS, SEED, TASK, LongFakeEnv, fake_run
+from test_check_coverage import DATASET, FAKE_FLIPS, SEED, TASK, LongFakeEnv, _boom, fake_run
 
 from bcwm.agent import recalib
 from bcwm.config import Config
@@ -71,7 +71,7 @@ def test_missing_mean_len_is_exit_2(tmp_path, capsys):
 def test_dry_run_missing_ensemble_is_exit_2(tmp_path, capsys):
     mod = _script()
     assert mod.main(fake_run(tmp_path / "ok")) == 0, _err(capsys, tmp_path)   # control: everything cached
-    capsys.readouterr()
+    assert "fewer than 2" not in capsys.readouterr().err                       # two usable: no R16 warning
     assert mod.main(fake_run(tmp_path / "noens", ensemble=False)) == 2
     assert "ensemble" in _err(capsys, tmp_path)
 
@@ -103,9 +103,10 @@ def test_dry_run_corrupt_checkpoint_is_exit_2(tmp_path, capsys):
 
 def test_dry_run_reports_usable_checkpoints(tmp_path, capsys):
     mod = _script()
-    assert mod.main(fake_run(tmp_path / "r", headless_steps=(10,))) == 0
+    assert mod.main(fake_run(tmp_path / "r", headless_steps=(10,)), env_factory=_boom) == 0
     out = capsys.readouterr()
-    assert "1 of 2" in out.out and "ckpt_0000010.pkl" in out.out
+    assert "1 of 2" in out.out and "without: ckpt_0000010.pkl" in out.out
+    assert "ckpt_0000020.pkl" not in out.out.split("without:")[1]
     assert "fewer than 2 usable checkpoints" in out.err
 
 

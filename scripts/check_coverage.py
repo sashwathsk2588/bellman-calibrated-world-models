@@ -55,7 +55,8 @@ episodes a percentile bootstrap has a handful of distinct resamples and under-co
 `under` when its CI upper end is below 1 - alpha (coverage significantly short of the target). The run ends
 with a SUMMARY block listing, per set, the checkpoints with any `under` horizon and those not tested (n too small).
 This is a diagnostic, not a gate: exit 0 = done whatever the coverage, 2 = artifacts / checkpoints missing, the
-config stamp does not match, or the run identity is missing / contradicts the run's rows.
+config stamp does not match, the run identity is missing / contradicts the run's rows, or (dry run) the dataset
+directory is missing or holds no *.npz, or a checkpoint pickle is unreadable.
 
 `--dry-run` checks every input and measures nothing: after the identity, stamp, world-model and checkpoint checks it
 confirms the V-D4RL directory resolves and holds a `*.npz` (`dataset_problem`, a glob: no episode is loaded and no

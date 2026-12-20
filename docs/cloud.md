@@ -3,6 +3,15 @@
 Everything here runs on a **rented GPU box**. The laptop (8 GB RAM, tight disk) never builds the image,
 never downloads V-D4RL, and never runs the benchmark. `scripts/fetch_vd4rl.sh` refuses to run on macOS.
 
+**Volume `hxahiqo0cn` was deleted (notice, 2026-12-20).** The author reports that the Runpod network volume `hxahiqo0cn`
+was deleted around 2026-12-06; this repo cannot confirm that, so it is recorded on the author's word. Lost with it: the g2,
+g3a and g3b checkpoints; the cached world model, teacher, support index and ensemble; the run A / G1 `zz_sigma*.npz`
+traces; the cheetah_run/medium data copy; the code bundle. What survives is the records under `runs/` (`bc_g1`, `bc_noise`,
+`g2`, `g3`): CSVs, `metrics.jsonl`, flip reports, summaries and logs. Wherever this file names the volume or reads its
+contents, it describes what was true on the date given, not what exists now. On 2026-12-20 the author chose to regenerate
+in cheetah_run/medium; see "Regeneration prerequisite" below and ruling R18 in
+`docs/superpowers/plans/2026-10-23-bcwm-plan2-rulings.md`.
+
 **Status of this document: Steps 0-4 ran once, on Runpod (2026-11-07; see "On Runpod" under Step 1 and the
 Results in Step 5).** The Dockerfile itself has still never been built: Runpod has no Docker inside a Pod, so its
 steps ran in a venv instead. Step 2 used a 100-episode Hugging Face subset, because Google Drive was refusing
@@ -78,6 +87,7 @@ Steps 0-4 on 2026-11-07 (Results below):
 - **Storage:** a network volume in the Pod's data center mounted at `/workspace`, with `/data -> /workspace/data` and
   `/cache -> /workspace/cache` symlinked, so the data and the artifact cache outlive the Pod. The container disk is
   wiped when a Pod stops.
+- **2026-12-20:** the volume described here no longer exists (see the notice at the top); "Regeneration prerequisite" below, Step 0, covers storage.
 - **Code:** the repo has no remote, so copy a bundle: `git bundle create bcwm.bundle main` on the laptop, `scp` it to
   `/workspace`, then `git clone -b main /workspace/bcwm.bundle /root/QRLWorld` on the Pod.
 - **Environment:** the Dockerfile's steps, run in place:
@@ -275,6 +285,9 @@ which changes Phase 3 step time, so rerun the Step 4 timing benchmark on Plan 2 
 | Benchmark wall time and spend (ledger row) | 0.105 h, $0.093 at $0.89/h |
 | Drive layout notes (anything the fetch script had to work around) | The whole-folder download pulled `distracting/` first and triggered Drive's per-file refusals, so the script now fetches one 64px folder by id. Phase 2 was timed on half the data (1.0 s measured), which is negligible against the total. |
 
+> 2026-12-20: the network volume `hxahiqo0cn` named in the first row was deleted (see the notice at the top). This
+> table is the 2026-11-07 record.
+
 ## 6. Commit
 
 On the GPU box (or back on the laptop after copying `docs/cloud.md` over), commit the filled-in
@@ -298,6 +311,99 @@ bcwm python scripts/run_arm.py --arm ours --task cheetah_run --dataset medium --
 `run_arm.py` records per-phase GPU-hours to the same ledger, which `CostLedger.check_can_launch` uses to
 guard the budget.
 
+## Regeneration prerequisite
+
+**Added 2026-12-20.** Volume `hxahiqo0cn` is gone (notice at the top of this file), so the inputs of the coverage check,
+the trace re-score and the mechanism check (Phase B) have to be rebuilt before any of them can run. Nothing below has been
+run; the author launches every paid step, and the author's decisions are marked OPEN where they are not yet made.
+
+**What this is, and is not.** These are new runs from the same config and seed, **not** the lost runs. Under current code
+the cache keys and `config_stamp`s come out the same as the lost runs' (computed, read-only, at `253cd43`:
+`docs/superpowers/findings/2026-12-20-phase-b-inputs.md`). The code of the training phases was not diffed between
+`4737e04`, the commit that produced the lost runs, and `253cd43`. Scores, `mean_len` and flips may differ from the lost
+runs. Ruling R16 is unchanged and is read on the new runs' own checkpoints and their own logged `mean_len` (R18 in
+`docs/superpowers/plans/2026-10-23-bcwm-plan2-rulings.md`).
+
+**Keep the new runs apart from the surviving records.** A new g2-type run gets the same `config_stamp` as the lost one, so
+the stamp check (`scripts/mechanism_check.py:299`) accepts the surviving `runs/g2/ours-s0/metrics.jsonl` beside new
+checkpoints. No code catches that mix, and the surviving `mean_len` rows belong to the lost run. Do not copy the repo's
+`runs/g2` or `runs/g3` into a new run directory, and do not copy new files over them.
+
+**Step 0: storage and setup.** The commands in this file assume `/workspace`, `/data` and `/cache` on a network volume
+("On Runpod", Step 1). No line of this runbook creates one. The recorded price is ~$0.07/GB/month (Results table,
+`$/hr` row, `docs/cloud.md:277`). Setup is the "On Runpod" bullets (`:80-104`), bundling current `main` rather than
+the commit that produced the runs.
+
+**Step 1: data.** Verbatim from `docs/cloud.md:116`:
+
+```bash
+bcwm bash scripts/fetch_vd4rl.sh cheetah_run medium
+```
+
+Cost: no runbook figure (size about 200 MB, `:39-40`; the runbook calls the download "slow, rate-limited and of unknown size",
+`:108-109`). Fetch it on a cheap machine, not the GPU box (`:108-113`).
+
+OPEN author decision: which copy to use. The Drive folder has 200 episodes, about 100K transitions, and has been
+rate-limited (`:119-121`, `:149-153`). The Hugging Face mirror has 100 of the 200 episodes, and the runbook says it is not
+enough for the pilot or the main runs (`:154-158`). Dataset content is in no cache key, so the cache cannot tell the
+copies apart: never mix copies under one cache root. Evidence, laid out and not resolved: run A and G1 logged 80,000 train
+and 9,000 held-out transitions (`runs/bc_noise/s0.log:2`, `runs/bc_g1/s0.log:22`), 89,000 in all. That is more than the
+mirror's 50,000 and fewer than the full set's ~100,000. The repo does not explain this.
+
+**Step 2: the g2-type `ours` run.** Verbatim from `docs/superpowers/findings/2026-11-12-cheetah-flips.md:179-181`:
+
+```
+scripts/run_arm.py --arm ours --task cheetah_run --dataset medium --seed 0 --data-root /data/vd4rl \
+    --cache-root /cache --out /workspace/runs/g2/ours-s0 --ledger /workspace/runs/ledger.csv \
+    --override actor_es_patience=4 --override agent_steps=100000 --override eval_episodes=30
+```
+
+From an empty cache this run also builds the teacher, the world model and the support index. Cost of that cold run: no
+runbook figure. Related figures, each with its caveat:
+- ~54 min, ~$1.98 on an A100 at $2.19/h, for a run that **loaded** a cached world model; reported by the lead and "not
+  checkable locally" (`findings/2026-11-12-cheetah-flips.md:177`).
+- Benchmark projections of 0.20 h (teacher) and 1.40 h (world model) on an RTX 4090 (`docs/cloud.md:282`). They were
+  measured at commit `813aa7f` on the 100-episode Hugging Face subset (`:278`, `:280`, `:286`), and the runbook says to re-time
+  the benchmark before trusting its projection (`:267-268`).
+
+**Step 3: an ensemble-arm run (g3b's role).** Required: `run_arm` builds the ensemble only when `arm == "ensemble"`
+(`bcwm/pipeline/run.py:335-337`), and `scripts/mechanism_check.py:308` loads it. Phase B reads only this run's cache
+entry, not its checkpoints. Cost: no runbook figure.
+
+**Step 4: the g3a-type `ours` run**, for R16's second policy. Cost: no runbook figure.
+
+**No verbatim launch command for steps 3 and 4 was ever recorded.** `runG3.sh` was on the volume and is gone
+(`:709-710`). What follows is a derivation, not a quote: the step 2 command with only `--arm`, `--out` and the
+`--override` values replaced, every other argument identical. DERIVED, not verbatim:
+
+```
+# step 3, g3b's role
+scripts/run_arm.py --arm ensemble --task cheetah_run --dataset medium --seed 0 --data-root /data/vd4rl \
+    --cache-root /cache --out /workspace/runs/g3/g3b-ensemble-es4 --ledger /workspace/runs/ledger.csv \
+    --override actor_es_patience=4 --override agent_steps=100000 --override eval_episodes=30
+
+# step 4, g3a's role
+scripts/run_arm.py --arm ours --task cheetah_run --dataset medium --seed 0 --data-root /data/vd4rl \
+    --cache-root /cache --out /workspace/runs/g3/g3a-ours-es0 --ledger /workspace/runs/ledger.csv \
+    --override actor_es_patience=0 --override agent_steps=100000 --override eval_episodes=30
+```
+
+Sources of each substitution. g3b: `--arm ensemble` from the run id at `runs/g3/g3.log:52`; `--out` from
+`runs/g3/g3b-ensemble-es4.summary.json:2`; overrides 4 / 100000 / 30 from `runs/g3/g3.log:39`. g3a: `--arm ours` from
+the run id at `runs/g3/g3.log:36`; `--out` from `runs/g3/g3a-ours-es0.summary.json:2`; overrides 0 / 100000 / 30 from
+`runs/g3/g3.log:24`.
+
+**What each step unblocks.** The coverage check needs steps 1 and 2. Phase B under R16 as written needs steps 1 to 4.
+No total is given, because the runbook has none.
+
+**Do not read "$2.4" as the price of retraining the world model.** The records use that figure for three different
+things: "add ~$2.4 to retrain it" and "one TD3+BC `ensemble` arm ... ~$2.4"
+(`findings/2026-11-12-cheetah-flips.md:69`, `:72`), and the cost of one whole `ours/s0` run in "Flip-separated
+diagnostic" below (`docs/cloud.md:595`).
+
+**Proposals.** Ways to shrink or move this regeneration are written up, not adopted, in
+`docs/superpowers/specs/2026-12-20-phase-b-regeneration-amendments.md`.
+
 ## Coverage of the calibrated bound (optional diagnostic)
 
 **Post-hoc and exploratory.** Added after the R14 pilot results, with its flipped / unflipped split; not
@@ -308,6 +414,9 @@ files and its `metrics.jsonl` (for the config stamp), checked out at the commit 
 with the same `ARTIFACT_VERSION`s and config defaults). It trains nothing; the cost is the evaluation episodes
 (one `evaluate` per checkpoint, like a run's checkpoint hook) plus the open-loop windows. **No GPU needed**: run
 it on a CPU Pod in the volume's data center.
+
+> 2026-12-20: the cached world model and checkpoints this section reads were on the deleted volume `hxahiqo0cn`; see
+> the notice at the top and "Regeneration prerequisite" above.
 
 **First check the inputs exist.** `/cache` is on the network volume, but `runs/` lives under the repo checkout on
 the container disk unless it was pointed at `/workspace/runs`; a terminated Pod took it with it. On the Pod:
@@ -321,6 +430,9 @@ symlinked, the repo cloned from the bundle **at the commit that produced the run
 attach this volume: verified 2026-11-13 with a `cpu3c` Pod in EU-RO-1, volume mounted read-write at `/workspace`.
 `--wait` timed out on create, but `pod get` then showed the mapped SSH ip:port, so check with `pod get` rather than
 relying on `--wait`.
+
+> 2026-12-20: the CPU Pod setup above attached volume `hxahiqo0cn`, which was deleted; the 2026-11-13 attach check is
+> a dated record, not a current one.
 
 **For future runs.** As of 2026-11-13 the volume holds no R14 pilot checkpoints: `/workspace/runs` has only the stale
 pre-R13 `runs/pilot/ours/s0` (stamp `5c647b8297-cc7e6b1353-v9e4bd1`, gate shut at zero_len_frac 0.94), so the
@@ -362,6 +474,9 @@ Worth knowing that `policy` coverage well below `heldout` is the exchangeability
 to, i.e. the most informative comparison this diagnostic offers — so `--with-policy` is the interesting run
 once the control holds. For g2's flip numbers, though, `runs/g2/ours-s0/flips.md` plus
 `scripts/rescore_flips.py` answer on CPU in seconds with no renderer, rather than the `policy_flipped` split.
+
+> 2026-12-20: the g2 checkpoints this launcher reads were on the deleted volume; it has nothing to run on until steps
+> 1 and 2 of "Regeneration prerequisite" are done.
 
 ```bash
 # g2: the checkpoints are at /workspace/runs/g2/ours-s0 (only metrics.jsonl / flips.* came down)
@@ -458,6 +573,10 @@ each with the row-bootstrap CI `decide_pilot` uses and the run-clustered CI.
 pre-R13 `runs/pilot/ours/s0` (stamp `5c647b8297-cc7e6b1353-v9e4bd1`), whose agent params are meaningless under the
 current `act`. The cached s0 teacher and world model match the R14 keys, so a new run reuses Phases 0-1.
 
+> 2026-12-20: the volume checked above was deleted; the 2026-11-13 check is a dated record. A new run reuses cached
+> Phases 0-1 only if they exist in the cache it is given, and after the deletion they must be rebuilt first
+> ("Regeneration prerequisite").
+
 **Inline, in a new run.** `run_arm` labels flips during each checkpoint's evaluation, logs the flip columns and
 `oracle_*_err_unflipped` per row, and after every checkpoint rewrites `flips.json` (every view: `n`, `dropped`,
 `filtered`, `runs`, `row` and `clustered` as (diff, lo, hi), and the reasons `why` and `clustered_why`)
@@ -519,6 +638,9 @@ so `bcwm` resolves to the editable install (the main checkout) and an unmerged m
 `ModuleNotFoundError`. Set `PYTHONPATH=<worktree>` when running these scripts outside the main checkout.
 
 ### Preflight before committing to a run A / G1 re-score: list the volume first
+
+> 2026-12-20: volume `hxahiqo0cn` was deleted, so this preflight cannot be run as written and the traces it lists no
+> longer exist (see the notice at the top). The 2026-11-27 listing below is a dated record.
 
 **RUN 2026-11-27, and the traces SURVIVE** — verified figures below, replacing what were predictions. The
 commands stay here because they are the right preflight before any future re-score. **No agent launches a Pod
@@ -622,6 +744,10 @@ needs no renderer at all, which is the other reason it goes first.
 Brings run A's and G1's flip rates onto the current `bcwm.eval.flips` rule from the saved `.npz` traces. CPU only,
 no GPU and no renderer. The author launches the Pod. Run the volume listing above first.
 
+> 2026-12-20: the traces and the volume this section reads were lost with the deletion of `hxahiqo0cn`; see the notice
+> at the top and "Regeneration prerequisite" above. Whether to re-create them is an open author decision (author run
+> checklist, section 1).
+
 **Prerequisites.**
 - A checkout that contains the script: `main` at or after its merge, **not** the commit that produced the runs
   (unlike the coverage "CPU Pod setup" above). `bcwm.bundle` already on the volume predates the script, so cloning
@@ -654,6 +780,9 @@ Run this before the mechanism check (`docs/superpowers/specs/2026-12-07-mechanis
 §4.3). Its inputs are inferred to be on volume `hxahiqo0cn` from `run_arm`'s behaviour; none of them has been listed
 there. The author runs this.
 
+> 2026-12-20: the inputs this preflight lists were on the deleted volume `hxahiqo0cn`; they must be regenerated first
+> ("Regeneration prerequisite"), and the volume paths below then apply to wherever the new storage is mounted.
+
 ```bash
 # On a CPU Pod with the volume attached (see "CPU Pod setup" above: volume hxahiqo0cn at /workspace,
 # verified 2026-11-13 with a cpu3c Pod in EU-RO-1, read-write; `--wait` timed out on create, so read the
@@ -672,6 +801,10 @@ is already fixed in the rulings ledger (R16): B uses g2's policy alone.
 Phase B: at matched rollout length, does the calibrated Bellman stop signal keep imagined steps with lower realised
 Bellman-target error than ensemble disagreement? Read against ruling R16
 (`docs/superpowers/plans/2026-10-23-bcwm-plan2-rulings.md`). Nothing is trained. The author launches the Pod.
+
+> 2026-12-20: "Nothing is trained" holds for the script, not for getting its inputs back: the checkpoints and cache
+> entries it reads were lost with the deleted volume `hxahiqo0cn` and must be regenerated ("Regeneration
+> prerequisite"), which does cost GPU time.
 
 **Before launching.**
 - Run the preflight above ("Preflight for the mechanism check").

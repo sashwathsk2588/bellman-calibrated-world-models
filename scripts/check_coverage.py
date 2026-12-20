@@ -55,7 +55,13 @@ episodes a percentile bootstrap has a handful of distinct resamples and under-co
 `under` when its CI upper end is below 1 - alpha (coverage significantly short of the target). The run ends
 with a SUMMARY block listing, per set, the checkpoints with any `under` horizon and those not tested (n too small).
 This is a diagnostic, not a gate: exit 0 = done whatever the coverage, 2 = artifacts / checkpoints missing, the
-config stamp does not match, or the run identity is missing / contradicts the run's rows.
+config stamp does not match, the run identity is missing / contradicts the run's rows, or (dry run) the dataset
+directory is missing or holds no *.npz, or a checkpoint pickle is unreadable.
+
+`--dry-run` checks every input and measures nothing: after the identity, stamp, world-model and checkpoint checks it
+confirms the V-D4RL directory resolves and holds a `*.npz` (`dataset_problem`, a glob: no episode is loaded and no
+environment is built) and that every checkpoint pickle reads (`checkpoint_usability`; exit 2 naming the file if
+not), then prints `dry run OK:` with the dataset directory and how many checkpoints have both head and calibrator.
 
 CPU only. Nothing is trained: the world model, head and calibrator are loaded, and the work is replay (open-loop
 windows in the model) plus the evaluation episodes in MuJoCo. With `JAX_PLATFORMS=cpu` and `MUJOCO_GL=osmesa` it
@@ -109,6 +115,34 @@ def checkpoint_paths(run_dir: Path, steps) -> list[Path]:
     if missing:
         raise FileNotFoundError(f"checkpoint(s) not found in {run_dir}: {', '.join(missing)}")
     return paths
+
+
+def dataset_problem(data_root: Path, task: str, dataset: str) -> str | None:
+    """None when `resolve_dir` finds the (task, dataset) directory and it holds a `*.npz`; else the message to print.
+    A glob only: no episode is loaded."""
+    try:
+        d = resolve_dir(data_root, task, dataset)
+    except FileNotFoundError as e:
+        return str(e)
+    if not any(d.glob("*.npz")):
+        return f"no *.npz in {d}"
+    return None
+
+
+def checkpoint_usability(ckpts: list[Path]) -> tuple[list[Path], list[Path]]:
+    """(usable, unusable) over `ckpts`: usable = the pickle's `head` and `calib` are both present (not None), the
+    condition the measuring loops use to skip a checkpoint from before the first refit. ValueError naming the
+    file when a pickle cannot be read (damaged pickles raise many types, so any failure is converted)."""
+    usable, unusable = [], []
+    for path in ckpts:
+        try:
+            with open(path, "rb") as f:
+                ck = pickle.load(f)
+            ok = ck["head"] is not None and ck["calib"] is not None
+        except Exception as e:
+            raise ValueError(f"cannot read checkpoint {path.name} in {path.parent}: {type(e).__name__}: {e}") from e
+        (usable if ok else unusable).append(path)
+    return usable, unusable
 
 
 def run_dir_stamps(run_dir: Path) -> set[str]:
@@ -229,6 +263,7 @@ def main(argv=None, env_factory=make_env, flip_fns=None) -> int:
     ap.add_argument("--pool-from", type=int, default=125_000,
                     help="pool policy episodes of checkpoints with step >= this (default 125000)")
     ap.add_argument("--tiny", action="store_true", help="Config.tiny() and no episode-length check")
+    ap.add_argument("--dry-run", action="store_true", help="check every input, measure nothing")
     args = ap.parse_args(argv)
 
     cfg = Config.tiny() if args.tiny else Config.default()
@@ -262,6 +297,21 @@ def main(argv=None, env_factory=make_env, flip_fns=None) -> int:
     if not ckpts:
         print(f"error: no ckpt_*.pkl in {args.run_dir}", file=sys.stderr)
         return 2
+    if args.dry_run:
+        why = dataset_problem(args.data_root, args.task, args.dataset)
+        if why is not None:
+            print(f"error: {why}", file=sys.stderr)
+            return 2
+        try:
+            usable, unusable = checkpoint_usability(ckpts)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        print(f"dry run OK: {args.task}/{args.dataset} seed {args.seed} {args.arm}, {len(ckpts)} checkpoint(s); "
+              f"world model cached; dataset {resolve_dir(args.data_root, args.task, args.dataset)}; usable "
+              f"checkpoints (head and calibrator present): {len(usable)} of {len(ckpts)}"
+              + (f"; without: {', '.join(p.name for p in unusable)}" if unusable else ""))
+        return 0
     flip_labels, flip_source = (None, None) if args.no_policy else (flip_fns or _default_flip_fns())
     split = flip_labels is not None
     if not args.no_policy and not split:

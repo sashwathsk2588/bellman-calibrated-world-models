@@ -6,9 +6,10 @@ Post-hoc, and read against ruling R16 (`docs/superpowers/plans/2026-10-23-bcwm-p
 data exists. The statistics are the `MECH_*` constants and the functions at the end of `bcwm.eval.diagnostic`; this
 script feeds them windows from a finished run's checkpoints.
 
-Author commands (run from the repo root on a GPU Pod with the volume attached and EGL rendering, after the read-only
-preflight in docs/cloud.md; each `--dry-run` first, which checks every input and measures nothing). The overrides are
-the runs' own, from `runs/g2/g2.log:22` and `runs/g3/g3.log:24`. Outputs go to `/workspace/mech/`, outside
+Author commands (run from the repo root on a GPU Pod with EGL rendering; the inputs must first be regenerated as
+docs/cloud.md's "Regeneration prerequisite" section says, then the read-only preflight there; each `--dry-run` first,
+which checks every input and measures nothing). The overrides are the runs' own, from `runs/g2/g2.log:22` and
+`runs/g3/g3.log:24`. Outputs go to `/workspace/mech/`, outside
 `/workspace/runs`: the volume mounts read-write, and docs/cloud.md keeps outputs out of the run records.
 
     python scripts/mechanism_check.py --data-root /data/vd4rl --cache-root /cache --run-dir /workspace/runs/g2/ours-s0 --override actor_es_patience=4 --override agent_steps=100000 --override eval_episodes=30 --dry-run
@@ -60,7 +61,11 @@ not `policy`. Two or more JSONs print `runs: N`; exactly one needs `--fallback` 
 refused (exit 2): one run would be counted twice.
 
 `--dry-run`: run identity, config-stamp check, loads (does not use) the world model / support / ensemble cache
-entries, and checks that every selected checkpoint has a `mean_len` row. No windows, no environment.
+entries, checks that every selected checkpoint has a `mean_len` row, that the V-D4RL directory resolves and holds a
+`*.npz` (a glob: no episode is loaded), and that every checkpoint pickle reads (exit 2 naming the file if not). Its
+`dry run OK:` line reports the dataset directory and how many checkpoints have both head and calibrator ("usable",
+the rest are excluded when measuring); fewer than 2 usable prints a warning to stderr (R16: such a run does not
+pass) but still exits 0. No windows, no environment.
 
 Limitations (spec §8). The windows are open-loop: the real action sequence replayed in the model, not the
 closed-loop imagined rollout whose actions come from imagined latents, so this measures the signals on the states
@@ -68,7 +73,7 @@ the data (or the policy) visits, not on the rollout's own drift. The `policy` se
 EGL is the project's tested route; CPU/OSMesa rendering has never been exercised here.
 
 Exit codes: 0 done (whatever the verdict); 2 missing artifacts, checkpoints or `mean_len`, stamp / identity errors,
-or a refused `--combine`. Nothing is trained and nothing in the cache is written.
+a refused `--combine`, or (dry run) a missing or empty dataset directory or an unreadable checkpoint pickle. Nothing is trained and nothing in the cache is written.
 """
 import argparse
 import csv
@@ -85,7 +90,8 @@ from scipy import stats
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_coverage  # noqa: E402  (sibling script: identity, stamps, checkpoints, cache loading)
-from check_coverage import METRICS_FILE, _load, checkpoint_paths, resolve_identity, run_dir_stamps  # noqa: E402
+from check_coverage import (METRICS_FILE, _load, checkpoint_paths, checkpoint_usability, dataset_problem,  # noqa: E402
+                            resolve_identity, run_dir_stamps)
 
 from bcwm.agent import recalib  # noqa: E402
 from bcwm.agent.td3bc import target_value  # noqa: E402
@@ -319,8 +325,22 @@ def main(argv=None, env_factory=make_env, flip_fns=None) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 2
     if args.dry_run:
+        why = dataset_problem(args.data_root, args.task, args.dataset)
+        if why is not None:
+            print(f"error: {why}", file=sys.stderr)
+            return 2
+        try:
+            usable_ck, unusable_ck = checkpoint_usability(ckpts)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
         print(f"dry run OK: {args.task}/{args.dataset} seed {args.seed} {args.arm}, {len(ckpts)} checkpoint(s) "
-              f"{', '.join(p.name for p in ckpts)}; world model, support and ensemble cached; every mean_len present")
+              f"{', '.join(p.name for p in ckpts)}; world model, support and ensemble cached; every mean_len present"
+              f"; dataset {resolve_dir(args.data_root, args.task, args.dataset)}; usable checkpoints (head and "
+              f"calibrator present): {len(usable_ck)} of {len(ckpts)}"
+              + (f"; without: {', '.join(p.name for p in unusable_ck)}" if unusable_ck else ""))
+        if len(usable_ck) < 2:
+            print("warning: fewer than 2 usable checkpoints; R16 says this run does not pass", file=sys.stderr)
         return 0
 
     flip_labels, flip_source = (None, None) if args.no_policy else (flip_fns or check_coverage._default_flip_fns())

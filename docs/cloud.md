@@ -331,7 +331,7 @@ runs. Ruling R16 is unchanged and is read on the new runs' own checkpoints and t
 `docs/superpowers/plans/2026-10-23-bcwm-plan2-rulings.md`).
 
 **Keep the new runs apart from the surviving records.** A new g2-type run gets the same `config_stamp` as the lost
-one, so the stamp check (`scripts/mechanism_check.py:299`) accepts the surviving `runs/g2/ours-s0/metrics.jsonl`
+one, so the stamp check (`scripts/mechanism_check.py:305`) accepts the surviving `runs/g2/ours-s0/metrics.jsonl`
 beside new checkpoints. No code catches that mix, and the surviving `mean_len` rows belong to the lost run. Do not
 copy the repo's `runs/g2` or `runs/g3` into a new run directory, and do not copy new files over them.
 
@@ -380,7 +380,7 @@ runbook figure. Related figures, each with its caveat:
   to re-time the benchmark before trusting its projection (`:268-269`).
 
 **Step 3: an ensemble-arm run (g3b's role).** Required: `run_arm` builds the ensemble only when `arm == "ensemble"`
-(`bcwm/pipeline/run.py:335-337`), and `scripts/mechanism_check.py:308` loads it. Phase B reads only this run's cache
+(`bcwm/pipeline/run.py:335-337`), and `scripts/mechanism_check.py:314` loads it. Phase B reads only this run's cache
 entry, not its checkpoints. Cost of this 100k-step run: no runbook figure. Figures for an ensemble arm at other
 settings, not for this run: the benchmark projects 2.25 GPU-h in total for the 250k-step arm on an RTX 4090
 (`:284`, same caveats as above), and the flips file gives "~$2.4 (≈ 4.2 h at $0.57/h)" for one ensemble arm
@@ -840,9 +840,9 @@ Bellman-target error than ensemble disagreement? Read against ruling R16
 - A **GPU** Pod with the volume attached and EGL rendering, set up as in Section 1 ("On Runpod"), including the
   `/data` and `/cache` symlinks and `MUJOCO_GL=egl`.
 
-From the repo root, in this order (copied from `scripts/mechanism_check.py:14-18`). Each `--dry-run` checks every
-input and measures nothing; do not start a run whose dry run did not exit 0.
-
+From the repo root, in this order (copied from `scripts/mechanism_check.py:15-19`). Each `--dry-run` measures nothing
+and checks every input (`:63-68`), including a `*.npz` in the dataset directory and a readable pickle per checkpoint;
+it reports usable checkpoints, warns on stderr below 2 and still exits 0. Do not start a run whose dry run did not exit 0.
 ```bash
 python scripts/mechanism_check.py --data-root /data/vd4rl --cache-root /cache --run-dir /workspace/runs/g2/ours-s0 --override actor_es_patience=4 --override agent_steps=100000 --override eval_episodes=30 --dry-run
 python scripts/mechanism_check.py --data-root /data/vd4rl --cache-root /cache --run-dir /workspace/runs/g2/ours-s0 --override actor_es_patience=4 --override agent_steps=100000 --override eval_episodes=30 --csv /workspace/mech/g2.csv --summary-json /workspace/mech/g2.json
@@ -852,7 +852,7 @@ python scripts/mechanism_check.py --combine /workspace/mech/g2.json /workspace/m
 ```
 
 Only if the preflight shows g3a's checkpoints missing, R16's fallback replaces the g3a lines and the two-run
-combine. It must be asked for explicitly (copied from `scripts/mechanism_check.py:22`):
+combine. It must be asked for explicitly (copied from `scripts/mechanism_check.py:23`):
 
 ```bash
 python scripts/mechanism_check.py --combine /workspace/mech/g2.json --fallback

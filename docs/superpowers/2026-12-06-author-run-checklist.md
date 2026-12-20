@@ -38,7 +38,7 @@ Step 2 is not blocked by lost checkpoints, but its Inputs and Out-root text assu
 script trains nothing, but the artifacts it reads have to be rebuilt first.
 
 **Blocked (2026-12-20):** the g2 and g3a checkpoints, the cached world model, support index and ensemble, and the
-cheetah_run/medium data copy (read at `scripts/mechanism_check.py:330`) were on the deleted volume `hxahiqo0cn`.
+cheetah_run/medium data copy (read at `scripts/mechanism_check.py:350`) were on the deleted volume `hxahiqo0cn`.
 Neither the preflight nor the commands below can run until the regeneration section (`docs/cloud.md:315`) steps 1 to 4
 are done (steps 1 and 2 are enough for coverage only). New runs are not the lost runs: read R16 on their own
 checkpoints and `mean_len`, and keep them apart from the surviving `runs/g2` and `runs/g3` records.
@@ -46,7 +46,7 @@ checkpoints and `mean_len`, and keep them apart from the surviving `runs/g2` and
 **Prerequisites.**
 - Bundle `main` again after the script's merge and use that on the Pod; the bundle already on the volume predates
   the script (`docs/cloud.md:92-93`). Not the commit that produced the runs.
-- A GPU Pod with the volume attached and EGL rendering (`scripts/mechanism_check.py:9-10`, `:67-68`).
+- A GPU Pod with EGL rendering and the regenerated inputs (`scripts/mechanism_check.py:9-10`, `:72-73`).
 - Run the read-only preflight first (`docs/cloud.md:808-815`; now only against storage that has been regenerated, not
   the old volume):
 
@@ -59,8 +59,9 @@ ls -la /workspace/runs/g3/g3a-ours-es0/       # expect ckpt_*.pkl and metrics.js
 ls -la /workspace/cache/world_model/ /workspace/cache/support/ /workspace/cache/ensemble/
 ```
 
-**The commands**, from the repo root (`scripts/mechanism_check.py:14-18`; also `docs/cloud.md:847-851`). Each
-`--dry-run` goes first and measures nothing:
+**The commands**, from the repo root (`scripts/mechanism_check.py:15-19`; also `docs/cloud.md:847-851`). Each
+`--dry-run` goes first and measures nothing (what it checks: `scripts/mechanism_check.py:63-68`,
+`docs/cloud.md:843-845`):
 
 ```bash
 python scripts/mechanism_check.py --data-root /data/vd4rl --cache-root /cache --run-dir /workspace/runs/g2/ours-s0 --override actor_es_patience=4 --override agent_steps=100000 --override eval_episodes=30 --dry-run
@@ -70,7 +71,7 @@ python scripts/mechanism_check.py --data-root /data/vd4rl --cache-root /cache --
 python scripts/mechanism_check.py --combine /workspace/mech/g2.json /workspace/mech/g3a.json
 ```
 
-**Only if the preflight shows g3a's checkpoints missing** (`scripts/mechanism_check.py:22`; `docs/cloud.md:858`):
+**Only if the preflight shows g3a's checkpoints missing** (`scripts/mechanism_check.py:23`; `docs/cloud.md:858`):
 
 ```bash
 python scripts/mechanism_check.py --combine /workspace/mech/g2.json --fallback
@@ -89,7 +90,7 @@ files down; no runbook gives a command for that.
 **What it is read against: ruling R16**, fixed before any data exists
 (`2026-10-23-bcwm-plan2-rulings.md:125`; pass rule from `:151`, fallback from `:179`, Phase A win rule from `:185`). Pass goes on
 to Phase A, fail stops, mixed is the author's decision, and Phase A is never started automatically. It is a
-mechanism measurement, not a result about returns, and its windows are open-loop (`scripts/mechanism_check.py:65-67`).
+mechanism measurement, not a result about returns, and its windows are open-loop (`scripts/mechanism_check.py:70-72`).
 
 ---
 

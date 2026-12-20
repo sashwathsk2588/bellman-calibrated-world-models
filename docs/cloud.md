@@ -819,9 +819,9 @@ file being listed does not show that its cache key matches the run. If g3a's che
 is already fixed in the rulings ledger (R16): B uses g2's policy alone.
 
 > 2026-12-20: with steps 1 to 3 of "Regeneration prerequisite" done and step 4 not, this preflight shows g3a's
-> checkpoints missing, but that is not the case R16's fallback was written for (g3a missing while g2's checkpoints
-> exist). Not regenerating g3a does not trigger the fallback; reading Phase B on g2's policy alone would need a new
-> ruling (R18; amendment (a), proposed, not adopted).
+> checkpoints missing. R16's fallback was written for g3a's original checkpoints found missing by a listing of the old
+> volume, not for a g3a run deliberately not regenerated; so that does not trigger it, and reading Phase B on g2's policy
+> alone would need a new ruling (R18; amendment (a), proposed, not adopted).
 
 ### Running the mechanism check: `scripts/mechanism_check.py`
 
@@ -859,9 +859,9 @@ python scripts/mechanism_check.py --combine /workspace/mech/g2.json --fallback
 ```
 
 > 2026-12-20: if steps 1 to 3 of "Regeneration prerequisite" are done and step 4 is not, the preflight shows g3a's
-> checkpoints missing, but that is not the case R16's fallback was written for (g3a missing while g2's checkpoints
-> exist). Not regenerating g3a does not trigger the fallback; reading Phase B on g2's policy alone would need a new
-> ruling (R18; amendment (a), proposed, not adopted).
+> checkpoints missing. R16's fallback was written for g3a's original checkpoints found missing by a listing of the old
+> volume, not for a g3a run deliberately not regenerated; so that does not trigger it, and reading Phase B on g2's policy
+> alone would need a new ruling (R18; amendment (a), proposed, not adopted).
 
 Exit 0 = done, whatever the verdict; 2 = missing artifacts, checkpoints or `mean_len`, a stamp or identity error,
 or a refused `--combine`. `--combine` prints `VERDICT: pass|mixed|fail`. Per R16: pass goes on to Phase A, fail

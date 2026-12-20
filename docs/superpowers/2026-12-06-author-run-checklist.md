@@ -5,15 +5,15 @@ impl-1, 2026-12-06, for task T4. Written against `main` @ `12af5e8` (a post-rewr
 **Only the author launches these steps. No agent creates pods or touches Runpod.** This page doesn't add any
 commands of its own. Each command is copied verbatim from an existing runbook, with the `file:line` it came from.
 Where no runbook has an exact command or cost for a step, the page says so rather than writing one. Costs are the
-runbooks' own figures, cited, not new estimates. Line numbers into `docs/cloud.md` were re-pointed on 2026-12-20 and
-are against the tree of the commit that adds the 2026-12-20 notice and "Regeneration prerequisite" to it (parent
-`253cd43`); citations into other files are as first written. Commit hashes are labelled pre- or post-rewrite;
+runbooks' own figures, cited, not new estimates. Line numbers into `docs/cloud.md` are against the `docs/cloud.md` in
+the same tree as this page, last re-pointed 2026-12-20; citations into other files are as first written. Commit hashes
+are labelled pre- or post-rewrite;
 `docs/commit-map.md` maps the two.
 
 Order: 0 (the mechanism check, added 2026-12-07) runs first and gates Phase A. Of the rest, 1 (the re-score) is
 cheapest and needs no renderer. 3 (coverage) was written to run on a run that existed (before the volume was deleted)
-and is read before the run it informs. 2 (the powered run) is the expensive one. The numbering follows the task's list.
-The suggested order to run them was 0 → 1 → 3 → 2; with the volume gone (deleted around 2026-12-06, recorded
+and is read before the run it informs. 2 (the powered run) is the expensive one. The numbering follows the task's
+list. The suggested order to run them was 0 → 1 → 3 → 2; with the volume gone (deleted around 2026-12-06, recorded
 2026-12-20), 0, 1 and 3 wait for the regeneration.
 
 **Volume `hxahiqo0cn` was deleted (notice, 2026-12-20).** The author reports that the Runpod network volume
@@ -47,8 +47,8 @@ checkpoints and `mean_len`, and keep them apart from the surviving `runs/g2` and
 - Bundle `main` again after the script's merge and use that on the Pod; the bundle already on the volume predates
   the script (`docs/cloud.md:92-93`). Not the commit that produced the runs.
 - A GPU Pod with the volume attached and EGL rendering (`scripts/mechanism_check.py:9-10`, `:67-68`).
-- Run the read-only preflight first (`docs/cloud.md:808-815`; now only against storage that has been
-  regenerated, not the old volume):
+- Run the read-only preflight first (`docs/cloud.md:808-815`; now only against storage that has been regenerated, not
+  the old volume):
 
 ```bash
 # On a CPU Pod with the volume attached (see "CPU Pod setup" above: volume hxahiqo0cn at /workspace,
@@ -77,9 +77,9 @@ python scripts/mechanism_check.py --combine /workspace/mech/g2.json --fallback
 ```
 
 > 2026-12-20: with steps 1 to 3 of the regeneration done and step 4 not, the preflight shows g3a's checkpoints
-> missing, but that is not the case R16's fallback was written for (g3a missing while g2's checkpoints exist). Not
-> regenerating g3a does not trigger the fallback; reading Phase B on g2's policy alone would need a new ruling (R18;
-> amendment (a), proposed, not adopted).
+> missing. R16's fallback was written for g3a's original checkpoints found missing by a listing of the old volume, not
+> for a g3a run deliberately not regenerated; so that does not trigger it, and reading Phase B on g2's policy alone
+> would need a new ruling (R18; amendment (a), proposed, not adopted).
 
 **Outputs** land in `/workspace/mech/` on the volume, so they survive the Pod stopping. Still copy the CSV and JSON
 files down; no runbook gives a command for that.

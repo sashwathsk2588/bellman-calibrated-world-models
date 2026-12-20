@@ -33,13 +33,14 @@ froze, so dropping g3a also drops the only non-frozen policy in the check.
 > If g3a's checkpoints are missing, B falls back to g2's policy alone, and the pass rule's "both policies" clause
 > becomes "g2's policy". That fallback is written into the §3 ruling now, not chosen after the listing.
 
-It was written for g3a found missing by a read-only listing while g2's checkpoints exist; it is headed "fixed before
-the volume listing" so that the choice is not made after seeing what survives. Neither text mentions regeneration,
-cost, or choosing not to produce g3a. Today both g2's and g3a's checkpoints are gone, so the state in which the
-fallback fires (g2 present, g3a absent) is not the state the author is in. If the author regenerates g2 and does not
-regenerate g3a, the "both policies" clause would be replaced by a choice, not by the ruling's trigger. No Phase B data
-exists on regenerated runs, so nothing could be fitted to a result; the exposure is that a rule would be changed
-because of cost, which is why the author should decide it and record it.
+It was written for g3a's original checkpoints found missing by a read-only listing of the old volume; it is headed
+"fixed before the volume listing" so that the choice is not made after seeing what survives. Neither text mentions
+regeneration, cost, or choosing not to produce g3a. The trigger is the cause of the absence, not its mere appearance
+in a listing. Today both g2's and g3a's checkpoints are gone. After g2 is regenerated and g3a is deliberately left
+out, a listing will show g2 present and g3a absent, which looks like the fallback's state but is not: the absence is a
+decision, not a find. The "both policies" clause would then be replaced by a choice, not by the ruling's trigger. No
+Phase B data exists on regenerated runs, so nothing could be fitted to a result; the exposure is that a rule would be
+changed because of cost, which is why the author should decide it and record it.
 
 No proposal edits §4.4's text, and this one would not either; but it relaxes the criterion in effect. One of the two
 required passes is dropped, and the "mixed" outcome (pass on one policy only) can no longer occur, because with one
@@ -70,8 +71,7 @@ entry would be found; it does not show that a smaller `agent_steps` passes `Conf
 preconditions, or that the run reaches the point where the entry is written. No such run has been made. This file
 gives no shortened command for that reason; the only single-run `run_arm.py` command for an ensemble-arm run in the
 runbook set is the derived, full-size one in `docs/cloud.md` "Regeneration prerequisite", step 3. The pilot and
-ablation launchers (`docs/cloud.md:968-970`, `:1102`) also run `ensemble`, but as part of multi-run
-launches.
+ablation launchers (`docs/cloud.md:968-970`, `:1102`) also run `ensemble`, but as part of multi-run launches.
 
 **What it would save.** Part of an ensemble-arm run's agent training. How much: no runbook figure for a 100k-step or
 reduced-step ensemble-arm run. Figures exist for an ensemble arm at other settings: the benchmark's projection for the
@@ -110,5 +110,5 @@ still need their own artifacts. In the chosen plan (medium), none of the rebuilt
 
 **Costs.** No runbook figure.
 
-Needs: author approval, a new ruling changing the B spec's §4.3 and §8 setting (and recording that §4.4 is unchanged),
-and a decision on the data copy for mixed.
+Needs: author approval, a new ruling changing the B spec's §4.3 and §8 setting (and recording that §4.4's text is
+unchanged), a mapping of §4.4's "(g2, g3a)" onto the new mixed runs, and a decision on the data copy for mixed.

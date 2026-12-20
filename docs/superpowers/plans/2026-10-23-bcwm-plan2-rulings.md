@@ -231,9 +231,10 @@ These are recorded so they are not lost. None blocks a correct pilot.
     lost one, so the stamp check (`scripts/mechanism_check.py:299`) accepts the surviving `runs/g2` and `runs/g3`
     `metrics.jsonl` files beside new checkpoints, and no code catches that. They are not read together, and are not
     copied into a new run directory.
-  - **Not regenerating g3a does not trigger R16's fallback.** The fallback was written for g3a found missing while
-    g2's checkpoints exist. Reading Phase B on g2's policy alone because g3a was not rebuilt would need a new ruling
-    (amendment (a) in the amendments file, proposed, not adopted).
+  - **Not regenerating g3a does not trigger R16's fallback.** The fallback was written for g3a's original checkpoints
+    found missing by a listing of the old volume, not for a g3a run deliberately not regenerated. Reading Phase B on
+    g2's policy alone because g3a was not rebuilt would need a new ruling (amendment (a) in the amendments file,
+    proposed, not adopted).
   - **All amendments are proposed and not adopted.**
     `docs/superpowers/specs/2026-12-20-phase-b-regeneration-amendments.md` holds three proposals (skip g3a; build only
     the ensemble cache entry; run Phase B in cheetah_run/mixed). None is in force, and each would need its own ruling.
@@ -244,7 +245,8 @@ These are recorded so they are not lost. None blocks a correct pilot.
     on them is a verdict on new runs, not on the lost ones. Cache keys and stamps come out the same under current code
     (computed read-only at `253cd43`), but the code of the training phases was not diffed between `4737e04` (the
     commit of G1, g2 and g3; a pre-rewrite hash, see `docs/commit-map.md`) and `253cd43`. The build commit of the
-    cached teacher and world model was not established either: run A (`4a6db1c`, also pre-rewrite) already loaded
-    them. A change that alters what a phase builds without a version bump would not show in the keys. A reader may
-    mistake a surviving `metrics.jsonl` for the new run's; the keep-apart rule above is the only guard. The rebuilt
-    artifacts are in cheetah_run/medium and cannot serve Phase A, which is in cheetah_run/mixed.
+    cached teacher and world model was not established either: run A (`4a6db1c`, also pre-rewrite) already loaded the
+    cached world model, so it was built earlier. A change that alters what a phase builds without a version bump would
+    not show in the keys. A reader may mistake a surviving `metrics.jsonl` for the new run's; the keep-apart rule
+    above is the only guard. The rebuilt artifacts are in cheetah_run/medium and cannot serve Phase A, which is in
+    cheetah_run/mixed.

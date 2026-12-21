@@ -349,7 +349,7 @@ bcwm bash scripts/fetch_vd4rl.sh cheetah_run medium
 Cost: no runbook figure (size about 200 MB, `:39-40`; the runbook calls the download "slow, rate-limited and of
 unknown size", `:109-110`). Fetch it on a cheap machine, not the GPU box (`:109-114`).
 
-OPEN author decision: which copy to use. The Drive folder has 200 episodes, about 100K transitions, and has been
+DECIDED (author, 2026-12-20, R20): the Hugging Face mirror. The Drive folder has 200 episodes, about 100K transitions, and has been
 rate-limited (`:120-122`, `:150-154`). The Hugging Face mirror has 100 of the 200 episodes, and the runbook says it is
 not enough for the pilot or the main runs (`:155-159`). Dataset content is in no cache key, so the cache cannot tell
 the copies apart: never mix copies under one cache root. Evidence, laid out and not resolved: run A and G1 logged
@@ -358,8 +358,8 @@ more than the mirror's 50,000 and fewer than the full set's ~100,000. Ruling R13
 cheetah_run/medium `ours/s0` run as 178 episodes (`docs/superpowers/plans/2026-10-23-bcwm-plan2-rulings.md:33`). 178 x
 500 = 89,000 transitions, and `split_episodes` at `heldout_frac` 0.1 (`bcwm/config.py:52`) holds out round(17.8) = 18 episodes
 (`bcwm/data/vd4rl.py:70`), which gives exactly 80,000 train / 9,000 held-out, the logged counts. 178 is neither the
-200-episode nor the 100-episode copy, and the repo does not record why it was 178. This does not decide which copy to
-use.
+200-episode nor the 100-episode copy, and the repo does not record why it was 178. With the mirror, skip the Drive
+command above and fetch with `curl` from the URL pattern at `:158-159`; the runbook has no scripted mirror fetch (R20).
 
 **Step 2: the g2-type `ours` run.** Verbatim from `docs/superpowers/findings/2026-11-12-cheetah-flips.md:179-181`:
 

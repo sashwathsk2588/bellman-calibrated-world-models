@@ -216,3 +216,37 @@ These are recorded so they are not lost. None blocks a correct pilot.
   - the cache-key regression test mirrors the key composition inline;
   - no test pins the cluster labels passed to the clustered CI.
 - **Cosmetic:** a stale test name (Task 2), import order, a duplicated `wm_cfg` expression (pre-existing), ragged docstring wraps, and a long line in `diagnostic.py`.
+
+## Volume loss (2026-12-20)
+- **R18. The volume is gone; regenerate in cheetah_run/medium; R16 is unchanged.** Recorded on the author's word: the
+  Runpod network volume `hxahiqo0cn` was deleted around 2026-12-06, and the repo cannot confirm it. Lost: the g2, g3a
+  and g3b checkpoints; the cached world model, teacher, support index and ensemble; the run A / G1 `zz_sigma*.npz`
+  traces; the cheetah_run/medium data copy; the code bundle. What survives is the records under `runs/` (`bc_g1`,
+  `bc_noise`, `g2`, `g3`). Runbook: `docs/cloud.md`, "Regeneration prerequisite".
+  - **Decision (author, 2026-12-20).** Regenerate the inputs in cheetah_run/medium, from the same config and seed.
+    These are new runs, not the lost runs.
+  - **R16 is unchanged.** Its wording, the 2026-12-07 spec and its §4.4 and §5.3 rules stand. R16 is read on the
+    regenerated runs' own checkpoints and their own logged `mean_len`, never on the surviving rows.
+  - **Surviving rows are not read next to new checkpoints.** A new g2-type run carries the same `config_stamp` as the
+    lost one, so the stamp check (`scripts/mechanism_check.py:305`) accepts the surviving `runs/g2` and `runs/g3`
+    `metrics.jsonl` files beside new checkpoints, and no code catches that. They are not read together, and are not
+    copied into a new run directory.
+  - **Not regenerating g3a does not trigger R16's fallback.** The fallback was written for g3a's original checkpoints
+    found missing by a listing of the old volume, not for a g3a run deliberately not regenerated. Reading Phase B on
+    g2's policy alone because g3a was not rebuilt would need a new ruling (amendment (a) in the amendments file,
+    proposed, not adopted).
+  - **All amendments are proposed and not adopted.**
+    `docs/superpowers/specs/2026-12-20-phase-b-regeneration-amendments.md` holds three proposals (skip g3a; build only
+    the ensemble cache entry; run Phase B in cheetah_run/mixed). None is in force, and each would need its own ruling.
+  - **Why.** The inputs R16 is read on no longer exist, and the author chose to pay for a rebuild in the setting the
+    2026-12-07 spec fixed, which keeps §4 of that spec verbatim and needs no new rule. Rewriting R16 after the loss
+    would be changing a rule that was fixed before its data.
+  - **Cost if wrong.** The new runs differ from the lost ones: scores, `mean_len` and flips may change, so a verdict
+    on them is a verdict on new runs, not on the lost ones. Cache keys and stamps come out the same under current code
+    (computed read-only at `253cd43`), but the code of the training phases was not diffed between `4737e04` (the
+    commit of G1, g2 and g3; a pre-rewrite hash, see `docs/commit-map.md`) and `253cd43`. The build commit of the
+    cached teacher and world model was not established either: run A (`4a6db1c`, also pre-rewrite) already loaded the
+    cached world model, so it was built earlier. A change that alters what a phase builds without a version bump would
+    not show in the keys. A reader may mistake a surviving `metrics.jsonl` for the new run's; the keep-apart rule
+    above is the only guard. The rebuilt artifacts are in cheetah_run/medium and cannot serve Phase A, which is in
+    cheetah_run/mixed.

@@ -1,6 +1,9 @@
 """scripts/check_coverage.py: empirical coverage of the calibrated Bellman bound for saved checkpoints, on
 held-out dataset episodes (control) and the policy's own evaluation episodes, from cached artifacts."""
 import importlib.util
+import json
+import pickle
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -10,7 +13,8 @@ from conftest import write_synthetic_dataset
 
 from bcwm.agent import recalib
 from bcwm.config import Config
-from bcwm.pipeline.run import run_arm
+from bcwm.pipeline.artifacts import ArtifactCache
+from bcwm.pipeline.run import METRICS_FILE, cache_keys, run_arm, run_stamp
 
 TASK, DATASET, SEED = "fake_task", "medium", 1
 EP_STEPS = 16  # > burn_in + H_max of Config.tiny(), so eval episodes hold a full window
@@ -46,6 +50,69 @@ class LongFakeEnv:
         assert np.asarray(a).shape == (2,) and np.all(np.abs(a) <= 1.0)
         self.t += 1
         return self._frame(), 0.5, self.t == EP_STEPS
+
+
+# --------------------------------------------------------------------------- fake run directory
+def fake_run(root: Path, mean_len_steps=(10, 20), ensemble=True, headless_steps=()) -> list[str]:
+    """A run directory with checkpoints at steps 10 and 20 and `mean_len` rows only for `mean_len_steps`, stamped
+    with Config.tiny()'s stamp, plus placeholder world-model / support / (ensemble) pickles at the `ours` cache keys.
+    Returns the `--dry-run` argv. A step in `headless_steps` gets `head` and `calib` None (before the first refit)."""
+    cfg = Config.tiny()
+    write_synthetic_dataset(root / "main" / TASK / DATASET / "64px")
+    cache = ArtifactCache(root / "cache")
+    keys = cache_keys(cfg, "ours", TASK, DATASET, SEED)
+    for group in ("world_model", "support") + (("ensemble",) if ensemble else ()):
+        path = cache.path(group, keys[group])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(pickle.dumps({"placeholder": group}))
+    out = root / "out"
+    out.mkdir()
+    stamp = run_stamp(cfg)
+    with open(out / METRICS_FILE, "w") as f:
+        for step in mean_len_steps:
+            f.write(json.dumps({"task": TASK, "dataset": DATASET, "seed": SEED, "arm": "ours", "step": step,
+                                "config_stamp": stamp, "mean_len": 1.5}) + "\n")
+    for step in (10, 20):
+        part = None if step in headless_steps else "placeholder"
+        (out / f"ckpt_{step:07d}.pkl").write_bytes(pickle.dumps(
+            {"step": step, "agent": "placeholder", "head": part, "calib": part, "threshold": 0.0}))
+    return ["--task", TASK, "--dataset", DATASET, "--seed", str(SEED), "--data-root", str(root),
+            "--cache-root", str(root / "cache"), "--run-dir", str(out), "--tiny", "--dry-run"]
+
+
+# --------------------------------------------------------------------------- dry run
+def _boom(*a, **k):
+    raise AssertionError("the dry run must not build an environment")
+
+
+def test_dry_run_ok_builds_no_environment(tmp_path, capsys):
+    mod = _script()
+    assert mod.main(fake_run(tmp_path / "r"), env_factory=_boom) == 0
+    assert capsys.readouterr().out.startswith("dry run OK:")
+
+
+def test_dry_run_missing_dataset_is_exit_2(tmp_path, capsys):
+    mod = _script()
+    argv = fake_run(tmp_path / "r")
+    shutil.rmtree(tmp_path / "r" / "main")
+    assert mod.main(argv) == 2
+    assert "no V-D4RL directory" in capsys.readouterr().err
+
+
+def test_dry_run_corrupt_checkpoint_is_exit_2(tmp_path, capsys):
+    mod = _script()
+    argv = fake_run(tmp_path / "r")
+    (tmp_path / "r" / "out" / "ckpt_0000020.pkl").write_bytes(b"\x80")
+    assert mod.main(argv) == 2
+    assert "ckpt_0000020.pkl" in capsys.readouterr().err
+
+
+def test_checkpoint_usability_splits_on_head_and_calib(tmp_path):
+    mod = _script()
+    fake_run(tmp_path / "r", headless_steps=(10,))
+    usable, unusable = mod.checkpoint_usability(mod.checkpoint_paths(tmp_path / "r" / "out", None))
+    assert [p.name for p in usable] == ["ckpt_0000020.pkl"]
+    assert [p.name for p in unusable] == ["ckpt_0000010.pkl"]
 
 
 # --------------------------------------------------------------------------- pure helpers

@@ -8,8 +8,8 @@ import csv
 import importlib.util
 import json
 import math
-import pickle
 import re
+import shutil
 from pathlib import Path
 
 import jax
@@ -17,13 +17,13 @@ import jax.numpy as jnp
 import pytest
 
 from conftest import write_synthetic_dataset
-from test_check_coverage import DATASET, FAKE_FLIPS, SEED, TASK, LongFakeEnv
+from test_check_coverage import DATASET, FAKE_FLIPS, SEED, TASK, LongFakeEnv, _boom, fake_run
 
 from bcwm.agent import recalib
 from bcwm.config import Config
 from bcwm.data.vd4rl import load_episodes, resolve_dir, split_episodes
 from bcwm.pipeline.artifacts import ArtifactCache
-from bcwm.pipeline.run import METRICS_FILE, cache_keys, run_arm, run_stamp
+from bcwm.pipeline.run import METRICS_FILE, cache_keys, run_arm
 from bcwm.stopping import StopSignal, train_dyn_ensemble
 
 
@@ -46,32 +46,6 @@ def _err(capsys, tmp_path) -> str:
 
 
 # --------------------------------------------------------------------------- fast: placeholder artifacts
-def _fake_run(root: Path, mean_len_steps=(10, 20), ensemble=True) -> list[str]:
-    """A run directory with checkpoints at steps 10 and 20 and `mean_len` rows only for `mean_len_steps`, stamped
-    with Config.tiny()'s stamp, plus placeholder world-model / support / (ensemble) pickles at the `ours` cache keys.
-    Returns the `--dry-run` argv."""
-    cfg = Config.tiny()
-    write_synthetic_dataset(root / "main" / TASK / DATASET / "64px")
-    cache = ArtifactCache(root / "cache")
-    keys = cache_keys(cfg, "ours", TASK, DATASET, SEED)
-    for group in ("world_model", "support") + (("ensemble",) if ensemble else ()):
-        path = cache.path(group, keys[group])
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(pickle.dumps({"placeholder": group}))
-    out = root / "out"
-    out.mkdir()
-    stamp = run_stamp(cfg)
-    with open(out / METRICS_FILE, "w") as f:
-        for step in mean_len_steps:
-            f.write(json.dumps({"task": TASK, "dataset": DATASET, "seed": SEED, "arm": "ours", "step": step,
-                                "config_stamp": stamp, "mean_len": 1.5}) + "\n")
-    for step in (10, 20):
-        (out / f"ckpt_{step:07d}.pkl").write_bytes(pickle.dumps(
-            {"step": step, "agent": "placeholder", "head": "placeholder", "calib": "placeholder", "threshold": 0.0}))
-    return ["--task", TASK, "--dataset", DATASET, "--seed", str(SEED), "--data-root", str(root),
-            "--cache-root", str(root / "cache"), "--run-dir", str(out), "--tiny", "--dry-run"]
-
-
 def test_logged_mean_len_reads_the_step(tmp_path):
     (tmp_path / METRICS_FILE).write_text(
         '{"step": 10, "mean_len": 1.5}\n{"step": 20, "mean_len": 2.25}\n{"step": 30, "mean_len": 3.0}\n')
@@ -87,19 +61,53 @@ def test_missing_mean_len_is_exit_2(tmp_path, capsys):
     with pytest.raises(ValueError, match="40"):
         mod.logged_mean_len(tmp_path, 40)
     ok = tmp_path / "ok"
-    assert mod.main(_fake_run(ok)) == 0, _err(capsys, tmp_path)        # control: the placeholder run is complete
+    assert mod.main(fake_run(ok)) == 0, _err(capsys, tmp_path)        # control: the placeholder run is complete
     capsys.readouterr()
     gap = tmp_path / "gap"
-    assert mod.main(_fake_run(gap, mean_len_steps=(10,))) == 2         # ckpt_0000020 has no mean_len row
+    assert mod.main(fake_run(gap, mean_len_steps=(10,))) == 2         # ckpt_0000020 has no mean_len row
     assert re.search(r"\b20\b", _err(capsys, tmp_path))
 
 
 def test_dry_run_missing_ensemble_is_exit_2(tmp_path, capsys):
     mod = _script()
-    assert mod.main(_fake_run(tmp_path / "ok")) == 0, _err(capsys, tmp_path)   # control: everything cached
-    capsys.readouterr()
-    assert mod.main(_fake_run(tmp_path / "noens", ensemble=False)) == 2
+    assert mod.main(fake_run(tmp_path / "ok")) == 0, _err(capsys, tmp_path)   # control: everything cached
+    assert "fewer than 2" not in capsys.readouterr().err                       # two usable: no R16 warning
+    assert mod.main(fake_run(tmp_path / "noens", ensemble=False)) == 2
     assert "ensemble" in _err(capsys, tmp_path)
+
+
+def test_dry_run_missing_dataset_is_exit_2(tmp_path, capsys):
+    mod = _script()
+    argv = fake_run(tmp_path / "r")
+    shutil.rmtree(tmp_path / "r" / "main")
+    assert mod.main(argv) == 2
+    assert "no V-D4RL directory" in _err(capsys, tmp_path)
+
+
+def test_dry_run_empty_dataset_is_exit_2(tmp_path, capsys):
+    mod = _script()
+    argv = fake_run(tmp_path / "r")
+    for f in (tmp_path / "r" / "main" / TASK / DATASET / "64px").glob("*.npz"):
+        f.unlink()
+    assert mod.main(argv) == 2
+    assert "no *.npz in" in _err(capsys, tmp_path)
+
+
+def test_dry_run_corrupt_checkpoint_is_exit_2(tmp_path, capsys):
+    mod = _script()
+    argv = fake_run(tmp_path / "r")
+    (tmp_path / "r" / "out" / "ckpt_0000020.pkl").write_bytes(b"\x80")
+    assert mod.main(argv) == 2
+    assert "ckpt_0000020.pkl" in _err(capsys, tmp_path)
+
+
+def test_dry_run_reports_usable_checkpoints(tmp_path, capsys):
+    mod = _script()
+    assert mod.main(fake_run(tmp_path / "r", headless_steps=(10,)), env_factory=_boom) == 0
+    out = capsys.readouterr()
+    assert "1 of 2" in out.out and "without: ckpt_0000010.pkl" in out.out
+    assert "ckpt_0000020.pkl" not in out.out.split("without:")[1]
+    assert "fewer than 2 usable checkpoints" in out.err
 
 
 def _summary(path: Path, passes: bool, overlap: float = 0.5, source: str = "policy") -> str:

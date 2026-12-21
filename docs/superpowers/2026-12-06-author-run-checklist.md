@@ -398,6 +398,6 @@ rho(latent, gap) statistic" (`docs/cloud.md:425-426`). The reading the runbook g
 5. OPEN (author, 2026-12-20): which data copy the regeneration uses, the Drive folder or the Hugging Face mirror (the
    regeneration section (`docs/cloud.md:315`), step 1). Dataset content is in no cache key, so never mix copies under
    one cache root.
-6. OPEN (author, 2026-12-20): the three proposals in
-   `docs/superpowers/specs/2026-12-20-phase-b-regeneration-amendments.md` are PROPOSED, NOT ADOPTED; each would need
-   its own ruling.
+6. DECIDED (author, 2026-12-20, ruling R19): run regeneration steps 1, 2, 3, 4 in that order, as written. The three
+   proposals in `docs/superpowers/specs/2026-12-20-phase-b-regeneration-amendments.md` are not adopted; reviving one
+   would need its own ruling.

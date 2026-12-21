@@ -1,5 +1,9 @@
 # Phase B regeneration: proposed amendments (none in force)
 
+> **Status, 2026-12-20 (ruling R19): not adopted.** The author chose to run regeneration steps 1 to 4 as written
+> (`docs/cloud.md`, "Regeneration prerequisite"). The proposals below are kept as a record; the "PROPOSED" headings
+> are as written before that decision. Reviving one would need its own ruling.
+
 2026-12-20. **None of this is in force.** Ruling R16 and the 2026-12-07 spec
 (`docs/superpowers/specs/2026-12-07-mechanism-check-then-mixed-pilot-design.md`, "the B spec") stand as written, and
 R18 in `docs/superpowers/plans/2026-10-23-bcwm-plan2-rulings.md` says so. Each section below is a proposal for the

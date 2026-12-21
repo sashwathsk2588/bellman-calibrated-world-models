@@ -250,3 +250,17 @@ These are recorded so they are not lost. None blocks a correct pilot.
     not show in the keys. A reader may mistake a surviving `metrics.jsonl` for the new run's; the keep-apart rule
     above is the only guard. The rebuilt artifacts are in cheetah_run/medium and cannot serve Phase A, which is in
     cheetah_run/mixed.
+- **R19. Regenerate with steps 1, 2, 3, 4, in that order; no amendment is adopted.** Recorded 2026-12-20, after R18
+  and before any regenerated data exists.
+  - **Decision (author, 2026-12-20).** The author runs the four paid steps of `docs/cloud.md`, "Regeneration
+    prerequisite", in order: 1 the cheetah_run/medium data fetch, 2 the g2-type `ours` run, 3 the ensemble-arm run,
+    4 the g3a-type `ours` run. The author launches them; no agent does. The three proposals in
+    `docs/superpowers/specs/2026-12-20-phase-b-regeneration-amendments.md` (skip g3a; build only the ensemble cache
+    entry; run Phase B in cheetah_run/mixed) are not adopted. R16 and R18 are unchanged, and Phase B is read on both
+    regenerated policies with the two-run `--combine`, not `--fallback`.
+  - **Why.** The author's choice; no further reason was recorded. It is the path that needs no new rule: steps 1 to 4
+    are what R16 as written requires (R18).
+  - **Cost if wrong.** The spend on step 4 and on the agent phase of step 3, which proposals (a) and (b) would have
+    avoided; the runbook has no figure for either. The artifacts are in cheetah_run/medium and do not serve Phase A.
+  - **Still open.** Which data copy step 1 uses (Drive folder or Hugging Face mirror), and whether to re-create the
+    run A / G1 traces. Steps 3 and 4 use commands that are derived, not verbatim (see the runbook section).

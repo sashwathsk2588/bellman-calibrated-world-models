@@ -277,3 +277,12 @@ These are recorded so they are not lost. None blocks a correct pilot.
     Dataset content is in no cache key, so these artifacts get the same keys as full-data ones: a later run on the
     Drive copy under the same cache root would silently reuse them. The runbook has no scripted mirror fetch, only
     the `curl` URL pattern.
+- **R21. The run A / G1 traces are not re-created.** Recorded 2026-12-20. It settles the last question R19 left open.
+  - **Decision (author, 2026-12-20).** The 17 lost `zz_sigma*.npz` traces (12 run A, 5 G1) are not rebuilt, so the
+    trace re-score (`scripts/rescore_traces.py`, checklist §1) stays blocked and is not part of the regeneration.
+    Phase B does not read these traces; R16 is unchanged.
+  - **Why.** The author's choice; no further reason was recorded. The evidence both ways is in checklist §1.
+  - **Cost if wrong.** The trace re-score is never run, so whatever it would have shown about run A and G1 is not
+    learned. Rebuilt traces would in any case have come from a regenerated world model, not the lost one (R18), and
+    under R20 from one trained on the mirror copy. Reversing this later costs the two GPU steps that wrote the
+    traces, on top of the regenerated world model.

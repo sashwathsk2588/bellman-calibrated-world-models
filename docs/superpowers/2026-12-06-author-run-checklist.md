@@ -395,7 +395,7 @@ rho(latent, gap) statistic" (`docs/cloud.md:425-426`). The reading the runbook g
 3. CLOSED: Gate 0 is in the rulings ledger as R17 (`2026-10-23-bcwm-plan2-rulings.md:192`).
 4. OPEN (author, 2026-12-20): whether to re-create the run A / G1 traces. Evidence both ways is in §1; nothing is
    recommended.
-5. OPEN (author, 2026-12-20): which data copy the regeneration uses, the Drive folder or the Hugging Face mirror (the
+5. DECIDED (author, 2026-12-20, ruling R20): the regeneration uses the Hugging Face mirror, 100 episodes (the
    regeneration section (`docs/cloud.md:315`), step 1). Dataset content is in no cache key, so never mix copies under
    one cache root.
 6. DECIDED (author, 2026-12-20, ruling R19): run regeneration steps 1, 2, 3, 4 in that order, as written. The three

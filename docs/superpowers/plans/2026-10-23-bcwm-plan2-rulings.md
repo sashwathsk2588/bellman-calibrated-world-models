@@ -264,3 +264,16 @@ These are recorded so they are not lost. None blocks a correct pilot.
     avoided; the runbook has no figure for either. The artifacts are in cheetah_run/medium and do not serve Phase A.
   - **Still open.** Which data copy step 1 uses (Drive folder or Hugging Face mirror), and whether to re-create the
     run A / G1 traces. Steps 3 and 4 use commands that are derived, not verbatim (see the runbook section).
+- **R20. Step 1 fetches the Hugging Face mirror.** Recorded 2026-12-20, before any regenerated data exists. It settles
+  the data-copy question R19 left open.
+  - **Decision (author, 2026-12-20).** The regeneration's cheetah_run/medium data is the `conglu/vd4rl` mirror: 100 of
+    the Drive folder's 200 episodes, about 50,000 transitions (`docs/cloud.md:155-159`). One copy only under one cache
+    root. R16's statistic and pass rule are unchanged.
+  - **Why.** The author's choice; no further reason was recorded. Context, not the stated reason: Drive refused the
+    download on 2026-12-20 after 1 of 200 files, and the mirror fetched in full.
+  - **Cost if wrong.** The regenerated runs train on about 50,000 transitions; the lost runs logged 89,000 (178
+    episodes, R13), and the published baselines use the full 200. Phase B's verdict is then on a model trained on
+    less data than either, and `docs/cloud.md:155-159` calls the mirror not enough for the pilot or the main runs.
+    Dataset content is in no cache key, so these artifacts get the same keys as full-data ones: a later run on the
+    Drive copy under the same cache root would silently reuse them. The runbook has no scripted mirror fetch, only
+    the `curl` URL pattern.

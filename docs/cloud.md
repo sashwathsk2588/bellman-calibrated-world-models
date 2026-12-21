@@ -155,7 +155,7 @@ data was recorded: stop and report), and about 100,000 transitions in total.
 - **Hugging Face mirror (partial).** `conglu/vd4rl` on Hugging Face has `vd4rl/main/cheetah_run/medium/64px`, but
   only **100 of the 200** episodes on Drive (the same files, about 50K transitions). It is enough for Steps 3-4,
   since timing is per step, but not for the pilot or the main runs: the published baselines use the full
-  datasets. It downloads with plain `curl` from
+  datasets. `scripts/fetch_vd4rl_hf.sh TASK DATASET` fetches it (sizes and sha256 checked), with `curl` from
   `https://huggingface.co/datasets/conglu/vd4rl/resolve/main/vd4rl/main/TASK/DATASET/64px/<file>.npz`.
 - The script is idempotent: a folder with its `.complete` marker is reported and left alone.
 
@@ -359,7 +359,7 @@ cheetah_run/medium `ours/s0` run as 178 episodes (`docs/superpowers/plans/2026-1
 500 = 89,000 transitions, and `split_episodes` at `heldout_frac` 0.1 (`bcwm/config.py:52`) holds out round(17.8) = 18 episodes
 (`bcwm/data/vd4rl.py:70`), which gives exactly 80,000 train / 9,000 held-out, the logged counts. 178 is neither the
 200-episode nor the 100-episode copy, and the repo does not record why it was 178. With the mirror, skip the Drive
-command above and fetch with `curl` from the URL pattern at `:158-159`; the runbook has no scripted mirror fetch (R20).
+command above and run `bash scripts/fetch_vd4rl_hf.sh cheetah_run medium` (added after R20; needs curl and python3).
 
 **Step 2: the g2-type `ours` run.** Verbatim from `docs/superpowers/findings/2026-11-12-cheetah-flips.md:179-181`:
 

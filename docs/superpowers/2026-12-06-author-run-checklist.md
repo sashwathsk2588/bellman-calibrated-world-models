@@ -101,10 +101,10 @@ script for this step; `scripts/rescore_flips.py` cannot do it.**
 
 **Blocked (2026-12-20):** the 17 `zz_sigma*.npz` traces (12 run A, 5 G1) were on the deleted volume `hxahiqo0cn`, and
 the listing below can no longer be repeated. They can only be re-created by re-running the GPU steps that wrote them,
-which need the regenerated world model first (the regeneration section (`docs/cloud.md:315`)). Whether to do that is
-an OPEN author decision, laid out next.
+which need the regenerated world model first (the regeneration section (`docs/cloud.md:315`)). The author decided
+on 2026-12-20 not to (ruling R21); the evidence that was laid out follows.
 
-**Open author decision (not decided here): re-create the run A / G1 traces or not.** Evidence, nothing recommended.
+**Decided 2026-12-20 (R21): the run A / G1 traces are not re-created; this step stays blocked.** The evidence was:
 - What re-creating needs. `scripts/bc_frozen_latents.py` wrote the traces (`--save-dir`), and it loads the cached
   `ours` world model and never builds one (`scripts/bc_frozen_latents.py:15`, `:345-350`). So it needs the regenerated
   world model (step 2 in the regeneration section (`docs/cloud.md:315`)) plus the two re-run GPU steps. Run A's
@@ -393,8 +393,8 @@ rho(latent, gap) statistic" (`docs/cloud.md:425-426`). The reading the runbook g
    from `step`, getting rows at `flip_rate` = 0, and `--save-dir` for a pilot launch. `pilot.py report` cannot run
    on an out-root without `base`.
 3. CLOSED: Gate 0 is in the rulings ledger as R17 (`2026-10-23-bcwm-plan2-rulings.md:192`).
-4. OPEN (author, 2026-12-20): whether to re-create the run A / G1 traces. Evidence both ways is in §1; nothing is
-   recommended.
+4. DECIDED (author, 2026-12-20, ruling R21): the run A / G1 traces are not re-created, so the trace re-score stays
+   blocked. Evidence both ways is in §1.
 5. DECIDED (author, 2026-12-20, ruling R20): the regeneration uses the Hugging Face mirror, 100 episodes (the
    regeneration section (`docs/cloud.md:315`), step 1). Dataset content is in no cache key, so never mix copies under
    one cache root.

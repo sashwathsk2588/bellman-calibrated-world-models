@@ -1,5 +1,10 @@
 # Local M2 runbook: regenerate g2 / g3a and read Phase B on the laptop
 
+> **Historical record, not in force.** This plan was dropped on 2026-12-18. `scripts/bench_timing.py` on the M2
+> measured 2.27 s/step for the teacher, 41.75 s/step for the world model and 0.83 s/step for the ensemble, about
+> 50 days of CPU before any agent training. The regeneration runbook is `docs/cloud.md`, "Regeneration
+> prerequisite", under rulings R18–R21. The R18 this page cites is an earlier, unmerged draft.
+
 impl-1, 2026-12-17, task M1. Written against `59dad76`, and line numbers are against that commit. **Nothing on
 this page has been run.**
 
